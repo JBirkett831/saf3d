@@ -1,0 +1,363 @@
+//! The pills: what each tool shows beside its bead, the render size pill,
+//! and the material pill.
+
+use crate::{
+    editor::{AddItem, ColourFor, Control, ObjectAction, RENDER_SIZES, Target, Tool},
+    scene::{Material, ObjectKind, Pattern, Quality, Shape, presets},
+    ui::{
+        balls::{PREVIEW_KEY, ball_key},
+        build::{B, PAD, Place, ROW, Row, button, num, toggle},
+        layout::pill_at,
+        scene::{Area, Item},
+    },
+    view::Quick,
+};
+
+/// The patterns, in pill order.
+pub const PATTERNS: [(Pattern, &str); 10] = [
+    (Pattern::None, "None"),
+    (Pattern::Checker, "Checker"),
+    (Pattern::Marble, "Marble"),
+    (Pattern::Wood, "Wood"),
+    (Pattern::Stone, "Stone"),
+    (Pattern::Noise, "Noise"),
+    (Pattern::Clouds, "Clouds"),
+    (Pattern::Rust, "Rust"),
+    (Pattern::Stripes, "Stripes"),
+    (Pattern::Rings, "Rings"),
+];
+
+const QUALITIES: [(Quality, &str); 3] = [
+    (Quality::Draft, "Draft"),
+    (Quality::Good, "Good"),
+    (Quality::Best, "Best"),
+];
+
+/// Preset beads per row in the material pill, and their pitch.
+const PER_ROW: usize = 7;
+const PITCH: f32 = 28.0;
+
+impl B<'_> {
+    /// The pill the chosen tool opens, beside its bead at `at`.
+    pub(super) fn tool_pill(&mut self, tool: Tool, at: (f32, f32)) {
+        match tool {
+            Tool::Select | Tool::Turn | Tool::Size => {
+                let shape = self
+                    .ed
+                    .selected
+                    .and_then(|id| self.ed.scene.as_ref()?.get(id))
+                    .is_some_and(|o| matches!(o.kind, ObjectKind::Shape(_)));
+                if self.ed.material_open && shape {
+                    self.material_pill(at);
+                } else {
+                    self.object_pill(at);
+                }
+            }
+            Tool::Add => {
+                let rows = AddItem::MENU
+                    .iter()
+                    .map(|a| (a.label().to_string(), Target::Add(*a), false))
+                    .collect();
+                self.list(Place::Beside(at), 140.0, rows);
+            }
+            Tool::Camera => self.camera_pill(at),
+            Tool::Sky => self.sky_pill(at),
+        }
+    }
+
+    fn object_pill(&mut self, at: (f32, f32)) {
+        let ed = self.ed;
+        let Some(o) = ed.selected.and_then(|id| ed.scene.as_ref()?.get(id)) else {
+            self.list(
+                Place::Beside(at),
+                230.0,
+                vec![(
+                    "Click an object to select it".into(),
+                    Target::Backing,
+                    false,
+                )],
+            );
+            return;
+        };
+        let moves_only =
+            !matches!(o.kind, ObjectKind::Shape(s) if !matches!(s, Shape::Ground | Shape::Water));
+        let mut rows = vec![
+            Row::Line(o.name.clone(), Target::Backing, false),
+            Row::Triple(
+                "Position",
+                [Control::PosX, Control::PosY, Control::PosZ],
+                "",
+            ),
+        ];
+        if !moves_only {
+            rows.push(Row::Triple(
+                "Turn",
+                [Control::TurnX, Control::TurnY, Control::TurnZ],
+                "°",
+            ));
+            rows.push(Row::Triple(
+                "Size",
+                [Control::SizeX, Control::SizeY, Control::SizeZ],
+                "",
+            ));
+        }
+        match &o.kind {
+            ObjectKind::Shape(shape) => {
+                if matches!(shape, Shape::Torus { .. }) {
+                    rows.push(num(ed, Control::TorusMinor, "Thickness", ""));
+                }
+                rows.push(Row::Swatch(
+                    "Edit material".into(),
+                    ed.colour_of(ColourFor::Surface).unwrap_or([128; 3]),
+                    Target::ObjectMenu(o.id, ObjectAction::EditMaterial),
+                ));
+            }
+            ObjectKind::Light(_) => {
+                rows.push(num(ed, Control::LightStrength, "Strength", ""));
+                rows.push(num(ed, Control::LightRange, "Range", ""));
+                rows.push(Row::Chip("Color".into(), ColourFor::Light));
+            }
+        }
+        let st = self.stack(Place::Beside(at), 270.0, rows);
+        self.wheel_for(&st);
+    }
+
+    fn camera_pill(&mut self, at: (f32, f32)) {
+        let ed = self.ed;
+        let rows = vec![
+            toggle("Look through camera", Control::LookThrough, ed.look_through),
+            button("Set camera to this view", Control::CameraFromView),
+            num(ed, Control::Fov, "Field of view", "°"),
+            Row::Cells(
+                [
+                    (Quick::Front, "Front"),
+                    (Quick::Top, "Top"),
+                    (Quick::Side, "Side"),
+                ]
+                .into_iter()
+                .map(|(q, name)| {
+                    (
+                        name.to_string(),
+                        Target::Control(Control::QuickView(q)),
+                        false,
+                    )
+                })
+                .collect(),
+            ),
+        ];
+        self.stack(Place::Beside(at), 210.0, rows);
+    }
+
+    fn sky_pill(&mut self, at: (f32, f32)) {
+        let ed = self.ed;
+        let rows = vec![
+            Row::Dome,
+            Row::Chip("Sky top".into(), ColourFor::SkyTop),
+            Row::Chip("Horizon".into(), ColourFor::SkyHorizon),
+            Row::Chip("Sun color".into(), ColourFor::Sun),
+            num(ed, Control::SunStrength, "Sun strength", ""),
+            num(ed, Control::Haze, "Haze", "%"),
+            num(ed, Control::Fog, "Fog", "%"),
+            num(ed, Control::FogHeight, "Fog height", ""),
+            num(ed, Control::CloudCover, "Clouds", "%"),
+            num(ed, Control::CloudHeight, "Cloud height", ""),
+            num(ed, Control::Ambient, "Ambient", "%"),
+        ];
+        let st = self.stack(Place::Beside(at), 220.0, rows);
+        self.wheel_for(&st);
+    }
+
+    /// The render size pill, under the scene bead at `top`.
+    pub(super) fn sizes_pill(&mut self, top: (f32, f32)) {
+        let ed = self.ed;
+        let Some(s) = &ed.scene else { return };
+        let mut rows: Vec<Row> = RENDER_SIZES
+            .iter()
+            .enumerate()
+            .map(|(i, (w, h))| {
+                Row::Line(
+                    format!("{w} × {h}"),
+                    Target::Control(Control::SizePreset(i)),
+                    s.render_size == (*w, *h),
+                )
+            })
+            .collect();
+        rows.push(num(ed, Control::RenderW, "Width", " px"));
+        rows.push(num(ed, Control::RenderH, "Height", " px"));
+        rows.push(Row::Cells(
+            QUALITIES
+                .iter()
+                .map(|(q, name)| {
+                    (
+                        name.to_string(),
+                        Target::Control(Control::Quality(*q)),
+                        s.quality == *q,
+                    )
+                })
+                .collect(),
+        ));
+        self.stack(Place::Below(top), 210.0, rows);
+    }
+
+    /// The material pill: presets, the live ball and colours on the left,
+    /// pattern and numbers on the right.
+    fn material_pill(&mut self, at: (f32, f32)) {
+        let ed = self.ed;
+        let Some(o) = ed.selected.and_then(|id| ed.scene.as_ref()?.get(id)) else {
+            return;
+        };
+        let m: &Material = &o.material;
+        let mut all = presets::builtin_presets();
+        all.extend(ed.user_presets.iter().cloned());
+        let grid_rows = all.len().div_ceil(PER_ROW);
+        let (lw, rw) = (230.0, 200.0);
+        let w = PAD * 3.0 + lw + rw;
+        let left = grid_rows as f32 * PITCH + ROW + 108.0 + ROW;
+        let right = ROW * (1.0 + 5.0 + 7.0);
+        let size = (w, left.max(right) + PAD);
+        let c = pill_at(at, size, ed.win);
+        self.pill(c, size);
+        let (x0, mut y) = (c.0 - w / 2.0 + PAD, c.1 - size.1 / 2.0 + PAD / 2.0);
+        let x1 = x0 + lw + PAD;
+
+        // Preset beads.
+        let hovered = match ed.hover {
+            Some(Target::Control(Control::Preset(i))) => all.get(i),
+            _ => None,
+        };
+        let start = x0 + (lw - PER_ROW as f32 * PITCH) / 2.0 + PITCH / 2.0;
+        for (i, p) in all.iter().enumerate() {
+            let pos = (
+                start + (i % PER_ROW) as f32 * PITCH,
+                y + PITCH / 2.0 + (i / PER_ROW) as f32 * PITCH,
+            );
+            self.s.items.push(Item::Bead {
+                x: pos.0,
+                y: pos.1,
+                r: 11.0,
+                selected: p == m,
+                alpha: 1.0,
+            });
+            self.s.items.push(Item::Image {
+                x: pos.0,
+                y: pos.1,
+                w: 19.0,
+                h: 19.0,
+                key: ball_key(p),
+                round: true,
+                alpha: 1.0,
+            });
+            self.s.targets.push((
+                Area::Circle {
+                    x: pos.0,
+                    y: pos.1,
+                    r: 12.5,
+                },
+                Target::Control(Control::Preset(i)),
+            ));
+        }
+        y += grid_rows as f32 * PITCH;
+        self.label(
+            x0 + lw / 2.0,
+            y + ROW / 2.0,
+            hovered.unwrap_or(m).name.clone(),
+            0.25,
+        );
+        y += ROW;
+
+        // The live ball and the two colours.
+        let ball = (x0 + 54.0, y + 54.0);
+        self.s.items.push(Item::Bead {
+            x: ball.0,
+            y: ball.1,
+            r: 52.0,
+            selected: false,
+            alpha: 1.0,
+        });
+        self.s.items.push(Item::Image {
+            x: ball.0,
+            y: ball.1,
+            w: 96.0,
+            h: 96.0,
+            key: PREVIEW_KEY.into(),
+            round: true,
+            alpha: 1.0,
+        });
+        let cw = lw - 112.0;
+        let cx = x0 + 112.0 + cw / 2.0;
+        let mut chips = Vec::new();
+        for (k, (text, which)) in [
+            ("Color", ColourFor::Surface),
+            ("Second color", ColourFor::Surface2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = self.chip_row((cx, y + 30.0 + k as f32 * ROW * 1.4), cw, text, which);
+            chips.push((which, p));
+        }
+
+        // Pattern, then the numbers.
+        let mut ry = c.1 - size.1 / 2.0 + PAD / 2.0;
+        self.label(x1 + rw / 2.0, ry + ROW / 2.0, "Pattern", 0.25);
+        ry += ROW;
+        for (k, (p, name)) in PATTERNS.iter().enumerate() {
+            let cell = (
+                x1 + rw / 4.0 + (k % 2) as f32 * rw / 2.0,
+                ry + ROW / 2.0 + (k / 2) as f32 * ROW,
+            );
+            self.row(
+                cell,
+                rw / 2.0,
+                *name,
+                Target::Control(Control::Pattern(*p)),
+                m.pattern == *p,
+            );
+        }
+        ry += 5.0 * ROW;
+        for (k, (control, label, unit)) in [
+            (Control::PatternScale, "Pattern size", ""),
+            (Control::Gloss, "Gloss", "%"),
+            (Control::Shine, "Shine", ""),
+            (Control::Mirror, "Mirror", "%"),
+            (Control::Clear, "See-through", "%"),
+            (Control::Bend, "Bend", ""),
+            (Control::Bump, "Bump", "%"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.num_cell(
+                (x1 + rw / 2.0, ry + ROW / 2.0 + k as f32 * ROW),
+                rw,
+                control,
+                label,
+                unit,
+            );
+        }
+
+        // Keeping it.
+        let sy = y + 108.0 + ROW / 2.0;
+        match &ed.naming_preset {
+            Some(name) => self.row(
+                (x0 + lw / 2.0, sy),
+                lw,
+                format!("Name  {name}|"),
+                Target::Backing,
+                true,
+            ),
+            None => self.row(
+                (x0 + lw / 2.0, sy),
+                lw,
+                "Save as preset…",
+                Target::Control(Control::SavePreset),
+                false,
+            ),
+        }
+        if let Some(which) = ed.picker
+            && let Some((_, p)) = chips.iter().find(|(w, _)| *w == which)
+        {
+            self.colour_wheel((c.0 + w / 2.0 - 17.0, p.1), which);
+        }
+    }
+}

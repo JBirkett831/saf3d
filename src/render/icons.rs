@@ -1,4 +1,4 @@
-//! The editor's own icons (select, move, picture, arrows), drawn from small
+//! The editor's own icons (the tools, bulb, scene cube, arrows), drawn from small
 //! built-in SVGs into alpha masks, coloured when drawn.
 
 use super::text::Raster;
@@ -14,6 +14,22 @@ fn body(name: &str) -> Option<&'static str> {
         "select" => "<path d='M6 3l13 7.5-5.5 1.5L10.5 18z'/><path d='M13.5 12l4 6'/>",
         "picture" => {
             "<rect x='3' y='5' width='18' height='14' rx='2'/><path d='M3 16l5-5 4 4 3-3 6 6'/><circle cx='16' cy='9' r='1.5'/>"
+        }
+        "turn" => "<path d='M19 12a7 7 0 1 1-2.05-4.95'/><path d='M19 4.5V8h-3.5'/>",
+        "size" => {
+            "<rect x='3.5' y='9.5' width='11' height='11' rx='1'/><path d='M9 4.5h10.5V15'/><path d='M13.5 10.5l6-6'/>"
+        }
+        "camera" => {
+            "<rect x='3' y='7' width='13' height='11' rx='2'/><path d='M16 11l5-3v8l-5-3'/>"
+        }
+        "sun" => {
+            "<circle cx='12' cy='12' r='4'/><path d='M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1'/>"
+        }
+        "bulb" => {
+            "<path d='M9 18.5h6M10 21.5h4'/><path d='M12 2.5a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 2.5z'/>"
+        }
+        "scene" => {
+            "<path d='M12 3l8 4.5v9L12 21l-8-4.5v-9z'/><path d='M12 12l8-4.5M12 12L4 7.5M12 12v9'/>"
         }
         "plus" => "<path d='M12 5v14M5 12h14'/>",
         "up" => "<path d='M6 15l6-6 6 6'/>",
@@ -56,7 +72,8 @@ mod tests {
     #[test]
     fn every_icon_draws() {
         for n in [
-            "move", "select", "picture", "plus", "up", "down", "open", "close",
+            "move", "select", "picture", "plus", "up", "down", "open", "close", "turn", "size",
+            "camera", "sun", "bulb", "scene",
         ] {
             let r = load(n, 32).unwrap_or_else(|| panic!("{n}"));
             assert!(

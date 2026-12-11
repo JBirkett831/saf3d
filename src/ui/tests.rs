@@ -1,0 +1,806 @@
+use super::{balls::*, build::build, scene::*};
+use crate::{
+    editor::*,
+    io::store::Store,
+    scene::{Material, ObjectKind, Pattern, PointLight, Shape},
+    trace::Frame,
+};
+use std::time::{Duration, Instant};
+
+const WIN: (f32, f32) = (800.0, 600.0);
+
+fn ed() -> (Editor, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = Editor::new(Store::new(dir.path().to_path_buf()));
+    e.on(Input::Resize(WIN), None);
+    (e, dir)
+}
+
+fn open() -> (Editor, tempfile::TempDir) {
+    let (mut e, d) = ed();
+    e.new_scene_here();
+    (e, d)
+}
+
+fn sphere(e: &Editor) -> u64 {
+    shape_id(e, Shape::Sphere)
+}
+
+fn shape_id(e: &Editor, s: Shape) -> u64 {
+    e.scene
+        .as_ref()
+        .unwrap()
+        .objects
+        .iter()
+        .find(|o| o.kind == ObjectKind::Shape(s))
+        .unwrap()
+        .id
+}
+
+fn texts(s: &Scene<Target>) -> Vec<String> {
+    s.items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Label { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn has(s: &Scene<Target>, t: Target) -> bool {
+    s.targets.iter().any(|(_, x)| *x == t)
+}
+
+/// `want` appear among the labels, each starting one of them, in this order.
+fn in_order(s: &Scene<Target>, want: &[&str]) {
+    let got = texts(s);
+    let mut from = 0;
+    for w in want {
+        let at = got[from..]
+            .iter()
+            .position(|t| t.starts_with(w))
+            .unwrap_or_else(|| panic!("{w:?} missing (in order) from {got:?}"));
+        from += at + 1;
+    }
+}
+
+fn inside_oval(p: (f32, f32), win: (f32, f32)) -> bool {
+    let (rx, ry) = (FRAME * win.0 / 2.0, FRAME * win.1 / 2.0);
+    ((p.0 - win.0 / 2.0) / rx).powi(2) + ((p.1 - win.1 / 2.0) / ry).powi(2) <= 1.0 + 1e-4
+}
+
+fn frame(pass: u32, passes: u32, done: bool) -> Frame {
+    Frame {
+        w: 32,
+        h: 18,
+        rgba: vec![200; 32 * 18 * 4],
+        pass,
+        passes,
+        done,
+    }
+}
+
+#[test]
+fn scene_menu_copy_in_order() {
+    let (mut e, _d) = open();
+    e.menu = Some(Target::SceneBead);
+    let s = build(&e, WIN);
+    assert_eq!(
+        texts(&s),
+        [
+            "Back to gallery",
+            "New",
+            "Render",
+            "Render size…",
+            "Save PNG…",
+            "Undo",
+            "Redo"
+        ]
+    );
+    let order: Vec<_> = s
+        .targets
+        .iter()
+        .filter_map(|(_, t)| match t {
+            Target::SceneMenu(a) => Some(*a),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, SceneAction::MENU);
+}
+
+#[test]
+fn add_pill_copy_in_order() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Add));
+    let s = build(&e, WIN);
+    assert_eq!(
+        texts(&s),
+        [
+            "Sphere", "Cube", "Cylinder", "Cone", "Torus", "Pyramid", "Disc", "Square", "Ground",
+            "Water", "Light"
+        ]
+    );
+    let order: Vec<_> = s
+        .targets
+        .iter()
+        .filter_map(|(_, t)| match t {
+            Target::Add(a) => Some(*a),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, AddItem::MENU);
+}
+
+#[test]
+fn object_menu_copy() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    e.menu = Some(Target::Object(id));
+    let s = build(&e, WIN);
+    assert_eq!(
+        texts(&s),
+        ["Duplicate", "Rename", "Hide", "Edit material", "Delete"]
+    );
+    for a in ObjectAction::MENU {
+        assert!(has(&s, Target::ObjectMenu(id, a)), "{a:?}");
+    }
+    e.scene.as_mut().unwrap().get_mut(id).unwrap().visible = false;
+    assert_eq!(texts(&build(&e, WIN))[2], "Show");
+}
+
+#[test]
+fn tool_beads_have_names_and_shortcuts_on_hover() {
+    let (mut e, _d) = open();
+    e.menu = None;
+    e.hover = Some(Target::Tool(Tool::Turn));
+    let s = build(&e, WIN);
+    assert!(
+        texts(&s).contains(&"Turn  R".to_string()),
+        "{:?}",
+        texts(&s)
+    );
+    for t in Tool::ALL {
+        assert!(has(&s, Target::Tool(t)));
+    }
+    // Black and white only: icons for each tool exist.
+    for name in ["select", "turn", "size", "plus", "camera", "sun"] {
+        assert!(
+            s.items
+                .iter()
+                .any(|i| matches!(i, Item::Icon { name: n, .. } if *n == name)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn sun_dome_round_trip() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Sky));
+    for (az, el) in [(120.0f32, 30.0f32), (0.0, 80.0), (270.0, 5.0), (45.0, 0.0)] {
+        {
+            let sky = &mut e.scene.as_mut().unwrap().sky;
+            (sky.sun_azimuth, sky.sun_elevation) = (az, el);
+        }
+        let s = build(&e, WIN);
+        let (x, y, r) = s
+            .targets
+            .iter()
+            .find_map(|(_, t)| match t {
+                Target::SunDome(x, y, r) => Some((*x, *y, *r)),
+                _ => None,
+            })
+            .expect("the dome");
+        let (c, r) = ((x as f32, y as f32), r as f32);
+        // The marker is drawn where the sun is.
+        let spot = dome_point(az, el, c, r);
+        assert!(
+            s.items
+                .iter()
+                .any(|i| matches!(i, Item::Dot { x, y, r: 7.0, .. }
+                if (x - spot.0).abs() < 1e-3 && (y - spot.1).abs() < 1e-3)),
+            "marker at {spot:?}"
+        );
+        // And pressing there gives the angles back.
+        let (a, l) = dome_angles(c, r, spot);
+        assert!((l - el).abs() < 1e-3, "{el} vs {l}");
+        if el < 89.0 {
+            assert!(((a - az + 180.0).rem_euclid(360.0) - 180.0).abs() < 1e-3);
+        }
+        // Pressing the dome through the editor sets the sun.
+        let mut e2 = open().0;
+        e2.set_tool(Some(Tool::Sky));
+        e2.on(
+            Input::Down {
+                at: spot,
+                button: Button::Primary,
+                mods: Mods::default(),
+            },
+            Some(Target::SunDome(x, y, r as i32)),
+        );
+        let sky = &e2.scene.as_ref().unwrap().sky;
+        assert!((sky.sun_elevation - el).abs() < 1e-2);
+    }
+}
+
+#[test]
+fn render_view_shows_progress_and_stop() {
+    let (mut e, _d) = open();
+    assert!(e.render.accept(1, frame(2, 5, false)));
+    assert!((e.render.progress() - 0.4).abs() < 1e-6);
+    let s = build(&e, WIN);
+    assert!(
+        texts(&s).contains(&"Rendering… 40 %".to_string()),
+        "{:?}",
+        texts(&s)
+    );
+    assert!(texts(&s).contains(&"Stop".to_string()));
+    assert!(has(&s, Target::Control(Control::RenderStop)));
+    assert!(!has(&s, Target::Control(Control::RenderSave)));
+    // The frame fills the oval's open middle, in its own shape.
+    // (The frame in hand is 32 x 18.)
+    let (x, y, w, h) = crate::view::render_frame_guide(WIN, 32.0 / 18.0);
+    assert!(s.items.iter().any(
+        |i| matches!(i, Item::Image { key, x: ix, y: iy, w: iw, h: ih, .. }
+        if key == "render" && (ix - (x + w / 2.0)).abs() < 1.0 && (iy - (y + h / 2.0)).abs() < 1.0
+            && (iw - w).abs() < 1.0 && (ih - h).abs() < 1.0)
+    ));
+    // No tools while rendering.
+    assert!(!has(&s, Target::Tool(Tool::Select)));
+    // Done: save and back.
+    assert!(e.render.accept(1, frame(5, 5, true)));
+    let s = build(&e, WIN);
+    assert!(texts(&s).contains(&"Save PNG…".to_string()));
+    assert!(texts(&s).contains(&"Back to editing".to_string()));
+    assert!(has(&s, Target::Control(Control::RenderSave)));
+    assert!(has(&s, Target::Control(Control::RenderBack)));
+    assert!(!has(&s, Target::Control(Control::RenderStop)));
+    // Before any frame it says 0 %.
+    let (mut e, _d) = open();
+    e.render.running = true;
+    e.render.showing = true;
+    assert!(texts(&build(&e, WIN)).contains(&"Rendering… 0 %".to_string()));
+}
+
+#[test]
+fn gallery_lists_recent() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().to_path_buf());
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let id = store.create();
+        store.save(&id, &crate::scene::new_scene(), None).unwrap();
+        ids.push(id);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut e = Editor::new(Store::new(dir.path().to_path_buf()));
+    e.on(Input::Resize(WIN), None);
+    let s = build(&e, WIN);
+    assert!(has(&s, Target::Start(StartAction::New)));
+    assert!(texts(&s).contains(&"New".to_string()));
+    for (n, r) in e.recent.iter().enumerate() {
+        assert!(has(&s, Target::Recent(n)));
+        let key = format!("recent:{}", r.id.0);
+        assert!(
+            s.items
+                .iter()
+                .any(|i| matches!(i, Item::Image { key: k, .. } if *k == key)),
+            "{key}"
+        );
+        assert!(!has(&s, Target::Forget(n)), "× only on hover");
+    }
+    // No editing beads in the gallery.
+    assert!(!has(&s, Target::Tool(Tool::Select)));
+    e.hover = Some(Target::Recent(1));
+    let s = build(&e, WIN);
+    assert!(texts(&s).contains(&e.recent[1].name));
+    assert!(has(&s, Target::Forget(1)));
+}
+
+#[test]
+fn every_bead_and_pill_is_inside_the_oval() {
+    for win in [(800.0f32, 600.0f32), (960.0, 680.0), (1200.0, 800.0)] {
+        let (mut e, _d) = open();
+        e.on(Input::Resize(win), None);
+        let id = sphere(&e);
+        let torus = e.scene.as_mut().unwrap().add(
+            ObjectKind::Shape(Shape::Torus { minor: 0.3 }),
+            Default::default(),
+            crate::scene::presets::preset("Gold").unwrap(),
+        );
+        let light = e.scene.as_mut().unwrap().add(
+            ObjectKind::Light(PointLight {
+                colour: [1.0; 3],
+                strength: 5.0,
+                range: 20.0,
+            }),
+            Default::default(),
+            crate::scene::presets::preset("Gold").unwrap(),
+        );
+        e.selected = Some(id);
+        type State = Box<dyn Fn(&mut Editor)>;
+        let mut states: Vec<State> = vec![Box::new(|_| {})];
+        for t in Tool::ALL {
+            states.push(Box::new(move |e| e.set_tool(Some(t))));
+        }
+        states.push(Box::new(|e| {
+            e.set_tool(Some(Tool::Select));
+            e.material_open = true;
+        }));
+        states.push(Box::new(|e| {
+            e.set_tool(Some(Tool::Select));
+            e.material_open = true;
+            e.picker = Some(ColourFor::Surface2);
+            e.naming_preset = Some("Mine".into());
+        }));
+        states.push(Box::new(|e| {
+            e.set_tool(Some(Tool::Sky));
+            e.picker = Some(ColourFor::SkyTop);
+        }));
+        states.push(Box::new(move |e| {
+            e.selected = Some(torus);
+        }));
+        states.push(Box::new(move |e| {
+            e.selected = Some(light);
+            e.picker = Some(ColourFor::Light);
+        }));
+        states.push(Box::new(|e| e.sizes_open = true));
+        states.push(Box::new(|e| e.menu = Some(Target::SceneBead)));
+        states.push(Box::new(move |e| e.menu = Some(Target::Object(id))));
+        states.push(Box::new(move |e| e.renaming = Some((id, "Ball".into()))));
+        for (n, st) in states.iter().enumerate() {
+            st(&mut e);
+            let s = build(&e, win);
+            for i in &s.items {
+                match *i {
+                    Item::Bead { x, y, r, .. } => {
+                        assert!(inside_oval((x, y), win), "bead {x},{y} state {n} {win:?}");
+                        let _ = r;
+                    }
+                    Item::Pill { x, y, w, h, .. } => {
+                        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                            let p = (x + sx * w / 2.0, y + sy * h / 2.0);
+                            assert!(
+                                inside_oval(p, win),
+                                "pill {x},{y} {w}x{h} state {n} {win:?}"
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn object_beads_show_balls_and_bulbs() {
+    let (mut e, _d) = open();
+    let light = e.scene.as_mut().unwrap().add(
+        ObjectKind::Light(PointLight {
+            colour: [1.0; 3],
+            strength: 5.0,
+            range: 20.0,
+        }),
+        Default::default(),
+        Material {
+            ..crate::scene::presets::preset("Gold").unwrap()
+        },
+    );
+    e.selected = Some(light);
+    let s = build(&e, WIN);
+    let sc = e.scene.as_ref().unwrap();
+    for o in &sc.objects {
+        assert!(has(&s, Target::Object(o.id)), "{}", o.name);
+        if let ObjectKind::Shape(_) = o.kind {
+            let key = ball_key(&o.material);
+            assert!(
+                s.items
+                    .iter()
+                    .any(|i| matches!(i, Item::Image { key: k, w, .. } if *k == key && *w > 10.0)),
+                "{} has its ball",
+                o.name
+            );
+        }
+    }
+    assert!(
+        s.items
+            .iter()
+            .any(|i| matches!(i, Item::Icon { name: "bulb", .. }))
+    );
+    // The selected one is marked.
+    assert!(
+        s.items
+            .iter()
+            .any(|i| matches!(i, Item::Bead { selected: true, .. }))
+    );
+}
+
+#[test]
+fn object_pill_rows() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    e.set_tool(Some(Tool::Select));
+    // Nothing selected: a hint.
+    assert!(texts(&build(&e, WIN)).iter().any(|t| t.contains("select")));
+    e.selected = Some(id);
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Sphere",
+            "Position",
+            "X ",
+            "Y ",
+            "Z ",
+            "Turn",
+            "Size",
+            "Edit material",
+        ],
+    );
+    for c in [
+        Control::PosX,
+        Control::PosY,
+        Control::PosZ,
+        Control::TurnX,
+        Control::TurnY,
+        Control::TurnZ,
+        Control::SizeX,
+        Control::SizeY,
+        Control::SizeZ,
+    ] {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+    assert!(has(&s, Target::ObjectMenu(id, ObjectAction::EditMaterial)));
+    assert!(!texts(&s).iter().any(|t| t.starts_with("Thickness")));
+    // Torus.
+    let t = e.scene.as_mut().unwrap().add(
+        ObjectKind::Shape(Shape::Torus { minor: 0.3 }),
+        Default::default(),
+        crate::scene::presets::preset("Gold").unwrap(),
+    );
+    e.selected = Some(t);
+    let s = build(&e, WIN);
+    assert!(texts(&s).iter().any(|t| t.starts_with("Thickness")));
+    assert!(has(&s, Target::Control(Control::TorusMinor)));
+    // Light.
+    let l = e.scene.as_mut().unwrap().add(
+        ObjectKind::Light(PointLight {
+            colour: [1.0; 3],
+            strength: 5.0,
+            range: 20.0,
+        }),
+        Default::default(),
+        crate::scene::presets::preset("Gold").unwrap(),
+    );
+    e.selected = Some(l);
+    let s = build(&e, WIN);
+    in_order(&s, &["Position", "Strength", "Range", "Color"]);
+    assert!(has(&s, Target::Control(Control::Colour(ColourFor::Light))));
+    assert!(!has(&s, Target::ObjectMenu(l, ObjectAction::EditMaterial)));
+    assert!(!has(&s, Target::Control(Control::TurnX)));
+    // A number being typed shows a cursor.
+    e.entering = Some((Control::PosX, "12".into()));
+    assert!(texts(&build(&e, WIN)).iter().any(|t| t.contains("12|")));
+}
+
+#[test]
+fn material_pill_copy_and_controls() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    e.selected = Some(id);
+    e.set_tool(Some(Tool::Select));
+    e.material_open = true;
+    let mut mine = crate::scene::presets::preset("Gold").unwrap();
+    mine.name = "Mine".into();
+    e.user_presets.push(mine);
+    let s = build(&e, (1200.0, 800.0));
+    in_order(
+        &s,
+        &[
+            "Color",
+            "Second color",
+            "Pattern",
+            "None",
+            "Checker",
+            "Marble",
+            "Wood",
+            "Stone",
+            "Noise",
+            "Clouds",
+            "Rust",
+            "Stripes",
+            "Rings",
+            "Pattern size",
+            "Gloss",
+            "Shine",
+            "Mirror",
+            "See-through",
+            "Bend",
+            "Bump",
+            "Save as preset…",
+        ],
+    );
+    // Presets: the 16 built-ins, then the owner's.
+    let presets: Vec<_> = s
+        .targets
+        .iter()
+        .filter_map(|(_, t)| match t {
+            Target::Control(Control::Preset(i)) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(presets, (0..17).collect::<Vec<_>>());
+    for p in [
+        Pattern::None,
+        Pattern::Checker,
+        Pattern::Marble,
+        Pattern::Wood,
+        Pattern::Stone,
+        Pattern::Noise,
+        Pattern::Clouds,
+        Pattern::Rust,
+        Pattern::Stripes,
+        Pattern::Rings,
+    ] {
+        assert!(has(&s, Target::Control(Control::Pattern(p))), "{p:?}");
+    }
+    for c in [
+        Control::Colour(ColourFor::Surface),
+        Control::Colour(ColourFor::Surface2),
+        Control::PatternScale,
+        Control::Gloss,
+        Control::Shine,
+        Control::Mirror,
+        Control::Clear,
+        Control::Bend,
+        Control::Bump,
+        Control::SavePreset,
+    ] {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+    // The live preview ball, 96 px.
+    assert!(s.items.iter().any(
+        |i| matches!(i, Item::Image { key, w, h, round: true, .. } if key == PREVIEW_KEY && *w == 96.0 && *h == 96.0)
+    ));
+    // Naming a preset shows what's typed.
+    e.naming_preset = Some("Sh".into());
+    assert!(texts(&build(&e, WIN)).iter().any(|t| t.contains("Sh|")));
+}
+
+#[test]
+fn sky_pill_copy() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Sky));
+    let s = build(&e, (1200.0, 800.0));
+    in_order(
+        &s,
+        &[
+            "Sky top",
+            "Horizon",
+            "Sun color",
+            "Sun strength",
+            "Haze",
+            "Fog  ",
+            "Fog height",
+            "Clouds",
+            "Cloud height",
+            "Ambient",
+        ],
+    );
+    for c in [
+        Control::Colour(ColourFor::SkyTop),
+        Control::Colour(ColourFor::SkyHorizon),
+        Control::Colour(ColourFor::Sun),
+        Control::SunStrength,
+        Control::Haze,
+        Control::Fog,
+        Control::FogHeight,
+        Control::CloudCover,
+        Control::CloudHeight,
+        Control::Ambient,
+    ] {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+}
+
+#[test]
+fn camera_pill_copy() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Camera));
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Look through camera",
+            "Set camera to this view",
+            "Field of view",
+            "Front",
+            "Top",
+            "Side",
+        ],
+    );
+    assert!(has(&s, Target::Control(Control::LookThrough)));
+    assert!(has(&s, Target::Control(Control::CameraFromView)));
+    assert!(has(&s, Target::Control(Control::Fov)));
+    for q in [
+        crate::view::Quick::Front,
+        crate::view::Quick::Top,
+        crate::view::Quick::Side,
+    ] {
+        assert!(has(&s, Target::Control(Control::QuickView(q))));
+    }
+}
+
+#[test]
+fn render_size_pill_copy() {
+    let (mut e, _d) = open();
+    e.sizes_open = true;
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "1920 × 1080",
+            "1280 × 720",
+            "1080 × 1080",
+            "3840 × 2160",
+            "Width",
+            "Height",
+            "Draft",
+            "Good",
+            "Best",
+        ],
+    );
+    for i in 0..4 {
+        assert!(has(&s, Target::Control(Control::SizePreset(i))));
+    }
+    assert!(has(&s, Target::Control(Control::RenderW)));
+    assert!(has(&s, Target::Control(Control::RenderH)));
+    for q in [
+        crate::scene::Quality::Draft,
+        crate::scene::Quality::Good,
+        crate::scene::Quality::Best,
+    ] {
+        assert!(has(&s, Target::Control(Control::Quality(q))));
+    }
+}
+
+#[test]
+fn colour_wheel_targets_are_whole_pixels() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Sky));
+    e.picker = Some(ColourFor::SkyTop);
+    let s = build(&e, (1200.0, 800.0));
+    let wheel = s.targets.iter().find_map(|(a, t)| match t {
+        Target::Wheel(ColourFor::SkyTop, x, y) => Some((*a, *x, *y)),
+        _ => None,
+    });
+    let (_, x, y) = wheel.expect("wheel");
+    assert!(s.items.iter().any(
+        |i| matches!(i, Item::Image { key, x: ix, y: iy, round: true, .. }
+        if key == super::wheel::WHEEL_KEY && *ix == x as f32 && *iy == y as f32)
+    ));
+    assert!(
+        s.targets.iter().any(
+            |(_, t)| matches!(t, Target::Shade(ColourFor::SkyTop, _, w) if *w == SHADE_W as i32)
+        )
+    );
+    // The pictures the renderer needs for it.
+    let pics = super::wheel::pics(&e, 2.0);
+    let keys: Vec<_> = pics.iter().map(|p| p.key.as_str()).collect();
+    assert_eq!(keys, [super::wheel::WHEEL_KEY, super::wheel::SHADE_KEY]);
+    assert_eq!(pics[0].w, (2.0 * WHEEL_R * 2.0) as u32);
+    assert_eq!(pics[0].rgba.len(), (pics[0].w * pics[0].h * 4) as usize);
+    // Centre of the wheel is white; the rim is clear outside.
+    let c = (pics[0].w / 2 * pics[0].w + pics[0].w / 2) as usize * 4;
+    assert!(
+        pics[0].rgba[c..c + 4].iter().all(|v| *v >= 245),
+        "white in the middle"
+    );
+    assert_eq!(pics[0].rgba[3], 0, "corner is clear");
+    e.picker = None;
+    assert!(super::wheel::pics(&e, 2.0).is_empty());
+}
+
+// ---- Balls -------------------------------------------------------------
+
+#[test]
+fn ball_keys_follow_the_look_not_the_name() {
+    let a = crate::scene::presets::preset("Gold").unwrap();
+    let mut b = a.clone();
+    b.name = "Other".into();
+    assert_eq!(material_key(&a), material_key(&b));
+    assert_eq!(ball_key(&a), ball_key(&b));
+    b.gloss = 0.123;
+    assert_ne!(material_key(&a), material_key(&b));
+    let mut c = a.clone();
+    c.pattern = Pattern::Rust;
+    assert_ne!(material_key(&a), material_key(&c));
+}
+
+#[test]
+fn thumbs_are_64px_and_cached() {
+    let (e, _d) = open();
+    let mut balls = Balls::new(|| {});
+    let t0 = Instant::now();
+    let pics = balls.sync(&e, t0);
+    let sc = e.scene.as_ref().unwrap();
+    for o in &sc.objects {
+        if let ObjectKind::Shape(_) = o.kind {
+            let p = pics
+                .iter()
+                .find(|p| p.key == ball_key(&o.material))
+                .expect("thumb");
+            assert_eq!((p.w, p.h), (64, 64));
+            assert_eq!(p.rgba.len(), 64 * 64 * 4);
+        }
+    }
+    let again = balls.sync(&e, t0);
+    let (a, b) = (
+        &pics[0],
+        again.iter().find(|p| p.key == pics[0].key).unwrap(),
+    );
+    assert!(std::sync::Arc::ptr_eq(&a.rgba, &b.rgba), "not drawn twice");
+    assert!(balls.wake_in(t0).is_none());
+    // No preview unless the material pill is open.
+    assert!(pics.iter().all(|p| p.key != PREVIEW_KEY));
+}
+
+#[test]
+fn preview_renders_off_thread_and_waits_150ms() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    e.selected = Some(id);
+    e.set_tool(Some(Tool::Select));
+    e.material_open = true;
+    let woke = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let w = woke.clone();
+    let mut balls = Balls::new(move || {
+        w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let t0 = Instant::now();
+    // The first one goes at once (there is nothing to show yet).
+    assert!(balls.sync(&e, t0).iter().all(|p| p.key != PREVIEW_KEY));
+    assert_eq!(balls.asked(), 1);
+    // The preview that isn't `old` yet (an old one stays up meanwhile).
+    let wait = |balls: &mut Balls, e: &Editor, t: Instant, old: Option<u64>| loop {
+        if let Some(p) = balls.sync(e, t).into_iter().find(|p| p.key == PREVIEW_KEY)
+            && Some(p.version) != old
+        {
+            return p;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let first = wait(&mut balls, &e, t0, None);
+    assert_eq!((first.w, first.h), (96, 96));
+    assert!(
+        woke.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the loop was woken"
+    );
+    // A change waits out the debounce; more changes restart it.
+    e.set_number(Control::Gloss, 50.0);
+    let t1 = t0 + Duration::from_secs(1);
+    balls.sync(&e, t1);
+    assert_eq!(balls.asked(), 1);
+    assert_eq!(balls.wake_in(t1), Some(DEBOUNCE));
+    e.set_number(Control::Gloss, 40.0);
+    let t2 = t1 + Duration::from_millis(100);
+    balls.sync(&e, t2);
+    assert_eq!(balls.asked(), 1, "restarted");
+    balls.sync(&e, t2 + Duration::from_millis(149));
+    assert_eq!(balls.asked(), 1);
+    assert_eq!(
+        balls.wake_in(t2 + Duration::from_millis(149)),
+        Some(Duration::from_millis(1))
+    );
+    let t3 = t2 + DEBOUNCE;
+    balls.sync(&e, t3);
+    assert_eq!(balls.asked(), 2);
+    let second = wait(&mut balls, &e, t3, Some(first.version));
+    assert_ne!(first.version, second.version);
+    // Pill shut: nothing more is asked.
+    e.material_open = false;
+    balls.sync(&e, t3 + Duration::from_secs(5));
+    assert_eq!(balls.asked(), 2);
+    assert!(balls.wake_in(t3).is_none());
+}
