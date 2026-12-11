@@ -187,7 +187,8 @@ pub fn geom_of(kind: &ObjectKind) -> Option<Geom> {
 
 /// The mesh of the fused blobs `b`, in their parent's space: marching
 /// cubes over their box ([`blob_mesh::blob_mesh`]), cached by `b.key` with
-/// the texts and logos (and against the same triangle budget).
+/// the texts and logos (and against the same triangle budget). For export;
+/// the preview builds its own (a drag would flood this cache).
 pub fn blob_mesh_of(b: &Blobs) -> Arc<MeshGeom> {
     if let Some(Geom::Mesh(m)) = with_cache(|c| c.get(b.key)) {
         return m;

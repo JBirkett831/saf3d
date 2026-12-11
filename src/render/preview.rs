@@ -11,8 +11,9 @@ use glam::{Mat3, Mat4, Vec2, Vec3};
 use glow::HasContext;
 
 use crate::editor::gizmo::Handle;
+use crate::geom::blob_mesh::blob_mesh;
 use crate::geom::terrain_mesh::terrain_mesh;
-use crate::geom::{Geom, Picture, blob_mesh_of, geom_key, geom_of, texture_of};
+use crate::geom::{Geom, Picture, geom_key, geom_of, texture_of};
 use crate::mesh::{Mesh, mesh_for};
 use crate::scene::{
     Combine, Drive, LampShape, Layout, Mapping, Material, Object, ObjectKind, Pattern, Rgb, Scene,
@@ -810,10 +811,13 @@ impl Preview {
         for d in blob_draws(scene, &lay, &chosen) {
             let o = &scene.objects[d.first];
             let blobs = d.blobs;
+            // Built here, not through the geometry cache: a drag makes a
+            // new mesh every frame, which mustn't push out texts, logos
+            // and terrains. The GPU copy is kept by the set's key.
             let Some(key) = self.ensure_with(MeshKey::Geom(blobs.key), || {
-                let g = blob_mesh_of(&blobs);
+                let mesh = blob_mesh(&blobs);
                 // Too weak to show: nothing to draw.
-                (!g.mesh.tri.is_empty()).then(|| upload(gl, &g.mesh, None))
+                (!mesh.tri.is_empty()).then(|| upload(gl, &mesh, None))
             }) else {
                 continue;
             };
@@ -1031,7 +1035,7 @@ impl Preview {
             Some(match geom_of(kind)? {
                 Geom::Prim(s) => upload(gl, &mesh_for(&s), None),
                 Geom::Mesh(g) => upload(gl, &g.mesh, None),
-                Geom::Blobs(b) => upload(gl, &blob_mesh_of(&b).mesh, None),
+                Geom::Blobs(b) => upload(gl, &blob_mesh(&b), None),
                 Geom::Picture(g) => upload(gl, &picture_quad(g.half), Some(&g.pic)).map(|mut m| {
                     m.uv_per_unit = [0.5 / g.half.x, -0.5 / g.half.y];
                     m

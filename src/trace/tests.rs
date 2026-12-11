@@ -3732,7 +3732,7 @@ fn two_blobs_fuse_when_close_split_when_far() {
         }
         (s, a, b)
     };
-    let (s, a, b) = scene(1.6, false);
+    let (s, a, _) = scene(1.6, false);
     let t = Tracer::new(&s, (64, 36));
     // Down through the middle: the bridge.
     let (id, h, inside) = t.nearest_detail(&down(0.0)).expect("fused: a bridge");
@@ -3754,7 +3754,6 @@ fn two_blobs_fuse_when_close_split_when_far() {
     let (_, out, inside) = t.nearest_detail(&inner).unwrap();
     assert!(inside);
     assert!((enter + 0.01 + out.t - (5.0 + 0.8 + 0.5f32.sqrt())).abs() < 1e-3);
-    let _ = b;
     // Each in its own group: no bridge, two balls.
     let (s, ..) = scene(1.6, true);
     let t = Tracer::new(&s, (64, 36));
@@ -3846,23 +3845,52 @@ fn blob_cluster() -> (Scene, u64) {
     (s, g)
 }
 
-/// The traced surface matches the marching-cubes mesh pixel for pixel
-/// (to the grid's error, ≤ 1%), grazing edges and all: the step bound
-/// misses nothing.
-#[test]
-fn blob_surface_has_no_holes() {
-    let (s, _) = blob_cluster();
-    let (w, h) = (64, 64);
-    let t = Tracer::new(&s, (w, h));
+/// 64 blobs packed 4×4×4, jittered, in a turned group: one fused set,
+/// every ray through many of them.
+fn packed_64() -> Scene {
+    let mut s = empty(Camera::look_at(
+        Vec3::new(3.0, 3.5, 5.5),
+        Vec3::new(0.0, 1.2, 0.0),
+        40.0,
+    ));
+    let mut kids = Vec::new();
+    for k in 0..64u32 {
+        let (i, j, l) = (k % 4, (k / 4) % 4, k / 16);
+        let r = |n: u32| (hash(k * 7 + n) >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+        let pos = Vec3::new(i as f32, j as f32, l as f32) * 0.55 - Vec3::splat(0.825)
+            + Vec3::new(r(1), r(2), r(3)) * 0.2;
+        let at = Transform {
+            pos,
+            turn: Vec3::new(r(4), r(5), r(6)) * 90.0,
+            size: Vec3::new(0.55 + r(7) * 0.2, 0.5 + r(8) * 0.2, 0.6 + r(9) * 0.2),
+        };
+        let b = blob(&mut s, 0.7 + r(10) * 0.6, at, matte(RED));
+        kids.push((b, crate::scene::Combine::Normal));
+    }
+    group_of(
+        &mut s,
+        Transform {
+            pos: Vec3::new(0.0, 1.2, 0.0),
+            turn: Vec3::new(15.0, 30.0, -10.0),
+            size: Vec3::ONE,
+        },
+        &kids,
+    );
+    s
+}
+
+/// Pixels of a `w`×`h` view where the traced blobs and their sets'
+/// marching-cubes meshes disagree, and how many the tracer covers.
+fn mesh_mask_differs(s: &Scene, w: u32, h: u32) -> (usize, usize) {
+    let t = Tracer::new(s, (w, h));
     let lay = s.layout();
-    let meshes: Vec<(Prepared, crate::geom::Geom)> = blob::sets(&s, &lay, |i| lay.shown[i])
+    let meshes: Vec<(Prepared, crate::geom::Geom)> = blob::sets(s, &lay, |i| lay.shown[i])
         .into_iter()
         .map(|set| {
             let g = crate::geom::Geom::Mesh(crate::geom::blob_mesh_of(&set.blobs));
             (Prepared::new(1, &g, set.world), g)
         })
         .collect();
-    assert_eq!(meshes.len(), 2, "the group's set, and the top-level one");
     let (mut differ, mut shown) = (0, 0);
     for y in 0..h {
         for x in 0..w {
@@ -3875,8 +3903,39 @@ fn blob_surface_has_no_holes() {
             differ += usize::from(traced != meshed);
         }
     }
+    (differ, shown)
+}
+
+/// R84: 64 overlapping blobs fuse into one set, and its surface has no
+/// holes: the 256-step cap is per stretch, so long rays through many
+/// blobs don't run out.
+#[test]
+fn sixty_four_fused_blobs_no_holes() {
+    let s = packed_64();
+    let lay = s.layout();
+    let sets = blob::sets(&s, &lay, |i| lay.shown[i]);
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].blobs.len(), 64);
+    let (differ, shown) = mesh_mask_differs(&s, 64, 64);
+    eprintln!("64 packed: {differ} of 4096 differ, {shown} shown");
     assert!(shown > 600, "the blobs fill the view: {shown}");
-    assert!(differ * 100 <= (w * h) as usize, "{differ} pixels differ");
+    assert!(differ * 100 <= 64 * 64, "{differ} pixels differ");
+    assert!(image(&s, 32, 32).iter().all(|c| finite(*c)));
+}
+
+/// The traced surface matches the marching-cubes mesh pixel for pixel
+/// (to the grid's error, ≤ 1%), grazing edges and all: the step bound
+/// misses nothing.
+#[test]
+fn blob_surface_has_no_holes() {
+    let (s, _) = blob_cluster();
+    let lay = s.layout();
+    let sets = blob::sets(&s, &lay, |i| lay.shown[i]);
+    assert_eq!(sets.len(), 2, "the group's set, and the top-level one");
+    let (differ, shown) = mesh_mask_differs(&s, 64, 64);
+    eprintln!("cluster: {differ} of 4096 differ, {shown} shown");
+    assert!(shown > 600, "the blobs fill the view: {shown}");
+    assert!(differ * 100 <= 64 * 64, "{differ} pixels differ");
     let img = image(&s, 48, 48);
     assert!(img.iter().all(|c| finite(*c)));
 }
@@ -4009,6 +4068,8 @@ fn blob_speed() {
     group_of(&mut s, Transform::default(), &kids);
     let took = timed(&s);
     eprintln!("reference + 8 fused blobs, 1920x1080 Good: {took:?}");
+    let took = timed(&packed_64());
+    eprintln!("64 packed fused blobs, 1920x1080 Good: {took:?}");
     // What a drag costs the preview: the set's mesh, made afresh.
     let lay = s.layout();
     for n in [8, 64] {
