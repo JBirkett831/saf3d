@@ -1,5 +1,7 @@
 //! Terrain heights: a square grid of heights 0..1 over x, z in [-1, 1].
 
+pub mod brush;
+pub mod erode;
 pub mod generate;
 
 use std::sync::{Arc, Mutex};
