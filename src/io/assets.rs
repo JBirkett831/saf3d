@@ -16,10 +16,14 @@ pub fn init(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
-/// The asset folder (the default data folder's `assets` if `init` wasn't called).
+/// The asset folder (the default data folder's `assets` if `init` wasn't
+/// called; in tests, always a temp folder, never the owner's).
 pub fn dir() -> PathBuf {
-    DIR.get_or_init(|| super::Store::default_root().join("assets"))
-        .clone()
+    #[cfg(not(test))]
+    let fallback = || super::Store::default_root().join("assets");
+    #[cfg(test)]
+    let fallback = || test_path().clone();
+    DIR.get_or_init(fallback).clone()
 }
 
 /// FNV-1a, 64 bits. Written out so names stay stable across Rust versions.
@@ -75,18 +79,35 @@ pub fn path(name: &str) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// The text of every scene folder's scene.json, including `.old` and
+/// `.tmp.*` folders mid-save. `None` if any can't be read (or isn't there
+/// yet): that scene might name any asset.
+fn scene_texts(store_root: &Path) -> Option<Vec<String>> {
+    let rd = match std::fs::read_dir(store_root.join("scenes")) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut texts = Vec::new();
+    for e in rd {
+        let e = e.ok()?;
+        if e.file_type().ok()?.is_dir() {
+            texts.push(std::fs::read_to_string(e.path().join("scene.json")).ok()?);
+        }
+    }
+    Some(texts)
+}
+
 /// Removes assets older than `older_than` that no kept scene names.
-/// Returns how many it removed.
+/// Returns how many it removed. If any scene can't be read, it removes
+/// nothing.
 pub fn sweep(store_root: &Path, older_than: Duration) -> usize {
     let Ok(rd) = std::fs::read_dir(dir()) else {
         return 0;
     };
-    let scenes: Vec<String> = std::fs::read_dir(store_root.join("scenes"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| std::fs::read_to_string(e.path().join("scene.json")).ok())
-        .collect();
+    let Some(scenes) = scene_texts(store_root) else {
+        return 0;
+    };
     let now = SystemTime::now();
     let mut removed = 0;
     for e in rd.flatten() {
@@ -111,9 +132,13 @@ pub fn sweep(store_root: &Path, older_than: Duration) -> usize {
 /// For tests: the asset folder becomes one temp folder, made once and kept.
 #[cfg(test)]
 pub fn test_dir() {
+    init(test_path().clone());
+}
+
+#[cfg(test)]
+fn test_path() -> &'static PathBuf {
     static T: OnceLock<PathBuf> = OnceLock::new();
-    let p = T.get_or_init(|| tempfile::tempdir().expect("tempdir").keep());
-    init(p.clone());
+    T.get_or_init(|| tempfile::tempdir().expect("tempdir").keep())
 }
 
 #[cfg(test)]
@@ -168,9 +193,14 @@ mod tests {
         utimensat(CWD, p, &ts, AtFlags::empty()).unwrap();
     }
 
+    /// Sweeps share the test asset folder: one at a time, so one test's
+    /// sweep can't take another's aged assets.
+    static SWEEPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn sweep_keeps_referenced_and_young() {
         test_dir();
+        let _one = SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
         let day = 86_400;
         let kept = put(b"referenced asset", "svg").unwrap();
         let gone = put(b"old unnamed asset", "svg").unwrap();
@@ -194,5 +224,51 @@ mod tests {
         assert!(path(&young).is_some());
         assert!(path(&again).is_some(), "added again: young");
         assert!(path(&gone).is_none());
+    }
+
+    /// A scene folder whose scene.json can't be read (mid-save, or
+    /// damaged) may name any asset: the sweep keeps everything.
+    #[test]
+    fn sweep_keeps_all_if_a_scene_is_unreadable() {
+        test_dir();
+        let day = 86_400;
+        let week = Duration::from_secs(7 * day as u64);
+        let mk = |sub: &str| {
+            let root = tempfile::tempdir().unwrap();
+            let ok = root.path().join("scenes/1abc");
+            std::fs::create_dir_all(&ok).unwrap();
+            std::fs::write(ok.join("scene.json"), "{}").unwrap();
+            std::fs::create_dir_all(root.path().join("scenes").join(sub)).unwrap();
+            root
+        };
+        let _one = SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
+        // (scene folder, scene.json is there but unreadable)
+        let cases = [
+            ("2def", true),
+            ("2def.old", true),
+            ("2def.tmp.1.0", true),
+            ("3fed", false),
+            ("3fed.tmp.1.0", false),
+        ];
+        for (sub, unreadable) in cases {
+            let a = put(format!("asset of {sub}").as_bytes(), "svg").unwrap();
+            age(&path(&a).unwrap(), 10 * day);
+            let root = mk(sub);
+            if unreadable {
+                // A folder where scene.json should be: reading it fails.
+                let sd = root.path().join("scenes").join(sub);
+                std::fs::create_dir_all(sd.join("scene.json")).unwrap();
+            }
+            assert_eq!(sweep(root.path(), week), 0, "{sub}");
+            assert!(path(&a).is_some(), "{sub}: kept");
+        }
+    }
+
+    /// Tests never see the real data folder, even without `test_dir`.
+    #[test]
+    fn test_builds_never_use_the_real_folder() {
+        let d = dir();
+        assert!(d.starts_with(std::env::temp_dir()), "{}", d.display());
+        assert_ne!(d, super::super::Store::default_root().join("assets"));
     }
 }
