@@ -135,6 +135,7 @@ fn add_menu_order() {
             "Pyramid",
             "Disc",
             "Square",
+            "Blob",
             "Ground",
             "Water",
             "Slab",
@@ -2724,4 +2725,45 @@ fn flat_members_hide_combine_row() {
     let plan = crate::trace::csg::Plan::new(sc);
     let i = sc.objects.iter().position(|o| o.id == disc).unwrap();
     assert_eq!(plan.role[i], Combine::Normal);
+}
+
+/// A blob's pill: Strength before its material; in a group, Combine too.
+#[test]
+fn blob_pill_has_strength() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Select));
+    let b = e.scene.as_mut().unwrap().add(
+        ObjectKind::Shape(Shape::Blob { strength: 1.0 }),
+        Default::default(),
+        crate::scene::presets::preset("Plastic").unwrap(),
+    );
+    e.selected = Some(b);
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &["Position", "Turn", "Size", "Strength", "Edit material"],
+    );
+    assert!(has(&s, Target::Control(Control::BlobStrength)));
+    assert!(!has(
+        &s,
+        Target::Control(Control::Combine(crate::scene::Combine::Cuts))
+    ));
+    let g = e.scene.as_mut().unwrap().add(
+        ObjectKind::Group,
+        Default::default(),
+        crate::scene::presets::preset("Plastic").unwrap(),
+    );
+    e.scene.as_mut().unwrap().get_mut(b).unwrap().parent = Some(g);
+    let s = build(&e, WIN);
+    in_order(&s, &["Combine", "Strength", "Edit material"]);
+    assert!(has(
+        &s,
+        Target::Control(Control::Combine(crate::scene::Combine::Cuts))
+    ));
+    // A sphere has no Strength.
+    e.selected = Some(sphere(&e));
+    assert!(!has(
+        &build(&e, WIN),
+        Target::Control(Control::BlobStrength)
+    ));
 }

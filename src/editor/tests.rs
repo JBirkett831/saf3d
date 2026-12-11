@@ -226,6 +226,7 @@ fn copy_in_order() {
             "Pyramid",
             "Disc",
             "Square",
+            "Blob",
             "Ground",
             "Water",
             "Slab",
@@ -1300,7 +1301,7 @@ fn bottom(o: &crate::scene::Object) -> f32 {
     let lo = match geom_of(&o.kind).expect("has geometry") {
         Geom::Mesh(m) => m.bounds().0.y,
         Geom::Picture(p) => -p.half.y,
-        Geom::Prim(_) => panic!("a primitive"),
+        Geom::Prim(_) | Geom::Blobs(_) => panic!("a primitive"),
     };
     o.at.pos.y + lo * o.at.size.y
 }
@@ -4955,4 +4956,59 @@ fn grouping_in_a_solid_keeps_its_shape() {
     assert_eq!(obj(&e, h).combine, Combine::Normal);
     assert_eq!(obj(&e, cube).combine, Combine::Normal);
     assert_eq!(obj(&e, cube2).combine, Combine::Normal);
+}
+
+/// A blob is added resting on the ground by its surface, in Plastic; its
+/// Strength is 0.1..2, one undo step; picking a fused set picks the blob
+/// under the pointer.
+#[test]
+fn blob_added_strength_and_picked() {
+    let (mut e, _d) = open();
+    click(
+        &mut e,
+        Target::Add(AddItem::Shape(Shape::Blob { strength: 1.0 })),
+    );
+    let o = scene(&e).objects.last().unwrap();
+    let (a, pos) = (o.id, o.at.pos);
+    assert_eq!(o.kind, ObjectKind::Shape(Shape::Blob { strength: 1.0 }));
+    assert_eq!(o.material.name, "Plastic");
+    assert!((pos.y - 0.5f32.sqrt()).abs() < 1e-4, "{pos}");
+    assert_eq!(e.selected, Some(a));
+    assert_eq!(e.number(Control::BlobStrength), Some(1.0));
+    e.set_number(Control::BlobStrength, 5.0);
+    assert_eq!(e.number(Control::BlobStrength), Some(2.0));
+    e.set_number(Control::BlobStrength, 0.0);
+    assert_eq!(e.number(Control::BlobStrength), Some(0.1));
+    e.undo();
+    assert_eq!(e.number(Control::BlobStrength), Some(2.0));
+    e.undo();
+    assert_eq!(e.number(Control::BlobStrength), Some(1.0));
+    e.selected = Some(sphere(&e));
+    assert_eq!(e.number(Control::BlobStrength), None, "a sphere has none");
+    // Out from behind the sphere, a second blob beside it: one surface,
+    // but each picks itself.
+    let pos = Vec3::new(-2.5, pos.y, 1.0);
+    e.scene.as_mut().unwrap().get_mut(a).unwrap().at.pos = pos;
+    let b = e.scene.as_mut().unwrap().add(
+        ObjectKind::Shape(Shape::Blob { strength: 1.0 }),
+        crate::scene::Transform {
+            pos: pos + Vec3::new(1.2, 0.0, 0.0),
+            ..Default::default()
+        },
+        crate::scene::presets::preset("Plastic").unwrap(),
+    );
+    assert_eq!(e.pick(scr(&e, pos + Vec3::new(1.4, 0.0, 0.0))), Some(b));
+    assert_eq!(e.pick(scr(&e, pos - Vec3::new(0.3, 0.0, 0.0))), Some(a));
+    // In a solid too: the blob, not the set's first.
+    let g = e.scene.as_mut().unwrap().add(
+        ObjectKind::Group,
+        Default::default(),
+        crate::scene::presets::preset("Plastic").unwrap(),
+    );
+    for k in [a, b] {
+        let o = e.scene.as_mut().unwrap().get_mut(k).unwrap();
+        o.parent = Some(g);
+        o.combine = crate::scene::Combine::Joins;
+    }
+    assert_eq!(e.pick(scr(&e, pos + Vec3::new(1.4, 0.0, 0.0))), Some(b));
 }

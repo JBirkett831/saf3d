@@ -1,6 +1,7 @@
 //! The ray tracer: a prepared scene (`Tracer`), Whitted shading (`shade.rs`),
 //! and the progressive multi-core render.
 
+pub mod blob;
 pub mod csg;
 pub mod noise;
 pub mod pattern;
@@ -381,6 +382,23 @@ impl Tracer {
                     }
                 }
             }
+        }
+        // Blobs fuse: a set traces as one body, the first blob's (its
+        // material, its part in a solid).
+        for set in blob::sets(scene, &lay, |i| lay.shown[i]) {
+            let first = set.members[0];
+            let o = &scene.objects[first];
+            let geom = Geom::Blobs(set.blobs);
+            obj_at[first] = Some(objs.len());
+            objs.push(Obj {
+                p: Prepared::new(o.id, &geom, set.world),
+                geom,
+                texs: textures_for(&o.material, None),
+                m: o.material.clone(),
+                look: None,
+                vol: o.material.volume.clone(),
+                member: plan.member(first),
+            });
         }
         let mut solids = Vec::new();
         if !plan.is_empty() {

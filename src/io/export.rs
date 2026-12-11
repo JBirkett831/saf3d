@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use glam::{Mat3, Mat4, Vec3};
 use serde_json::{Value, json};
 
-use crate::geom::{Geom, geom_of};
+use crate::geom::{Geom, blob_mesh_of, geom_of};
 use crate::io::png::write_atomic;
 use crate::mesh::{Mesh, mesh_for};
 use crate::render::preview::picture_quad;
 use crate::scene::{Layout, Material, Object, ObjectKind, Scene, Shape};
+use crate::trace::blob;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -47,6 +48,9 @@ pub fn format_for(path: &Path, filter: Option<&str>) -> (Format, PathBuf) {
 struct Item<'a> {
     obj: &'a Object,
     world: Mat4,
+    /// Its matrix within its group: `None`, the object's own; a fused set
+    /// of blobs, whose mesh is in its group's space, has none.
+    own: Option<Mat4>,
     mesh: Mesh,
     png: Option<Vec<u8>>,
 }
@@ -88,7 +92,34 @@ fn chosen<'a>(scene: &'a Scene, lay: &Layout, only: Option<u64>) -> Vec<&'a Obje
 
 fn items<'a>(scene: &'a Scene, lay: &Layout, only: Option<u64>) -> Vec<Item<'a>> {
     let mut v = Vec::new();
-    for obj in chosen(scene, lay, only) {
+    let picked = chosen(scene, lay, only);
+    // Blobs go out fused (those going out), each set once, where its
+    // first blob is, as that blob.
+    let mut sets: HashMap<usize, blob::Set> = HashMap::new();
+    if picked.iter().any(|o| is_blob(&o.kind)) {
+        let going: HashSet<usize> = picked.iter().filter_map(|o| lay.index(o.id)).collect();
+        sets = blob::sets(scene, lay, |i| going.contains(&i))
+            .into_iter()
+            .map(|s| (s.members[0], s))
+            .collect();
+    }
+    for obj in picked {
+        if is_blob(&obj.kind) {
+            let Some(set) = lay.index(obj.id).and_then(|i| sets.remove(&i)) else {
+                continue;
+            };
+            let mesh = blob_mesh_of(&set.blobs).mesh.clone();
+            if !mesh.tri.is_empty() {
+                v.push(Item {
+                    obj,
+                    world: set.world,
+                    own: Some(Mat4::IDENTITY),
+                    mesh,
+                    png: None,
+                });
+            }
+            continue;
+        }
         if matches!(
             obj.kind,
             ObjectKind::Light(_)
@@ -102,6 +133,7 @@ fn items<'a>(scene: &'a Scene, lay: &Layout, only: Option<u64>) -> Vec<Item<'a>>
         let (mesh, png) = match g {
             Geom::Prim(s) => (mesh_for(&s), None),
             Geom::Mesh(m) => (m.mesh.clone(), None),
+            Geom::Blobs(b) => (blob_mesh_of(&b).mesh.clone(), None),
             Geom::Picture(p) => (picture_quad(p.half), Some(p.pic.encode_png())),
         };
         if mesh.pos.is_empty() || mesh.tri.is_empty() {
@@ -110,11 +142,16 @@ fn items<'a>(scene: &'a Scene, lay: &Layout, only: Option<u64>) -> Vec<Item<'a>>
         v.push(Item {
             obj,
             world: lay.index(obj.id).map_or(Mat4::IDENTITY, |i| lay.world[i]),
+            own: None,
             mesh,
             png,
         });
     }
     v
+}
+
+fn is_blob(k: &ObjectKind) -> bool {
+    matches!(k, ObjectKind::Shape(Shape::Blob { .. }))
 }
 
 /// The one flat material `o` is written with: a terrain's Flats (its own
@@ -395,9 +432,13 @@ fn glb(scene: &Scene, lay: &Layout, only: Option<u64>, items: &[Item]) -> Vec<u8
             .parent
             .filter(|_| lay.top[i] != *id)
             .and_then(|p| node_of.get(&p).copied());
+        let (own, world) = match items.get(n) {
+            Some(it) => (it.own.unwrap_or_else(|| o.at.matrix()), it.world),
+            None => (o.at.matrix(), lay.world[i]),
+        };
         let mat = match up {
-            Some(_) => o.at.matrix(),
-            None => lay.world[i],
+            Some(_) => own,
+            None => world,
         };
         nodes[n]["matrix"] = json!(mat.to_cols_array());
         match up {
@@ -592,6 +633,75 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&sphere) && !ids.contains(&pic));
+    }
+
+    /// A fused set of blobs goes out once, as its first blob (name and
+    /// material), its mesh in its group's space; picked alone, a blob is
+    /// its own set.
+    #[test]
+    fn blob_set_exports_once() {
+        let mut s = new_scene();
+        s.objects.clear();
+        let blob = |s: &mut Scene, x: f32, name: &str| {
+            let at = Transform {
+                pos: Vec3::new(x, 0.0, 0.0),
+                ..Transform::default()
+            };
+            let id = s.add(
+                ObjectKind::Shape(Shape::Blob { strength: 1.0 }),
+                at,
+                Material::default(),
+            );
+            s.get_mut(id).unwrap().name = name.into();
+            id
+        };
+        blob(&mut s, 0.0, "a");
+        blob(&mut s, 1.2, "b");
+        let g = s.add(
+            ObjectKind::Group,
+            Transform {
+                pos: Vec3::new(0.0, 3.0, 0.0),
+                ..Transform::default()
+            },
+            Material::default(),
+        );
+        let (c, d) = (blob(&mut s, 0.0, "c"), blob(&mut s, 1.2, "d"));
+        for k in [c, d] {
+            s.get_mut(k).unwrap().parent = Some(g);
+        }
+        let lay = s.layout();
+        let all = items(&s, &lay, None);
+        let names: Vec<&str> = all.iter().map(|i| i.obj.name.as_str()).collect();
+        assert_eq!(names, ["a", "c"]);
+        // In the group's space, placed by it.
+        assert_eq!(all[1].world, s.world_matrix(g));
+        let (lo, hi) = crate::geom::bvh::mesh_bounds(&all[1].mesh);
+        assert!(lo.y < -0.6 && hi.y > 0.6 && hi.y < 1.0, "{lo} {hi}");
+        assert!(lo.x < -0.6 && hi.x > 1.8, "both fused: {lo} {hi}");
+        // A group going out carries its set's node, unmoved.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("b.glb");
+        export(&s, None, &p, Format::Glb).unwrap();
+        let gl = gltf::Gltf::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(gl.meshes().count(), 2);
+        let node = |n: &str| gl.nodes().find(|x| x.name() == Some(n)).unwrap();
+        let ident = Mat4::IDENTITY.to_cols_array_2d();
+        assert_eq!(node("c").transform().matrix(), ident);
+        assert!(node("Group").children().any(|k| k.name() == Some("c")));
+        assert_eq!(node("a").transform().matrix(), ident);
+        // OBJ: in the world.
+        let p = dir.path().join("b.obj");
+        export(&s, None, &p, Format::Obj).unwrap();
+        let txt = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(txt.lines().filter(|l| l.starts_with("o ")).count(), 2);
+        // One blob alone: its own set; the group: its set.
+        let one = items(&s, &lay, Some(d));
+        assert_eq!(one.len(), 1);
+        let (lo, hi) = crate::geom::bvh::mesh_bounds(&one[0].mesh);
+        assert!(hi.x - lo.x < 1.6, "d alone: {lo} {hi}");
+        let grp = items(&s, &lay, Some(g));
+        assert_eq!(grp.len(), 1);
+        assert_eq!(grp[0].obj.id, c);
     }
 
     #[test]

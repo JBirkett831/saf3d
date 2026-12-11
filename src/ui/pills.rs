@@ -499,8 +499,14 @@ impl B<'_> {
             // A group has no material of its own.
             ObjectKind::Group => {}
             kind => {
-                if matches!(kind, ObjectKind::Shape(Shape::Torus { .. })) {
-                    rows.push(num(ed, Control::TorusMinor, "Thickness", ""));
+                match kind {
+                    ObjectKind::Shape(Shape::Torus { .. }) => {
+                        rows.push(num(ed, Control::TorusMinor, "Thickness", ""));
+                    }
+                    ObjectKind::Shape(Shape::Blob { .. }) => {
+                        rows.push(num(ed, Control::BlobStrength, "Strength", ""));
+                    }
+                    _ => {}
                 }
                 rows.push(Row::Swatch(
                     "Edit material".into(),

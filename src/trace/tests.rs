@@ -3692,3 +3692,390 @@ fn slab_pond_cut_by_sphere() {
     assert!(img.iter().any(|c| is_red(*c)));
     assert!(img.iter().any(|c| c[1] > 2.0 * c[0] && c[1] > 2.0 * c[2]));
 }
+
+// ---- Blobs ---------------------------------------------------------------------
+
+fn blob(s: &mut Scene, strength: f32, at: Transform, m: Material) -> u64 {
+    s.add(ObjectKind::Shape(Shape::Blob { strength }), at, m)
+}
+
+/// Straight down at (x, 0) from y = 5.
+fn down(x: f32) -> Ray {
+    down_at(x, 0.0)
+}
+
+/// Two unit blobs 1.6 apart (x = ±0.8, alone each a ball of radius √½)
+/// fuse: their field between them is 0.259, over the surface's 0.25. In
+/// different groups they don't, nor 2.6 apart.
+#[test]
+fn two_blobs_fuse_when_close_split_when_far() {
+    let scene = |gap: f32, apart: bool| {
+        let mut s = empty(Camera::look_at(Vec3::new(0.0, 0.0, 8.0), Vec3::ZERO, 40.0));
+        let a = blob(
+            &mut s,
+            1.0,
+            place(Vec3::new(-gap / 2.0, 0.0, 0.0), 1.0),
+            matte(RED),
+        );
+        let b = blob(
+            &mut s,
+            1.0,
+            place(Vec3::new(gap / 2.0, 0.0, 0.0), 1.0),
+            matte(GREEN),
+        );
+        if apart {
+            group_of(
+                &mut s,
+                Transform::default(),
+                &[(a, crate::scene::Combine::Normal)],
+            );
+        }
+        (s, a, b)
+    };
+    let (s, a, b) = scene(1.6, false);
+    let t = Tracer::new(&s, (64, 36));
+    // Down through the middle: the bridge.
+    let (id, h, inside) = t.nearest_detail(&down(0.0)).expect("fused: a bridge");
+    assert!(id == a && !inside, "the set is the first blob's");
+    assert!(h.t > 4.9 && h.t < 5.0, "{}", h.t);
+    assert!(h.n.distance(Vec3::Y) < 1e-3, "{}", h.n);
+    // The first blob's material, all over.
+    assert!(is_red(t.hit_colour(&down(0.7)).unwrap()));
+    // Along x: one stretch through both.
+    let along = Ray {
+        o: Vec3::new(-5.0, 0.0, 0.0),
+        d: Vec3::X,
+    };
+    let enter = t.nearest_hit(&along).unwrap().1;
+    let inner = Ray {
+        o: along.at(enter + 0.01),
+        d: Vec3::X,
+    };
+    let (_, out, inside) = t.nearest_detail(&inner).unwrap();
+    assert!(inside);
+    assert!((enter + 0.01 + out.t - (5.0 + 0.8 + 0.5f32.sqrt())).abs() < 1e-3);
+    let _ = b;
+    // Each in its own group: no bridge, two balls.
+    let (s, ..) = scene(1.6, true);
+    let t = Tracer::new(&s, (64, 36));
+    assert!(t.nearest_hit(&down(0.0)).is_none(), "not fused");
+    assert!(t.nearest_hit(&down(-0.8)).is_some() && t.nearest_hit(&down(0.8)).is_some());
+    let (_, h, _) = t.nearest_detail(&down(0.8)).unwrap();
+    assert!(
+        (h.t - (5.0 - 0.5f32.sqrt())).abs() < 1e-4,
+        "a ball alone: {}",
+        h.t
+    );
+    // Far apart: two balls.
+    let (s, ..) = scene(2.6, false);
+    let t = Tracer::new(&s, (64, 36));
+    assert!(t.nearest_hit(&down(0.0)).is_none(), "too far to fuse");
+    let enter = t.nearest_hit(&along).unwrap().1;
+    let (_, out, inside) = t
+        .nearest_detail(&Ray {
+            o: along.at(enter + 0.01),
+            d: Vec3::X,
+        })
+        .unwrap();
+    assert!(
+        inside && out.t < 1.5,
+        "the first ball's far side: {}",
+        out.t
+    );
+}
+
+/// Some blobs fused, turned and sized, in a turned and sized group; and
+/// two top-level ones, one behind the camera.
+fn blob_cluster() -> (Scene, u64) {
+    let mut s = empty(Camera::look_at(
+        Vec3::new(2.0, 2.5, 6.0),
+        Vec3::new(0.0, 0.8, 0.0),
+        38.0,
+    ));
+    let at = |pos: Vec3, turn: Vec3, size: Vec3| Transform { pos, turn, size };
+    let mut kids = Vec::new();
+    for (pos, turn, size, s_) in [
+        (Vec3::ZERO, Vec3::ZERO, Vec3::splat(1.0), 1.0),
+        (
+            Vec3::new(1.1, 0.3, 0.2),
+            Vec3::new(0.0, 30.0, 20.0),
+            Vec3::new(1.2, 0.6, 0.8),
+            1.6,
+        ),
+        (
+            Vec3::new(-0.6, 0.9, 0.4),
+            Vec3::new(40.0, 0.0, 0.0),
+            Vec3::splat(0.7),
+            0.7,
+        ),
+        (
+            Vec3::new(0.2, -0.2, -1.1),
+            Vec3::new(0.0, 60.0, 0.0),
+            Vec3::new(0.5, 1.4, 0.5),
+            2.0,
+        ),
+        (Vec3::new(0.5, 1.4, -0.4), Vec3::ZERO, Vec3::splat(0.5), 0.4),
+    ] {
+        kids.push((
+            blob(&mut s, s_, at(pos, turn, size), matte(RED)),
+            crate::scene::Combine::Normal,
+        ));
+    }
+    let g = group_of(
+        &mut s,
+        at(
+            Vec3::new(0.0, 0.9, 0.0),
+            Vec3::new(10.0, -25.0, 5.0),
+            Vec3::new(1.1, 0.9, 1.0),
+        ),
+        &kids,
+    );
+    blob(
+        &mut s,
+        1.2,
+        place(Vec3::new(-2.2, 0.5, 1.0), 0.8),
+        matte(GREY),
+    );
+    // Behind the camera: never seen.
+    blob(
+        &mut s,
+        1.0,
+        place(Vec3::new(2.4, 2.9, 7.5), 1.0),
+        matte(GREY),
+    );
+    (s, g)
+}
+
+/// The traced surface matches the marching-cubes mesh pixel for pixel
+/// (to the grid's error, ≤ 1%), grazing edges and all: the step bound
+/// misses nothing.
+#[test]
+fn blob_surface_has_no_holes() {
+    let (s, _) = blob_cluster();
+    let (w, h) = (64, 64);
+    let t = Tracer::new(&s, (w, h));
+    let lay = s.layout();
+    let meshes: Vec<(Prepared, crate::geom::Geom)> = blob::sets(&s, &lay, |i| lay.shown[i])
+        .into_iter()
+        .map(|set| {
+            let g = crate::geom::Geom::Mesh(crate::geom::blob_mesh_of(&set.blobs));
+            (Prepared::new(1, &g, set.world), g)
+        })
+        .collect();
+    assert_eq!(meshes.len(), 2, "the group's set, and the top-level one");
+    let (mut differ, mut shown) = (0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            let ray = t.camera_ray(x as f32 + 0.5, y as f32 + 0.5);
+            let traced = t.nearest_hit(&ray).is_some();
+            let meshed = meshes
+                .iter()
+                .any(|(p, g)| first_hit(p, g, &ray, 1e-4, f32::INFINITY).is_some());
+            shown += usize::from(traced);
+            differ += usize::from(traced != meshed);
+        }
+    }
+    assert!(shown > 600, "the blobs fill the view: {shown}");
+    assert!(differ * 100 <= (w * h) as usize, "{differ} pixels differ");
+    let img = image(&s, 48, 48);
+    assert!(img.iter().all(|c| finite(*c)));
+}
+
+/// A glass set is closed: a ray that goes in comes out, from wherever
+/// inside; a glass render has no NaN.
+#[test]
+fn blob_glass_closed() {
+    let (mut s, g) = blob_cluster();
+    for o in &mut s.objects {
+        if o.parent == Some(g) {
+            o.material = preset("Glass").unwrap();
+        }
+    }
+    let t = Tracer::new(&s, (64, 36));
+    let (mut tried, mut open) = (0, 0);
+    for y in 0..36 {
+        for x in 0..64 {
+            let ray = t.camera_ray(x as f32 + 0.5, y as f32 + 0.5);
+            let Some((_, h, inside)) = t.nearest_detail(&ray) else {
+                continue;
+            };
+            assert!(!inside, "the camera is outside");
+            if h.n.dot(ray.d) > -0.2 {
+                continue;
+            }
+            // Just inside, on along the ray and bent as glass bends it.
+            let p = ray.at(h.t) - h.n * 2e-3;
+            let bent = (ray.d - h.n * 0.4).normalize();
+            for d in [ray.d, bent] {
+                tried += 1;
+                match t.nearest_detail(&Ray { o: p, d }) {
+                    Some((_, out, true)) if out.t > 0.0 && out.n.dot(d) > 0.0 => {}
+                    _ => open += 1,
+                }
+            }
+        }
+    }
+    assert!(tried > 400, "{tried}");
+    assert_eq!(open, 0, "{open} of {tried} rays inside found no way out");
+    for q in [Quality::Draft, Quality::Good] {
+        let f = quick(&s, (64, 36), q);
+        assert!(f.done);
+    }
+    assert!(image(&s, 64, 36).iter().all(|c| finite(*c)));
+}
+
+/// 64 blobs fuse; the 65th sharing their parent starts a field of its own.
+#[test]
+fn sixty_four_blob_limit() {
+    let scene = |n: usize| {
+        let mut s = empty(Camera::look_at(Vec3::new(0.0, 0.0, 8.0), Vec3::ZERO, 40.0));
+        // Far apart, but for the last two: a bridge if they fuse.
+        for i in 0..n - 2 {
+            blob(
+                &mut s,
+                1.0,
+                place(Vec3::new(-10.0 * i as f32, 0.0, 0.0), 1.0),
+                matte(RED),
+            );
+        }
+        for x in [100.0, 101.6] {
+            blob(&mut s, 1.0, place(Vec3::new(x, 0.0, 0.0), 1.0), matte(RED));
+        }
+        let kids: Vec<_> = (0..3)
+            .map(|i| {
+                let b = blob(
+                    &mut s,
+                    1.0,
+                    place(Vec3::new(0.0, 0.0, -20.0 - i as f32), 1.0),
+                    matte(GREY),
+                );
+                (b, crate::scene::Combine::Normal)
+            })
+            .collect();
+        group_of(&mut s, Transform::default(), &kids);
+        s
+    };
+    let sizes = |s: &Scene| {
+        let lay = s.layout();
+        blob::sets(s, &lay, |_| true)
+            .iter()
+            .map(|set| (set.members.len(), set.blobs.len()))
+            .collect::<Vec<_>>()
+    };
+    let s = scene(64);
+    assert_eq!(sizes(&s), [(64, 64), (3, 3)]);
+    assert!(
+        Tracer::new(&s, (8, 8)).nearest_hit(&down(100.8)).is_some(),
+        "fused"
+    );
+    let s = scene(65);
+    assert_eq!(sizes(&s), [(64, 64), (1, 1), (3, 3)]);
+    let t = Tracer::new(&s, (8, 8));
+    assert!(t.nearest_hit(&down(100.8)).is_none(), "the 65th is apart");
+    assert!(t.nearest_hit(&down(101.6)).is_some());
+    // Hidden blobs aren't in any set.
+    let mut s = scene(65);
+    s.objects[0].visible = false;
+    let lay = s.layout();
+    let shown = blob::sets(&s, &lay, |i| lay.shown[i]);
+    assert_eq!(
+        shown.iter().map(|x| x.members.len()).collect::<Vec<_>>(),
+        [64, 3]
+    );
+}
+
+/// The reference scene and eight fused blobs (glass, chrome and gold),
+/// 1920×1080 Good. `cargo test --release --lib blob_speed -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn blob_speed() {
+    let mut s = reference_scene();
+    let mut kids = Vec::new();
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::TAU / 8.0;
+        let m = preset(["Glass", "Chrome", "Gold"][i % 3]).unwrap();
+        let b = blob(
+            &mut s,
+            0.8 + 0.15 * (i % 4) as f32,
+            place(
+                Vec3::new(a.cos() * 0.9, 1.6 + 0.3 * a.sin(), a.sin() * 0.6),
+                0.8,
+            ),
+            m,
+        );
+        kids.push((b, crate::scene::Combine::Normal));
+    }
+    group_of(&mut s, Transform::default(), &kids);
+    let took = timed(&s);
+    eprintln!("reference + 8 fused blobs, 1920x1080 Good: {took:?}");
+    // What a drag costs the preview: the set's mesh, made afresh.
+    let lay = s.layout();
+    for n in [8, 64] {
+        let mut s = s.clone();
+        while s.objects.len() < lay.world.len() + n - 8 {
+            let k = s.objects.len() as f32;
+            let b = blob(
+                &mut s,
+                1.0,
+                place(Vec3::new(k * 0.4 - 12.0, 1.0, 0.0), 0.6),
+                preset("Gold").unwrap(),
+            );
+            let g = s
+                .objects
+                .iter()
+                .find(|o| matches!(o.kind, ObjectKind::Shape(Shape::Blob { .. })))
+                .and_then(|o| o.parent);
+            s.get_mut(b).unwrap().parent = g;
+        }
+        let set = blob::sets(&s, &s.layout(), |_| true).remove(0);
+        let t = Instant::now();
+        let m = crate::geom::blob_mesh::blob_mesh(&set.blobs);
+        eprintln!(
+            "{} blobs: mesh {:?}, {} triangles",
+            set.blobs.len(),
+            t.elapsed(),
+            m.tri.len()
+        );
+    }
+}
+
+/// R79: a fused set is one member of its group's solid, with its first
+/// blob's Combine: two blobs on a cube's top cut it, bridge and all, though
+/// the second is marked Normal.
+#[test]
+fn blob_set_is_one_csg_member() {
+    use crate::scene::Combine::{Cuts, Joins, Normal};
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 4.0, 6.0), Vec3::ZERO, 40.0));
+    let cube = add(&mut s, Shape::Cube, place(Vec3::ZERO, 1.0), matte(RED));
+    let a = blob(
+        &mut s,
+        1.0,
+        place(Vec3::new(-0.8, 1.0, 0.0), 1.0),
+        matte(GREEN),
+    );
+    let b = blob(
+        &mut s,
+        1.0,
+        place(Vec3::new(0.8, 1.0, 0.0), 1.0),
+        matte(GREY),
+    );
+    group_of(
+        &mut s,
+        Transform::default(),
+        &[(cube, Joins), (a, Cuts), (b, Normal)],
+    );
+    let t = Tracer::new(&s, (64, 36));
+    // The bridge's underside (field 0.25 a little under the top), cut.
+    let (id, h, _) = t.nearest_detail(&down(0.0)).expect("the cut floor");
+    assert_eq!(id, a, "the cutter's");
+    assert!(h.t > 4.0 && h.t < 4.1, "{}", h.t);
+    assert!(h.n.y > 0.9, "facing up out of the cut: {}", h.n);
+    // Under a blob: down to its own depth, √½.
+    let (_, h, _) = t.nearest_detail(&down(0.8)).unwrap();
+    assert!((h.t - (4.0 + 0.5f32.sqrt())).abs() < 1e-2, "{}", h.t);
+    // The rest of the top is the cube's.
+    let (id, h, _) = t.nearest_detail(&down_at(0.0, 0.8)).unwrap();
+    assert!(id == cube && (h.t - 4.0).abs() < 1e-4);
+    assert!(image(&s, 32, 18).iter().all(|c| finite(*c)));
+}

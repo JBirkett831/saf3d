@@ -19,7 +19,7 @@ use std::{
 };
 
 use crate::{
-    geom::geom_of,
+    geom::{Geom, geom_of},
     io::{
         saver::Job,
         store::{Claim, Id, Recent, Store},
@@ -30,7 +30,7 @@ use crate::{
         Volume, presets,
     },
     terrain,
-    trace::{Frame, Prepared, bound, csg, first_hit, shapes::stretch},
+    trace::{Frame, Prepared, blob, bound, csg, first_hit, shapes::stretch},
     view::{Quick, View},
 };
 use glam::{Mat4, Vec3};
@@ -150,6 +150,10 @@ fn world_bounds_in(s: &Scene, lay: &Layout, id: u64) -> Option<(Vec3, Vec3)> {
 fn rest_height(s: Shape) -> f32 {
     match s {
         Shape::Torus { minor } => minor.abs(),
+        // Its surface alone: s(1 − r²)² = 0.25.
+        Shape::Blob { strength } => (1.0 - (0.25 / strength.clamp(0.1, 2.0)).sqrt())
+            .max(0.0)
+            .sqrt(),
         Shape::Disc | Shape::Square | Shape::Ground | Shape::Water => 0.0,
         _ => 1.0,
     }
@@ -489,7 +493,7 @@ pub enum AddItem {
 }
 
 impl AddItem {
-    pub const MENU: [AddItem; 21] = [
+    pub const MENU: [AddItem; 22] = [
         AddItem::Shape(Shape::Sphere),
         AddItem::Shape(Shape::Cube),
         AddItem::Shape(Shape::Cylinder),
@@ -498,6 +502,7 @@ impl AddItem {
         AddItem::Shape(Shape::Pyramid),
         AddItem::Shape(Shape::Disc),
         AddItem::Shape(Shape::Square),
+        AddItem::Shape(Shape::Blob { strength: 1.0 }),
         AddItem::Shape(Shape::Ground),
         AddItem::Shape(Shape::Water),
         AddItem::Shape(Shape::Slab),
@@ -665,6 +670,8 @@ pub enum Control {
     Rainbow,
     Clouds3d,
     TorusMinor,
+    /// A blob's strength, 0.1..2.
+    BlobStrength,
     /// A text or logo's depth.
     Depth,
     BevelSize(Side),
@@ -1351,7 +1358,7 @@ impl Editor {
         let plan = csg::Plan::new(scene);
         let booleans = !plan.is_empty();
         // The solids' members, placed: picked through their solids.
-        let mut leaves: Vec<(Prepared, crate::geom::Geom)> = Vec::new();
+        let mut leaves: Vec<(Prepared, Geom)> = Vec::new();
         let mut leaf_at = vec![None; scene.objects.len()];
         for (i, o) in scene.objects.iter().enumerate() {
             if !lay.shown[i] {
@@ -1387,6 +1394,25 @@ impl Editor {
                 best = Some((t, o.id));
             }
         }
+        // Fused blobs: traced as their set, each picking the blob that
+        // counts most where it's hit.
+        let blob_at = |g: &Geom, h: &crate::trace::Hit, id: u64| match g {
+            Geom::Blobs(b) => b.dominant(h.local).unwrap_or(id),
+            _ => id,
+        };
+        for set in blob::sets(scene, &lay, |i| lay.shown[i]) {
+            let first = set.members[0];
+            let g = Geom::Blobs(set.blobs);
+            let p = Prepared::new(scene.objects[first].id, &g, set.world);
+            if booleans && plan.member(first) {
+                leaf_at[first] = Some(leaves.len());
+                leaves.push((p, g));
+            } else if let Some((h, _)) = first_hit(&p, &g, &ray, 1e-4, f32::INFINITY)
+                && best.is_none_or(|(b, _)| h.t < b)
+            {
+                best = Some((h.t, blob_at(&g, &h, p.id)));
+            }
+        }
         if booleans {
             let leaf = |i: usize| leaf_at[i];
             for g in plan.tops() {
@@ -1396,7 +1422,8 @@ impl Editor {
                 if let Some((k, h, _)) = s.first_hit(leaves.as_slice(), &ray, 1e-4, f32::INFINITY)
                     && best.is_none_or(|(b, _)| h.t < b)
                 {
-                    best = Some((h.t, leaves[k].0.id));
+                    let (p, g) = &leaves[k];
+                    best = Some((h.t, blob_at(g, &h, p.id)));
                 }
             }
         }

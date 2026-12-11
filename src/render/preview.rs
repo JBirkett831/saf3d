@@ -4,6 +4,7 @@
 //! lamps and haze; mirror and glass faked), in linear light with sRGB out.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::anyhow;
 use glam::{Mat3, Mat4, Vec2, Vec3};
@@ -11,13 +12,14 @@ use glow::HasContext;
 
 use crate::editor::gizmo::Handle;
 use crate::geom::terrain_mesh::terrain_mesh;
-use crate::geom::{Geom, Picture, geom_key, geom_of, texture_of};
+use crate::geom::{Geom, Picture, blob_mesh_of, geom_key, geom_of, texture_of};
 use crate::mesh::{Mesh, mesh_for};
 use crate::scene::{
     Combine, Drive, LampShape, Layout, Mapping, Material, Object, ObjectKind, Pattern, Rgb, Scene,
     Shape, TerrainLook,
 };
 use crate::terrain::{self, Heights};
+use crate::trace::blob::{self, Blobs};
 use crate::trace::shapes::layer_thickness;
 use crate::trace::sky::SkyShade;
 use crate::trace::{Frame, csg};
@@ -219,7 +221,7 @@ enum MeshKey {
 fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
     let s = match kind {
         ObjectKind::Shape(s) => s,
-        // Blobs, rocks and trees aren't drawn yet.
+        // Rocks and trees aren't drawn yet.
         ObjectKind::Light(_)
         | ObjectKind::Group
         | ObjectKind::Terrain(_)
@@ -237,6 +239,7 @@ fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
         Shape::Disc => MeshKey::Disc,
         Shape::Square | Shape::Ground | Shape::Water => MeshKey::Square,
         Shape::Slab | Shape::CloudPlane => MeshKey::Cube,
+        // Drawn by its fused set (`blob_draws`).
         Shape::Blob { .. } => return None,
     })
 }
@@ -563,6 +566,33 @@ fn selection(scene: &Scene, selected: &[u64]) -> HashSet<u64> {
     v
 }
 
+/// A fused set of blobs to draw: its mesh (in its parent's space), placed
+/// by its parent, in its first blob's material.
+struct BlobDraw {
+    blobs: Arc<Blobs>,
+    world: Mat4,
+    /// The first blob's index in `Scene::objects`.
+    first: usize,
+    /// Any of its blobs is selected (or in something selected).
+    selected: bool,
+}
+
+/// The shown blobs' fused sets, as the tracer fuses them.
+fn blob_draws(scene: &Scene, lay: &Layout, chosen: &HashSet<u64>) -> Vec<BlobDraw> {
+    blob::sets(scene, lay, |i| lay.shown[i])
+        .into_iter()
+        .map(|set| BlobDraw {
+            selected: set
+                .members
+                .iter()
+                .any(|i| chosen.contains(&scene.objects[*i].id)),
+            first: set.members[0],
+            world: set.world,
+            blobs: set.blobs,
+        })
+        .collect()
+}
+
 /// One body to draw this frame.
 struct Item<'a> {
     key: MeshKey,
@@ -776,6 +806,35 @@ impl Preview {
                 },
             });
         }
+        // Each fused set of blobs: its mesh once, as its first blob.
+        for d in blob_draws(scene, &lay, &chosen) {
+            let o = &scene.objects[d.first];
+            let blobs = d.blobs;
+            let Some(key) = self.ensure_with(MeshKey::Geom(blobs.key), || {
+                let g = blob_mesh_of(&blobs);
+                // Too weak to show: nothing to draw.
+                (!g.mesh.tri.is_empty()).then(|| upload(gl, &g.mesh, None))
+            }) else {
+                continue;
+            };
+            let tex = match &o.material.texture {
+                Some(t) => self.ensure_texture(gl, &t.asset),
+                None => None,
+            };
+            let (lo, hi) = blobs.bounds();
+            items.push(Item {
+                key,
+                model: d.world,
+                m: &o.material,
+                terrain: None,
+                tex,
+                plane: false,
+                flat: false,
+                selected: d.selected,
+                vol: combine_look(&plan, d.first).or_else(|| volume_look(&o.kind, &o.material)),
+                dist: (d.world.transform_point3((lo + hi) * 0.5) - eye).length(),
+            });
+        }
         // Meshes unused for a while (old texts, torus thicknesses…) go.
         let now = self.frames;
         self.meshes.retain(|_, m| {
@@ -972,6 +1031,7 @@ impl Preview {
             Some(match geom_of(kind)? {
                 Geom::Prim(s) => upload(gl, &mesh_for(&s), None),
                 Geom::Mesh(g) => upload(gl, &g.mesh, None),
+                Geom::Blobs(b) => upload(gl, &blob_mesh_of(&b).mesh, None),
                 Geom::Picture(g) => upload(gl, &picture_quad(g.half), Some(&g.pic)).map(|mut m| {
                     m.uv_per_unit = [0.5 / g.half.x, -0.5 / g.half.y];
                     m
@@ -1884,6 +1944,76 @@ mod tests {
         // The shader takes it as the alpha.
         assert!(MESH_ONLY.contains(&"opacity"));
         assert!(PREVIEW_FRAG.contains("if (opacity >= 0.0)"));
+    }
+
+    /// A fused set draws once, as its first blob, placed by its parent;
+    /// it shows selected with any of its blobs; its mesh is keyed by its
+    /// blobs' placements and strengths (not their materials).
+    #[test]
+    fn blob_sets_draw_once_as_their_first_blob() {
+        use crate::scene::{ObjectKind, Transform};
+        let mut s = crate::scene::new_scene();
+        s.objects.clear();
+        let blob = |s: &mut Scene, x: f32| {
+            let at = Transform {
+                pos: Vec3::new(x, 0.0, 0.0),
+                ..Transform::default()
+            };
+            s.add(
+                ObjectKind::Shape(Shape::Blob { strength: 1.0 }),
+                at,
+                Material::default(),
+            )
+        };
+        let (a, b) = (blob(&mut s, 0.0), blob(&mut s, 1.2));
+        s.add(
+            ObjectKind::Shape(Shape::Sphere),
+            Transform::default(),
+            Material::default(),
+        );
+        let g = s.add(
+            ObjectKind::Group,
+            Transform {
+                pos: Vec3::new(0.0, 3.0, 0.0),
+                ..Transform::default()
+            },
+            Material::default(),
+        );
+        let (c, d) = (blob(&mut s, 0.0), blob(&mut s, 1.0));
+        for k in [c, d] {
+            s.get_mut(k).unwrap().parent = Some(g);
+        }
+        let at = |s: &Scene, id| s.objects.iter().position(|o| o.id == id).unwrap();
+        let draws = |s: &Scene, sel: &[u64]| blob_draws(s, &s.layout(), &selection(s, sel));
+        let all = draws(&s, &[]);
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].first, all[1].first), (at(&s, a), at(&s, c)));
+        assert_eq!(all[0].world, Mat4::IDENTITY);
+        assert_eq!(all[1].world, s.world_matrix(g));
+        assert!(all.iter().all(|d| !d.selected));
+        let sel =
+            |s: &Scene, ids: &[u64]| draws(s, ids).iter().map(|d| d.selected).collect::<Vec<_>>();
+        assert_eq!(sel(&s, &[b]), [true, false]);
+        assert_eq!(sel(&s, &[g]), [false, true]);
+        // Keyed by placement and strength only.
+        let key = |s: &Scene| draws(s, &[])[0].blobs.key;
+        let k0 = key(&s);
+        s.get_mut(a).unwrap().material.colour = [0.1, 0.9, 0.1];
+        assert_eq!(key(&s), k0);
+        s.get_mut(b).unwrap().at.pos.x = 1.3;
+        let k1 = key(&s);
+        assert_ne!(k1, k0);
+        s.get_mut(b).unwrap().kind = ObjectKind::Shape(Shape::Blob { strength: 1.5 });
+        assert_ne!(key(&s), k1);
+        // Moving the group moves the set, not its mesh.
+        let kg = draws(&s, &[])[1].blobs.key;
+        s.get_mut(g).unwrap().at.pos.x = 5.0;
+        assert_eq!(draws(&s, &[])[1].blobs.key, kg);
+        // A hidden blob drops out.
+        s.get_mut(a).unwrap().visible = false;
+        let all = draws(&s, &[]);
+        assert_eq!(all[0].first, at(&s, b));
+        assert_eq!(all[0].blobs.len(), 1);
     }
 
     #[test]

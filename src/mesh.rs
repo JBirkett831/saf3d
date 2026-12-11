@@ -56,7 +56,7 @@ pub fn mesh_for(shape: &Shape) -> Mesh {
     let mut m = Mesh::default();
     match shape {
         Shape::Sphere => sphere(&mut m),
-        // A blob has no mesh of its own yet.
+        // A blob has no mesh of its own: its fused set has (`geom::blob_mesh`).
         Shape::Blob { .. } => {}
         // A slab and cloud plane draw as a (stretched) box.
         Shape::Cube | Shape::Slab | Shape::CloudPlane => cube(&mut m),

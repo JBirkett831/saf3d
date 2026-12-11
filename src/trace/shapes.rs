@@ -30,7 +30,7 @@ pub fn intersect(shape: &Shape, ray: &Ray) -> Vec<Span> {
     };
     let (o, d) = (r.o, r.d);
     let mut out: Vec<Span> = match shape {
-        // Blobs fuse into one field; the tracer skips them for now.
+        // A blob alone has no shape: its fused set is traced (`blob.rs`).
         Shape::Blob { .. } => Vec::new(),
         Shape::Slab => planes(r, &[(Vec3::Y, 0.0), (Vec3::NEG_Y, 1.0)]),
         Shape::CloudPlane => planes(r, &[(Vec3::Y, 1.0), (Vec3::NEG_Y, 0.0)]),
@@ -172,6 +172,10 @@ impl Prepared {
                 Some(((lo + hi) * 0.5, (hi - lo).length() * 0.5))
             }
             Geom::Picture(pg) => Some((Vec3::ZERO, pg.half.length())),
+            Geom::Blobs(b) => {
+                let (lo, hi) = b.bounds();
+                Some(((lo + hi) * 0.5, (hi - lo).length() * 0.5))
+            }
         };
         let world_bound = local.map(|(c, r)| (m.transform_point3(c), r * stretch(&m)));
         Prepared {
@@ -235,6 +239,17 @@ pub fn first_hit(p: &Prepared, g: &Geom, ray: &Ray, t_min: f32, t_max: f32) -> O
                         inside,
                     )
                 });
+        }
+        Geom::Blobs(b) => {
+            return b.first(&object_ray(), t_min, t_max).map(|(h, inside)| {
+                (
+                    Hit {
+                        n: to_world(h.n),
+                        ..h
+                    },
+                    inside,
+                )
+            });
         }
         Geom::Picture(pg) => {
             let r = object_ray();
@@ -345,6 +360,10 @@ pub fn spans(p: &Prepared, g: &Geom, ray: &Ray) -> Vec<Span> {
             };
             mg.bvh().spans(&mg.mesh, &r)
         }
+        Geom::Blobs(b) => b.spans(&Ray {
+            o: p.inv.transform_point3(ray.o),
+            d: p.inv.transform_vector3(ray.d),
+        }),
         Geom::Picture(_) => Vec::new(),
     }
 }

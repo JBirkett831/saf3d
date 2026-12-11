@@ -72,6 +72,7 @@ pub fn spec(c: Control) -> Option<Num> {
         SunSize => num(0.1, 0.1, 10.0),
         Focus => num(0.1, 0.1, 1000.0),
         TorusMinor => num(0.01, 0.01, 1.0),
+        BlobStrength => num(0.05, 0.1, 2.0),
         Depth => num(0.01, 0.01, 5.0),
         BevelSize(_) => num(0.01, 0.0, 0.2),
         LetterSpacing => num(0.01, -0.3, 1.0),
@@ -199,6 +200,10 @@ impl Editor {
                 ObjectKind::Shape(Shape::Torus { minor }) => minor,
                 _ => return None,
             },
+            BlobStrength => match o()?.kind {
+                ObjectKind::Shape(Shape::Blob { strength }) => strength,
+                _ => return None,
+            },
             Depth => solid(&o()?.kind)?.0,
             BevelSize(Side::Front) => solid(&o()?.kind)?.1.size,
             BevelSize(Side::Back) => solid(&o()?.kind)?.2.size,
@@ -317,6 +322,11 @@ impl Editor {
                     TorusMinor => {
                         if let ObjectKind::Shape(Shape::Torus { minor }) = &mut o.kind {
                             *minor = v;
+                        }
+                    }
+                    BlobStrength => {
+                        if let ObjectKind::Shape(Shape::Blob { strength }) = &mut o.kind {
+                            *strength = v;
                         }
                     }
                     Depth | BevelSize(_) => {

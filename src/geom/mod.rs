@@ -1,5 +1,6 @@
 //! 2D and 3D geometry built from text, logos and pictures.
 
+pub mod blob_mesh;
 pub mod bvh;
 pub mod extrude;
 pub mod model;
@@ -18,6 +19,7 @@ use glam::{Vec2, Vec3};
 use crate::io::assets;
 use crate::mesh::Mesh;
 use crate::scene::{ModelSpec, ObjectKind, Scene, Shape};
+use crate::trace::blob::Blobs;
 
 /// What the tracer, the preview and export see of an object.
 #[derive(Clone, Debug)]
@@ -25,6 +27,9 @@ pub enum Geom {
     Prim(Shape),
     Mesh(Arc<MeshGeom>),
     Picture(Arc<PictureGeom>),
+    /// A fused set of blobs: a field, in its parent's space (see
+    /// `trace::blob`). Built by the tracer per set, never by `geom_of`.
+    Blobs(Arc<Blobs>),
 }
 
 /// An extruded text or logo, a terrain slab or a model's part, in object
@@ -97,7 +102,7 @@ const TEXELS_PER_TRI: usize = 4;
 /// How much `g` counts against `CACHE_TRIS`.
 fn weight(g: &Geom) -> usize {
     match g {
-        Geom::Prim(_) => 0,
+        Geom::Prim(_) | Geom::Blobs(_) => 0,
         Geom::Mesh(m) => m.mesh.tri.len(),
         Geom::Picture(p) => 2 + p.pic.w as usize * p.pic.h as usize / TEXELS_PER_TRI,
     }
@@ -159,7 +164,8 @@ fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
 /// and 8M triangles. A model's parts are kept apart (see [`model_parts`]).
 pub fn geom_of(kind: &ObjectKind) -> Option<Geom> {
     match kind {
-        // A blob has no shape of its own yet: it's skipped.
+        // A blob has no shape of its own: it fuses with its siblings
+        // into a set (`trace::blob::sets`).
         ObjectKind::Shape(Shape::Blob { .. }) => return None,
         ObjectKind::Shape(s) => return Some(Geom::Prim(*s)),
         ObjectKind::Light(_) | ObjectKind::Group => return None,
@@ -177,6 +183,18 @@ pub fn geom_of(kind: &ObjectKind) -> Option<Geom> {
     let g = build(kind, key)?;
     with_cache(|c| c.put(key, g.clone(), CACHE_MAX, CACHE_TRIS));
     Some(g)
+}
+
+/// The mesh of the fused blobs `b`, in their parent's space: marching
+/// cubes over their box ([`blob_mesh::blob_mesh`]), cached by `b.key` with
+/// the texts and logos (and against the same triangle budget).
+pub fn blob_mesh_of(b: &Blobs) -> Arc<MeshGeom> {
+    if let Some(Geom::Mesh(m)) = with_cache(|c| c.get(b.key)) {
+        return m;
+    }
+    let m = Arc::new(MeshGeom::new(blob_mesh::blob_mesh(b), b.key));
+    with_cache(|c| c.put(b.key, Geom::Mesh(m.clone()), CACHE_MAX, CACHE_TRIS));
+    m
 }
 
 /// Whether `kind`'s geometry has been built and is in the cache.
