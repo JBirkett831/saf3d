@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use glam::{Vec2, Vec3};
 
-use super::{Control, Editor, Effect, Gesture, OpenFor, gizmo};
+use super::{Control, Editor, Effect, Gesture, Id, OpenFor, gizmo};
 use crate::{
     scene::{Material, Object, ObjectKind, Scene, TerrainSpec, Transform},
     terrain::{self, Heights, brush, generate::generate},
@@ -180,6 +180,20 @@ pub(super) fn ray_terrain(h: &Heights, at: &Transform, ray: &Ray) -> Option<(Vec
     None
 }
 
+/// A terrain's object-space box, lowest corner first, without building its
+/// mesh: x, z in [-1, 1] and y from 0 to its highest cell. `None` if
+/// `kind` isn't a terrain or its heights can't be read.
+pub(super) fn terrain_bounds(kind: &ObjectKind) -> Option<(Vec3, Vec3)> {
+    let ObjectKind::Terrain(t) = kind else {
+        return None;
+    };
+    let top = terrain::load(&t.heights)?
+        .h
+        .iter()
+        .fold(0.0f32, |a, b| a.max(*b));
+    Some((Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, top, 1.0)))
+}
+
 impl Editor {
     /// The selected object, if it's a terrain: its id and settings.
     pub fn selected_terrain(&self) -> Option<(u64, &TerrainSpec)> {
@@ -286,17 +300,29 @@ impl Editor {
                     self.set_heights(id, h.resample(r));
                 }
             }
-            Control::WaterErode | Control::ThermalErode => self.out.push(Effect::Erode {
-                id,
-                from: t.heights,
-                kind: if c == Control::WaterErode {
-                    ErodeKind::Water
-                } else {
-                    ErodeKind::Thermal
-                },
-                amount: t.erosion,
-                seed: t.seed,
-            }),
+            // One erosion at a time a terrain: a press while one runs is
+            // ignored (its note shows again).
+            Control::WaterErode | Control::ThermalErode if self.eroding.contains(&id) => {
+                self.say(ERODING);
+            }
+            Control::WaterErode | Control::ThermalErode => {
+                let Some(scene) = self.id.clone() else {
+                    return;
+                };
+                self.eroding.insert(id);
+                self.out.push(Effect::Erode {
+                    scene,
+                    id,
+                    from: t.heights,
+                    kind: if c == Control::WaterErode {
+                        ErodeKind::Water
+                    } else {
+                        ErodeKind::Thermal
+                    },
+                    amount: t.erosion,
+                    seed: t.seed,
+                });
+            }
             Control::ImportHeightmap => self.out.push(Effect::PickOpen(OpenFor::Heightmap)),
             _ => {}
         }
@@ -325,10 +351,25 @@ impl Editor {
         self.live_terrain().is_some_and(|(s, _)| s == id)
     }
 
-    /// An erosion of terrain `id`'s heights `from` is done, kept as
-    /// `result`: it replaces them as one undo step, unless the heights have
-    /// changed since or a stroke is under way on it (then it's dropped).
-    pub fn apply_erosion(&mut self, id: u64, from: &str, result: String) {
+    /// An erosion of scene `scene`'s terrain `id`'s heights `from` is
+    /// done, kept as `result` (or its note): it replaces them as one undo
+    /// step. It's dropped if another scene is open, the heights have
+    /// changed since or a stroke is under way on it (R44).
+    pub fn apply_erosion(
+        &mut self,
+        scene: &Id,
+        id: u64,
+        from: &str,
+        result: Result<String, String>,
+    ) {
+        if self.id.as_ref() != Some(scene) {
+            return;
+        }
+        self.eroding.remove(&id);
+        let result = match result {
+            Ok(r) => r,
+            Err(note) => return self.say(note),
+        };
         if self.stroking(id) {
             return;
         }
@@ -346,11 +387,11 @@ impl Editor {
     }
 
     /// A heightmap picked after `Effect::PickOpen(OpenFor::Heightmap)` for
-    /// terrain `id` (the selected one when it was asked), kept as `asset`:
-    /// it becomes the terrain's heights, as one undo step. Dropped if a
-    /// stroke is under way on it.
-    pub fn add_heightmap(&mut self, id: u64, asset: String) {
-        if self.stroking(id) {
+    /// scene `scene`'s terrain `id` (the selected one when it was asked),
+    /// kept as `asset`: it becomes the terrain's heights, as one undo step.
+    /// Dropped if another scene is open or a stroke is under way on it (R44).
+    pub fn add_heightmap(&mut self, scene: &Id, id: u64, asset: String) {
+        if self.id.as_ref() != Some(scene) || self.stroking(id) {
             return;
         }
         let res = terrain::load(&asset).map(|h| h.res);

@@ -2138,10 +2138,12 @@ fn stale_erosion_is_dropped() {
     let (mut e, _d) = open();
     let id = add_terrain(&mut e);
     let a0 = tspec(&e, id).heights.clone();
+    let sc = e.id.clone().unwrap();
     let fx = press(&mut e, Control::WaterErode);
     assert_eq!(
         fx,
         [Effect::Erode {
+            scene: sc.clone(),
             id,
             from: a0.clone(),
             kind: ErodeKind::Water,
@@ -2149,6 +2151,10 @@ fn stale_erosion_is_dropped() {
             seed: 1,
         }]
     );
+    // It failed: its note shows, and the terrain can erode again.
+    e.apply_erosion(&sc, id, &a0, Err("no".into()));
+    assert_eq!(e.take_effects(), [Effect::Note("no".into())]);
+    assert_eq!(tspec(&e, id).heights, a0);
     e.set_number(Control::ErosionAmount, 0.8);
     let fx = press(&mut e, Control::ThermalErode);
     assert!(
@@ -2164,14 +2170,14 @@ fn stale_erosion_is_dropped() {
     let mut h = (*terrain::load(&a0).unwrap()).clone();
     terrain::erode::thermal(&mut h, 0.5);
     let r = terrain::keep(&h).unwrap();
-    e.apply_erosion(id, &a0, r.clone());
+    e.apply_erosion(&sc, id, &a0, Ok(r.clone()));
     assert_eq!(tspec(&e, id).heights, a1, "made from old heights: dropped");
-    e.apply_erosion(id + 99, &a1, r.clone());
+    e.apply_erosion(&sc, id + 99, &a1, Ok(r.clone()));
     assert_eq!(
         (tspec(&e, id).heights.clone(), e.undo.len()),
         (a1.clone(), n)
     );
-    e.apply_erosion(id, &a1, r.clone());
+    e.apply_erosion(&sc, id, &a1, Ok(r.clone()));
     assert_eq!(tspec(&e, id).heights, r);
     assert_eq!(e.undo.len(), n + 1);
     e.undo();
@@ -2188,7 +2194,7 @@ fn heightmap_import_asks_then_replaces_the_heights() {
     let a0 = tspec(&e, id).heights.clone();
     let n = e.undo.len();
     let asset = terrain::keep(&Heights::flat(128, 0.25)).unwrap();
-    e.add_heightmap(id, asset.clone());
+    e.add_heightmap(&e.id.clone().unwrap(), id, asset.clone());
     assert_eq!(
         (tspec(&e, id).heights.clone(), tspec(&e, id).res),
         (asset, 128)
@@ -2391,8 +2397,9 @@ fn erosion_or_heightmap_during_a_stroke_is_dropped() {
     let p = on_terrain(&e, id, Vec3::new(0.0, 0.2, 0.0));
     e.on(down(p), None);
     let live = e.live_terrain().unwrap().1.clone();
-    e.apply_erosion(id, &from, eroded);
-    e.add_heightmap(id, imported);
+    let sc = e.id.clone().unwrap();
+    e.apply_erosion(&sc, id, &from, Ok(eroded));
+    e.add_heightmap(&sc, id, imported);
     assert_eq!(tspec(&e, id).heights, from, "nothing lands mid-stroke");
     up(&mut e, p);
     let kept = terrain::load(&tspec(&e, id).heights).unwrap();
@@ -2426,4 +2433,197 @@ fn a_second_button_mid_stroke_keeps_the_stroke() {
         assert_eq!(e.undo.len(), k + 1);
         up(&mut e, p);
     }
+}
+
+/// Picking a terrain marches its heights (R40): no mesh or BVH is built
+/// on the window thread, even right after a stroke made new heights. F
+/// frames it without one too.
+#[test]
+fn picking_or_framing_a_terrain_builds_no_mesh() {
+    let (mut e, _d) = open();
+    let at = Transform {
+        size: Vec3::new(4.0, 1.0, 4.0),
+        ..Transform::default()
+    };
+    // 43 a side: no other test keeps heights this size.
+    let id = put_terrain(&mut e, &Heights::flat(43, 0.2), at.clone());
+    let p = on_terrain(&e, id, Vec3::new(0.6, 0.2, 0.6));
+    e.on(down(p), None);
+    up(&mut e, p);
+    let kind = obj(&e, id).kind.clone();
+    assert!(!crate::geom::is_cached(&kind), "the stroke built no mesh");
+    e.set_tool(Some(Tool::Select));
+    e.selected = None;
+    e.on(down(p), None);
+    up(&mut e, p);
+    assert_eq!(e.selected, Some(id), "the click picks the terrain");
+    assert!(!crate::geom::is_cached(&kind), "picking built no mesh");
+    // F frames it round its box: x, z in [-1, 1], y in [0, max height].
+    e.on(key('f', false, false), None);
+    assert!(!crate::geom::is_cached(&kind), "framing built no mesh");
+    let top = terrain::load(&tspec(&e, id).heights)
+        .unwrap()
+        .h
+        .iter()
+        .fold(0.0f32, |a, b| a.max(*b));
+    let centre = at.matrix().transform_point3(Vec3::new(0.0, top / 2.0, 0.0));
+    assert!(
+        (e.view.target - centre).length() < 1e-3,
+        "{} vs {centre}",
+        e.view.target
+    );
+}
+
+/// R43: a new terrain's near edge sits where a new object would go (the
+/// view's centre ray on the ground), and it reaches away from the view.
+#[test]
+fn a_new_terrain_reaches_away_from_the_view() {
+    for yaw in [0.0, 30.0, -120.0] {
+        let (mut e, _d) = open();
+        e.view.yaw = yaw;
+        let ray = e.view.ray_at((WIN.0 / 2.0, WIN.1 / 2.0), WIN);
+        let g = ray.at(-ray.o.y / ray.d.y);
+        let id = add_terrain(&mut e);
+        let at = &obj(&e, id).at;
+        assert_eq!(at.size, Vec3::new(10.0, 2.5, 10.0), "size kept (R41)");
+        assert!((at.pos.y - 0.01).abs() < 1e-6, "lift kept (R39)");
+        let off = glam::Vec2::new(at.pos.x - g.x, at.pos.z - g.z);
+        // The ground point is on the terrain's edge…
+        let edge = off.x.abs().max(off.y.abs());
+        assert!((edge - 10.0).abs() < 1e-3, "yaw {yaw}: {off}");
+        // …the nearest to the view: the terrain lies beyond it.
+        let ahead = glam::Vec2::new(ray.d.x, ray.d.z).normalize();
+        assert!(
+            (off.normalize() - ahead).length() < 1e-3,
+            "yaw {yaw}: {off} not along {ahead}"
+        );
+    }
+}
+
+/// Undo can't bring back heights another drop's sweep took: opening a
+/// scene makes the assets it names young, and each save makes the ones
+/// its undo steps name young.
+#[test]
+fn undo_cant_bring_back_a_swept_terrain() {
+    assets::test_dir();
+    let _one = assets::SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
+    let (day, week) = (86_400, Duration::from_secs(7 * 86_400));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().to_path_buf());
+    let id = store.create();
+    let mut s = crate::scene::new_scene();
+    // 47 a side: no other test keeps heights this size.
+    let x = terrain::keep(&Heights::flat(47, 0.3)).unwrap();
+    let at = Transform {
+        size: Vec3::new(4.0, 1.0, 4.0),
+        ..Transform::default()
+    };
+    let tid = s.add(
+        ObjectKind::Terrain(TerrainSpec::new(x.clone(), 47)),
+        at,
+        Material::default(),
+    );
+    store.save(&id, &s, None).unwrap();
+    assets::age(&assets::path(&x).unwrap(), 10 * day);
+    let mut e = Editor::new(store.clone());
+    e.on(Input::Resize(WIN), None);
+    e.open_kept(id).unwrap();
+    let saver = crate::io::saver::Saver::start(store, |e| panic!("save failed: {e}"));
+    let stroke = |e: &mut Editor| {
+        assert!(e.begin_stroke(tid));
+        e.stroke_at(glam::Vec2::ZERO, 0.05);
+        e.end_stroke();
+        saver.send(e.due_save(true).unwrap());
+        saver.flush();
+    };
+    // A stroke: the kept scene names only the new heights.
+    stroke(&mut e);
+    let y = tspec(&e, tid).heights.clone();
+    assert_ne!(y, x);
+    // Another drop starts and sweeps.
+    assets::sweep(dir.path(), week);
+    assert!(assets::path(&x).is_some(), "named at open: young");
+    // Days later (a long session), another stroke and its save.
+    assets::age(&assets::path(&x).unwrap(), 10 * day);
+    assets::age(&assets::path(&y).unwrap(), 10 * day);
+    stroke(&mut e);
+    assets::sweep(dir.path(), week);
+    assert!(assets::path(&x).is_some(), "an undo step names it: young");
+    assert!(assets::path(&y).is_some(), "an undo step names it: young");
+    e.undo();
+    e.undo();
+    assert_eq!(tspec(&e, tid).heights, x);
+    saver.finish();
+}
+
+/// A second erosion press on a terrain whose erosion is still running is
+/// ignored, until that one lands (or fails, or the scene closes).
+#[test]
+fn a_second_erosion_press_waits_for_the_first() {
+    let (mut e, _d) = open();
+    let id = add_terrain(&mut e);
+    let erodes = |fx: &[Effect]| {
+        fx.iter()
+            .filter(|f| matches!(f, Effect::Erode { .. }))
+            .count()
+    };
+    assert_eq!(erodes(&press(&mut e, Control::WaterErode)), 1);
+    assert_eq!(
+        erodes(&press(&mut e, Control::WaterErode)),
+        0,
+        "one in flight"
+    );
+    assert_eq!(
+        erodes(&press(&mut e, Control::ThermalErode)),
+        0,
+        "one in flight"
+    );
+    // Another terrain isn't held up.
+    add_terrain(&mut e);
+    assert_eq!(erodes(&press(&mut e, Control::ThermalErode)), 1);
+    e.selected = Some(id);
+    assert_eq!(erodes(&press(&mut e, Control::ThermalErode)), 0);
+    // Once it lands (even dropped as stale), the terrain can erode again.
+    let sc = e.id.clone().unwrap();
+    e.apply_erosion(&sc, id, "stale.png", Ok("other.png".into()));
+    assert_eq!(erodes(&press(&mut e, Control::WaterErode)), 1);
+}
+
+/// R44: an erosion or heightmap started in one scene is dropped if it
+/// lands while another is open, even on a terrain with the same id and
+/// heights there.
+#[test]
+fn results_for_another_scene_are_dropped() {
+    let (mut e, _d) = open();
+    let id = add_terrain(&mut e);
+    let a = e.id.clone().unwrap();
+    let from = tspec(&e, id).heights.clone();
+    let fx = press(&mut e, Control::WaterErode);
+    assert!(matches!(&fx[..], [Effect::Erode { scene, .. }] if *scene == a));
+    // Back to the gallery, and a new scene with the same terrain.
+    e.close_scene();
+    e.new_scene_here();
+    let b = e.id.clone().unwrap();
+    assert_ne!(a, b);
+    assert_eq!(add_terrain(&mut e), id, "the same object id");
+    assert_eq!(tspec(&e, id).heights, from, "and the same heights");
+    let fx = press(&mut e, Control::WaterErode);
+    assert!(
+        matches!(&fx[..], [Effect::Erode { scene, .. }] if *scene == b),
+        "A's erosion doesn't hold B's up"
+    );
+    let undo = e.undo.len();
+    // 53 a side: no other test keeps heights this size.
+    let imported = terrain::keep(&Heights::flat(53, 0.1)).unwrap();
+    e.add_heightmap(&a, id, imported.clone());
+    assert_eq!(tspec(&e, id).heights, from, "a heightmap for A: dropped");
+    let eroded = terrain::keep(&Heights::flat(53, 0.2)).unwrap();
+    e.apply_erosion(&a, id, &from, Ok(eroded.clone()));
+    assert_eq!(tspec(&e, id).heights, from, "an erosion for A: dropped");
+    assert_eq!(e.undo.len(), undo);
+    // B's own land.
+    e.apply_erosion(&b, id, &from, Ok(eroded.clone()));
+    assert_eq!(tspec(&e, id).heights, eroded);
+    e.add_heightmap(&b, id, imported.clone());
+    assert_eq!(tspec(&e, id).heights, imported);
 }

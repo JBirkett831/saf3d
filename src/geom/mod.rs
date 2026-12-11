@@ -170,6 +170,12 @@ pub fn geom_of(kind: &ObjectKind) -> Option<Geom> {
     Some(g)
 }
 
+/// Whether `kind`'s geometry has been built and is in the cache.
+#[cfg(test)]
+pub fn is_cached(kind: &ObjectKind) -> bool {
+    geom_key(kind).is_some_and(|k| with_cache(|c| c.map.contains_key(&k)))
+}
+
 /// The key `geom_of` caches `kind`'s geometry under: FNV-1a of its JSON,
 /// or for a terrain of just its heights asset and resolution (its brush
 /// and look don't change the mesh). Cheap next to building it; the preview

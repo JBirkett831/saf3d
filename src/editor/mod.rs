@@ -11,7 +11,7 @@ pub mod terrain_edit;
 pub mod text_edit;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     time::{Duration, Instant},
 };
@@ -26,6 +26,7 @@ use crate::{
         Align, BevelStyle, Material, ObjectKind, Pattern, PointLight, Quality, Rgb, Scene, Shape,
         TextSpec, Transform, presets,
     },
+    terrain,
     trace::{Frame, Prepared, bound, first_hit},
     view::{Quick, View},
 };
@@ -212,8 +213,10 @@ pub enum Effect {
     /// A short message (also kept in [`Editor::note`] for drawing).
     Note(String),
     /// Erode terrain `id`'s heights `from` off the window thread, keep the
-    /// result, then call [`Editor::apply_erosion`].
+    /// result, then call [`Editor::apply_erosion`] with `scene` (the open
+    /// scene's id, so a result for another scene is dropped).
     Erode {
+        scene: Id,
         id: u64,
         from: String,
         kind: ErodeKind,
@@ -650,6 +653,8 @@ pub struct Editor {
     claim: Option<Claim>,
     /// Brush strokes begun (seeds each stroke's Roughen anew).
     strokes: u32,
+    /// Terrains of the open scene with an erosion running.
+    eroding: HashSet<u64>,
 }
 
 /// What a run of scroll events is changing (one undo step for the run).
@@ -748,6 +753,7 @@ impl Editor {
             out: Vec::new(),
             claim: None,
             strokes: 0,
+            eroding: HashSet::new(),
         }
     }
 
@@ -757,6 +763,11 @@ impl Editor {
         // Whatever was under way belonged to the old scene.
         self.end_gestures();
         self.view = View::from_camera(&scene.camera);
+        // Every asset undo can bring back is named now or made later:
+        // young now, so another drop's sweep doesn't take it.
+        for name in scene.asset_names() {
+            let _ = crate::io::assets::touch(name);
+        }
         self.scene = Some(scene);
         self.id = Some(id);
         self.claim = claim;
@@ -764,6 +775,7 @@ impl Editor {
         self.look_through = false;
         self.undo.clear();
         self.redo.clear();
+        self.eroding.clear();
         self.run = None;
         self.hsv.clear();
         self.changed_at = None;
@@ -801,6 +813,7 @@ impl Editor {
         self.look_through = false;
         self.undo.clear();
         self.redo.clear();
+        self.eroding.clear();
         self.run = None;
         self.changed_at = None;
         self.reset_render();
@@ -849,10 +862,22 @@ impl Editor {
         }
         let (id, scene) = (self.id.clone()?, self.scene.clone()?);
         self.changed_at = None;
+        // What undo or redo could bring back stays young (the saver
+        // touches it), however long this session runs.
+        let touch = self
+            .undo
+            .iter()
+            .chain(&self.redo)
+            .flat_map(Scene::asset_names)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(String::from)
+            .collect();
         Some(Job {
             id,
             scene,
             thumb: self.thumb.take(),
+            touch,
         })
     }
 
@@ -1062,6 +1087,11 @@ impl Editor {
                     .to_screen(o.at.pos, self.win)
                     .filter(|p| (p.0 - at.0).hypot(p.1 - at.1) <= LIGHT_PICK)
                     .map(|_| (o.at.pos - ray.o).length()),
+                // Marched over its heights, as strokes are (R40): no mesh
+                // or BVH is built on the window thread.
+                ObjectKind::Terrain(t) => terrain::load(&t.heights)
+                    .and_then(|h| terrain_edit::ray_terrain(&h, &o.at, &ray))
+                    .map(|(_, t)| t),
                 kind => geom_of(kind).and_then(|g| {
                     let p = Prepared::new(o.id, &g, &o.at);
                     first_hit(&p, &g, &ray, 1e-4, f32::INFINITY).map(|(h, _)| h.t)
@@ -1110,7 +1140,8 @@ impl Editor {
 
     /// Add an object where the view's centre ray meets the ground (else 6
     /// units ahead), resting on y = 0 by the bottom of its bounds; a light
-    /// floats 3 up. One undo step; it's selected. `name` replaces the
+    /// floats 3 up, and a terrain's near edge is there instead of its
+    /// centre. One undo step; it's selected. `name` replaces the
     /// kind's own name.
     fn add_object(&mut self, kind: ObjectKind, material: Material, name: Option<String>) {
         self.add_object_sized(kind, material, name, Vec3::ONE);
@@ -1134,7 +1165,15 @@ impl Editor {
             .then(|| -ray.o.y / ray.d.y)
             .filter(|t| *t > 0.0)
             .unwrap_or(ADD_AHEAD);
-        let p = ray.at(t);
+        let mut p = ray.at(t);
+        // A terrain reaches away from the view, its near edge there (R43).
+        let ahead = glam::Vec2::new(ray.d.x, ray.d.z);
+        if matches!(kind, ObjectKind::Terrain(_)) && ahead.length() > 1e-4 {
+            let a = ahead.normalize();
+            // How far its centre is from its edge, along `a`.
+            let reach = (size.x / a.x.abs()).min(size.z / a.y.abs());
+            p += Vec3::new(a.x, 0.0, a.y) * reach;
+        }
         let y = match &kind {
             ObjectKind::Light(_) => 3.0,
             ObjectKind::Shape(s) => rest_height(*s) * size.y,
@@ -1306,13 +1345,15 @@ impl Editor {
                 ),
                 None => (o.at.pos, PLANE_FRAME),
             },
-            kind => match text_edit::local_bounds(kind) {
-                Some((lo, hi)) => (
-                    o.at.matrix().transform_point3((lo + hi) / 2.0),
-                    (hi - lo).length() / 2.0 * o.at.size.abs().max_element(),
-                ),
-                None => (o.at.pos, 1.0),
-            },
+            kind => {
+                match terrain_edit::terrain_bounds(kind).or_else(|| text_edit::local_bounds(kind)) {
+                    Some((lo, hi)) => (
+                        o.at.matrix().transform_point3((lo + hi) / 2.0),
+                        (hi - lo).length() / 2.0 * o.at.size.abs().max_element(),
+                    ),
+                    None => (o.at.pos, 1.0),
+                }
+            }
         };
         let balls: Vec<_> = match self.selected.and_then(|id| s.get(id)) {
             Some(o) => vec![ball(o)],

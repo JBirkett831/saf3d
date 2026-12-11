@@ -405,7 +405,9 @@ pub struct Preview {
     meshes: HashMap<MeshKey, GpuMesh>,
     /// Kept terrain heights, by the terrain's geometry key.
     heights: HashMap<u64, HeightTex>,
-    /// The heights of a stroke under way, uploaded every frame.
+    /// The heights of a stroke under way, uploaded every frame. Kept
+    /// between strokes (at most 4 MB), so a stroke's first frame doesn't
+    /// make it anew; replaced when the resolution changes.
     live: Option<HeightTex>,
     /// 3D frames drawn, to free meshes that go unused.
     frames: u64,
@@ -650,10 +652,6 @@ impl Preview {
             }
             keep
         });
-        if let Some(t) = self.live.take_if(|t| now - t.seen >= KEEP_FRAMES) {
-            // SAFETY: the texture belongs to this context.
-            unsafe { gl.delete_texture(t.tex) };
-        }
         self.failed.sweep(now);
 
         let (mut glassy, solid): (Vec<_>, Vec<_>) = items.into_iter().partition(Item::glassy);

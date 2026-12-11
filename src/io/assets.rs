@@ -45,14 +45,22 @@ pub fn put(bytes: &[u8], ext: &str) -> io::Result<String> {
     if path.exists() {
         // In use again: young again, so a sweep (this drop's or another's)
         // doesn't take it before the scene that uses it is kept.
-        std::fs::File::options()
-            .append(true)
-            .open(&path)?
-            .set_modified(SystemTime::now())?;
+        touch(&name)?;
     } else {
         super::png::write_atomic(&path, bytes)?;
     }
     Ok(name)
+}
+
+/// Makes asset `name` young again, so no sweep (this drop's or another's)
+/// takes it for 7 days: for an asset an open scene, or one of its undo
+/// steps, names. A missing one is left missing.
+pub fn touch(name: &str) -> io::Result<()> {
+    let p = path(name).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    std::fs::File::options()
+        .append(true)
+        .open(p)?
+        .set_modified(SystemTime::now())
 }
 
 /// `<16 hex>-<digits>.svg|png`: no folders, no `..`.
@@ -141,6 +149,30 @@ fn test_path() -> &'static PathBuf {
     T.get_or_init(|| tempfile::tempdir().expect("tempdir").keep())
 }
 
+/// For tests: makes file `p` `secs` seconds old.
+#[cfg(test)]
+pub(crate) fn age(p: &Path, secs: i64) {
+    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+    let t = Timespec {
+        tv_sec: SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            - secs,
+        tv_nsec: 0,
+    };
+    let ts = Timestamps {
+        last_access: t,
+        last_modification: t,
+    };
+    utimensat(CWD, p, &ts, AtFlags::empty()).unwrap();
+}
+
+/// Sweeps share the test asset folder: one at a time, so one test's sweep
+/// can't take another's aged assets.
+#[cfg(test)]
+pub(crate) static SWEEPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,27 +207,6 @@ mod tests {
         assert_eq!(path("zz.png"), None);
         assert_eq!(path("0000000000000000-1.png"), None, "missing file");
     }
-
-    fn age(p: &Path, secs: i64) {
-        use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
-        let t = Timespec {
-            tv_sec: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64
-                - secs,
-            tv_nsec: 0,
-        };
-        let ts = Timestamps {
-            last_access: t,
-            last_modification: t,
-        };
-        utimensat(CWD, p, &ts, AtFlags::empty()).unwrap();
-    }
-
-    /// Sweeps share the test asset folder: one at a time, so one test's
-    /// sweep can't take another's aged assets.
-    static SWEEPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn sweep_keeps_referenced_and_young() {

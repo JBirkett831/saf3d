@@ -20,6 +20,9 @@ pub struct Job {
     pub id: Id,
     pub scene: Scene,
     pub thumb: Option<Frame>,
+    /// Assets to make young again (see [`super::assets::touch`]): the ones
+    /// the scene's undo and redo steps name, which the kept scene may not.
+    pub touch: Vec<String>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -100,7 +103,11 @@ fn write(store: &Store, job: Job) -> std::io::Result<()> {
             |_| {},
         )
     });
-    store.save(&job.id, &job.scene, thumb.as_ref())
+    store.save(&job.id, &job.scene, thumb.as_ref())?;
+    for name in &job.touch {
+        let _ = super::assets::touch(name);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -115,6 +122,7 @@ mod tests {
             id: id.clone(),
             scene: sc,
             thumb: None,
+            touch: Vec::new(),
         }
     }
 

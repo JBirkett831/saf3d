@@ -195,6 +195,17 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// The asset files its objects name: logos, pictures and terrain
+    /// heights (shown or hidden).
+    pub fn asset_names(&self) -> impl Iterator<Item = &str> {
+        self.objects.iter().filter_map(|o| match &o.kind {
+            ObjectKind::Logo(l) => Some(l.asset.as_str()),
+            ObjectKind::Picture(p) => Some(p.asset.as_str()),
+            ObjectKind::Terrain(t) => Some(t.heights.as_str()),
+            _ => None,
+        })
+    }
+
     pub fn add(&mut self, kind: ObjectKind, at: Transform, material: Material) -> u64 {
         let id = self.next_id;
         self.next_id += 1;

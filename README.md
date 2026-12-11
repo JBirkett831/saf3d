@@ -27,9 +27,8 @@ Tools are beads down the edge. Hover one to see its name and key:
 The Add pill has Sphere, Cube, Cylinder, Cone, Torus, Pyramid, Disc, Square,
 Ground, Water, Terrain, Light, Text, Logo… and Picture…. Right-click an
 object's bead for Duplicate, Rename, Hide/Show, Edit material, Export… and
-Delete. The
-scene bead's pill has Back to gallery, New, Rename, Render, Render size…,
-Save PNG…, Export model…, Undo and Redo.
+Delete. The scene bead's pill has Back to gallery, New, Rename, Render,
+Render size…, Save PNG…, Export model…, Undo and Redo.
 
 Scenes are kept for you automatically (2 seconds after your last change, and
 when you close), one drop per scene in the gallery.
@@ -73,10 +72,11 @@ working if the original file moves. Files bigger than 32 MB aren't opened.
 
 ### Terrain
 
-Add, then Terrain, puts a 10 x 2.5 x 10 Mountains landscape on the ground:
-grass on the flats, rock on the steep slopes and snow on the peaks. Select
-it and choose the Terrain tool (T) to sculpt it; with no terrain selected,
-the tool asks you to pick one. Its pill has:
+Add, then Terrain, puts a 10 x 2.5 x 10 Mountains landscape on the ground,
+starting where you look and stretching away from you: grass on the flats,
+rock on the steep slopes and snow on the peaks. Select it and choose the
+Terrain tool (T) to sculpt it; with no terrain selected, the tool asks you
+to pick one. Its pill has:
 
 - **Brush:** Raise, Lower, Smooth, Flatten or Roughen, with **Brush size**
   (a share of the terrain's width) and **Strength**. Drag on the terrain to
@@ -87,10 +87,11 @@ the tool asks you to pick one. Its pill has:
   (it replaces your sculpting, and can be undone).
 - **Water erosion** carves channels and **Thermal erosion** slumps steep
   slopes, by **Erosion amount**. They work in the background ("Eroding…")
-  and land as one undo step; press again for more.
+  and land as one undo step; once it's done, press again for more.
 - **Resolution:** 128, 256, 512 or 1024 points a side.
 - **Import heightmap…:** a PNG or JPEG becomes the heights (light is high),
-  at the terrain's resolution. Files bigger than 32 MB aren't opened.
+  at the terrain's resolution. Only the middle square of a non-square image
+  is used. Files bigger than 32 MB aren't opened.
 - **Look:** the Flats, Cliffs and Peaks rows each open the material pill
   for that band, with the band's name at the top. **Cliff slope** is the
   steepness (in degrees) where flats turn to cliffs, and **Snow line** the

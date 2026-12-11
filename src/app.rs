@@ -69,9 +69,10 @@ pub enum Msg {
     /// How exporting went: the main file's name, or why not (None: the
     /// picker was cancelled).
     Exported(Option<Result<String, String>>),
-    /// An erosion of terrain `id`'s heights `from` is done: kept as the
-    /// asset named, or the note to show.
+    /// An erosion of scene `scene`'s terrain `id`'s heights `from` is
+    /// done: kept as the asset named, or the note to show.
     Eroded {
+        scene: Id,
         id: u64,
         from: String,
         result: Result<String, String>,
@@ -91,9 +92,9 @@ pub enum Picked {
         asset: String,
         aspect: f32,
     },
-    /// A heightmap for terrain `id`, already decoded, resampled to its
-    /// resolution and kept as `asset`.
-    Heightmap { id: u64, asset: String },
+    /// A heightmap for scene `scene`'s terrain `id`, already decoded,
+    /// resampled to its resolution and kept as `asset`.
+    Heightmap { scene: Id, id: u64, asset: String },
 }
 
 /// The Open picker's filters: `(name, globs)`.
@@ -254,10 +255,12 @@ fn deliver(ed: &mut Editor, m: Msg) {
         Msg::Opened(Some(Err(note))) => ed.say(note),
         Msg::Exported(Some(Ok(file))) => ed.say(format!("Exported {file}.")),
         Msg::Exported(Some(Err(e))) => ed.say(format!("Couldn't export: {e}")),
-        Msg::Eroded { id, from, result } => match result {
-            Ok(asset) => ed.apply_erosion(id, &from, asset),
-            Err(note) => ed.say(note),
-        },
+        Msg::Eroded {
+            scene,
+            id,
+            from,
+            result,
+        } => ed.apply_erosion(&scene, id, &from, result),
         Msg::Saved(None) | Msg::Opened(None) | Msg::Exported(None) | Msg::Wake => {}
     }
 }
@@ -274,16 +277,16 @@ fn add_picked(ed: &mut Editor, picked: Picked) -> Result<(), String> {
             ed.add_kept_picture(&name, asset, aspect);
             Ok(())
         }
-        Picked::Heightmap { id, asset } => {
-            ed.add_heightmap(id, asset);
+        Picked::Heightmap { scene, id, asset } => {
+            ed.add_heightmap(&scene, id, asset);
             Ok(())
         }
     }
 }
 
-/// On a worker thread: erode a copy of heights `from` (terrain `id`'s when
-/// asked) and keep it; the answer for the window thread.
-fn erode_job(id: u64, from: String, kind: ErodeKind, amount: f32, seed: u32) -> Msg {
+/// On a worker thread: erode a copy of heights `from` (scene `scene`'s
+/// terrain `id`'s when asked) and keep it; the answer for the window thread.
+fn erode_job(scene: Id, id: u64, from: String, kind: ErodeKind, amount: f32, seed: u32) -> Msg {
     let result = match terrain::load(&from) {
         None => Err(MISSING_TERRAIN.to_string()),
         Some(h) => {
@@ -297,13 +300,19 @@ fn erode_job(id: u64, from: String, kind: ErodeKind, amount: f32, seed: u32) -> 
                 .map_err(|e| format!("That terrain couldn't be kept: {e}"))
         }
     };
-    Msg::Eroded { id, from, result }
+    Msg::Eroded {
+        scene,
+        id,
+        from,
+        result,
+    }
 }
 
-/// On the picker's thread: a read heightmap for terrain `id` of resolution
-/// `res`, decoded, resampled to `res` and kept, or the heightmap note.
+/// On the picker's thread: a read heightmap for scene `scene`'s terrain
+/// `id` of resolution `res`, decoded, resampled to `res` and kept, or the
+/// heightmap note.
 fn prepare_heightmap(
-    (id, res): (u64, u32),
+    (scene, id, res): (Id, u64, u32),
     file: Option<Result<(String, Vec<u8>), String>>,
 ) -> Option<Result<Picked, String>> {
     let bytes = match file? {
@@ -315,7 +324,7 @@ fn prepare_heightmap(
     };
     let h = if h.res == res { h } else { h.resample(res) };
     Some(match terrain::keep_and_remember(h) {
-        Ok((asset, _)) => Ok(Picked::Heightmap { id, asset }),
+        Ok((asset, _)) => Ok(Picked::Heightmap { scene, id, asset }),
         Err(e) => {
             eprintln!("saf3d: couldn't keep a heightmap: {e}");
             Err(CANT_OPEN_HEIGHTMAP.into())
@@ -336,8 +345,7 @@ fn prepare(
     };
     Some(match kind {
         OpenFor::Logo => Ok(Picked::Logo { name, svg: bytes }),
-        // Needs its terrain: see `prepare_heightmap`.
-        OpenFor::Heightmap => Err(CANT_OPEN_HEIGHTMAP.into()),
+        OpenFor::Heightmap => unreachable!("a heightmap goes to `prepare_heightmap`"),
         OpenFor::Picture => keep_picture(&bytes).map(|(asset, aspect)| {
             let spec = PictureSpec {
                 asset: asset.clone(),
@@ -530,6 +538,7 @@ impl App {
                 // Drawn from `Editor::note`.
                 Effect::Note(_) => {}
                 Effect::Erode {
+                    scene,
                     id,
                     from,
                     kind,
@@ -539,14 +548,18 @@ impl App {
                     self.ed.say(ERODING);
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
-                        let _ = proxy.send_event(erode_job(id, from, kind, amount, seed));
+                        let m = erode_job(scene, id, from, kind, amount, seed);
+                        let _ = proxy.send_event(m);
                     });
                 }
                 Effect::PickOpen(OpenFor::Heightmap) => {
                     // For the terrain selected now, at its resolution now.
-                    let Some(target) = self.ed.selected_terrain().map(|(id, t)| (id, t.res)) else {
+                    let (Some(scene), Some((id, t))) =
+                        (self.ed.id.clone(), self.ed.selected_terrain())
+                    else {
                         continue;
                     };
+                    let target = (scene, id, t.res);
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
                         let kind = OpenFor::Heightmap;
@@ -560,9 +573,10 @@ impl App {
                     std::thread::spawn(move || {
                         let picked = match kind {
                             OpenFor::Logo => portal::open_file("Add a logo", &LOGO_FILTERS),
-                            OpenFor::Picture | OpenFor::Heightmap => {
+                            OpenFor::Picture => {
                                 portal::open_file("Add a picture", &PICTURE_FILTERS)
                             }
+                            OpenFor::Heightmap => unreachable!("a heightmap has its own picker"),
                         };
                         let file = prepare(kind, read_picked(picked, kind, FILE_MAX));
                         let _ = proxy.send_event(Msg::Opened(file));
@@ -1619,7 +1633,8 @@ mod tests {
         let (mut e, _d) = ed();
         apply(&mut e, &Step::Add(AddItem::Terrain)).unwrap();
         let (id, t) = e.selected_terrain().map(|(i, t)| (i, t.clone())).unwrap();
-        let m = erode_job(id, t.heights.clone(), ErodeKind::Water, 1.0, 1);
+        let sc = e.id.clone().unwrap();
+        let m = erode_job(sc.clone(), id, t.heights.clone(), ErodeKind::Water, 1.0, 1);
         let Msg::Eroded {
             result: Ok(asset), ..
         } = &m
@@ -1633,7 +1648,7 @@ mod tests {
         e.undo();
         assert_eq!(e.selected_terrain().unwrap().1.heights, t.heights);
         // Heights that can't be read: the missing-terrain note, no change.
-        let m = erode_job(id, "nope.png".into(), ErodeKind::Thermal, 0.5, 1);
+        let m = erode_job(sc, id, "nope.png".into(), ErodeKind::Thermal, 0.5, 1);
         deliver(&mut e, m);
         assert_eq!(e.note.as_ref().unwrap().0, MISSING_TERRAIN);
         assert_eq!(e.selected_terrain().unwrap().1.heights, t.heights);
@@ -1654,11 +1669,17 @@ mod tests {
             })
             .collect();
         let png = crate::io::png::encode_png(300, 200, &rgba);
-        let ready = prepare_heightmap((id, t.res), file("Hills.png", &png));
-        let Some(Ok(Picked::Heightmap { id: to, asset })) = &ready else {
+        let sc = e.id.clone().unwrap();
+        let ready = prepare_heightmap((sc.clone(), id, t.res), file("Hills.png", &png));
+        let Some(Ok(Picked::Heightmap {
+            scene,
+            id: to,
+            asset,
+        })) = &ready
+        else {
             panic!("{ready:?}")
         };
-        assert_eq!(*to, id);
+        assert_eq!((scene, *to), (&sc, id));
         let h = crate::terrain::load(asset).unwrap();
         assert_eq!(h.res, t.res);
         assert!(h.sample(-0.9, 0.0) < 0.2 && h.sample(0.9, 0.0) > 0.8);
@@ -1667,12 +1688,12 @@ mod tests {
         let now = e.selected_terrain().unwrap().1;
         assert_eq!((now.heights.as_str(), now.res), (asset.as_str(), t.res));
         // A bad file: the heightmap note, worked out on the picker's thread.
-        let bad = prepare_heightmap((id, t.res), file("x.png", b"nope"));
+        let bad = prepare_heightmap((sc.clone(), id, t.res), file("x.png", b"nope"));
         assert_eq!(bad, Some(Err(CANT_OPEN_HEIGHTMAP.into())));
         deliver(&mut e, Msg::Opened(bad));
         assert_eq!(e.note.as_ref().unwrap().0, CANT_OPEN_HEIGHTMAP);
         // Cancelled: nothing.
-        assert_eq!(prepare_heightmap((id, t.res), None), None);
+        assert_eq!(prepare_heightmap((sc, id, t.res), None), None);
         assert_eq!(HEIGHTMAP_FILTERS[0].0, "Images (*.png, *.jpg, *.jpeg)");
     }
 
