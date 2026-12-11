@@ -32,6 +32,9 @@ fn body(name: &str) -> Option<&'static str> {
             "<path d='M12 3l8 4.5v9L12 21l-8-4.5v-9z'/><path d='M12 12l8-4.5M12 12L4 7.5M12 12v9'/>"
         }
         "plus" => "<path d='M12 5v14M5 12h14'/>",
+        "mountain" => {
+            "<path d='M2.5 19.5l6.5-12 4 6.5 2.5-3.5 6 9z'/><path d='M7.2 10.8l1.8 1.2 1.6-1.2'/>"
+        }
         "up" => "<path d='M6 15l6-6 6 6'/>",
         "down" => "<path d='M6 9l6 6 6-6'/>",
         "open" => "<path d='M3 7h6l2 2h10v10H3z'/>",
@@ -73,7 +76,7 @@ mod tests {
     fn every_icon_draws() {
         for n in [
             "move", "select", "picture", "plus", "up", "down", "open", "close", "turn", "size",
-            "camera", "sun", "bulb", "scene",
+            "camera", "sun", "bulb", "scene", "mountain",
         ] {
             let r = load(n, 32).unwrap_or_else(|| panic!("{n}"));
             assert!(

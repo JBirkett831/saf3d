@@ -2,7 +2,10 @@ use super::{balls::*, build::build, scene::*};
 use crate::{
     editor::*,
     io::store::Store,
-    scene::{Material, ObjectKind, Pattern, PictureSpec, PointLight, Shape, TextSpec},
+    scene::{
+        Brush, Material, ObjectKind, Pattern, PictureSpec, PointLight, Shape, Style, TerrainSpec,
+        TextSpec,
+    },
     trace::Frame,
 };
 use std::time::{Duration, Instant};
@@ -133,6 +136,7 @@ fn add_menu_order() {
             "Square",
             "Ground",
             "Water",
+            "Terrain",
             "Light",
             "Text",
             "Logo…",
@@ -210,7 +214,9 @@ fn tool_beads_have_names_and_shortcuts_on_hover() {
         assert!(has(&s, Target::Tool(t)));
     }
     // Black and white only: icons for each tool exist.
-    for name in ["select", "turn", "size", "plus", "camera", "sun"] {
+    for name in [
+        "select", "turn", "size", "plus", "mountain", "camera", "sun",
+    ] {
         assert!(
             s.items
                 .iter()
@@ -366,6 +372,11 @@ fn every_bead_and_pill_is_inside_the_oval() {
             Default::default(),
             crate::scene::presets::preset("Gold").unwrap(),
         );
+        let ground = e.scene.as_mut().unwrap().add(
+            ObjectKind::Terrain(TerrainSpec::new("none.png".into(), 256)),
+            Default::default(),
+            Material::default(),
+        );
         e.selected = Some(id);
         type State = Box<dyn Fn(&mut Editor)>;
         let mut states: Vec<State> = vec![Box::new(|_| {})];
@@ -407,7 +418,31 @@ fn every_bead_and_pill_is_inside_the_oval() {
             e.font_search = None;
             e.selected = Some(id);
         }));
-        states.push(Box::new(|e| e.sizes_open = true));
+        // The Terrain tool with nothing selected, then over a terrain, its
+        // material pill for a band, and its wheel.
+        states.push(Box::new(|e| {
+            e.selected = None;
+            e.set_tool(Some(Tool::Terrain));
+        }));
+        states.push(Box::new(move |e| {
+            e.selected = Some(ground);
+            e.set_tool(Some(Tool::Terrain));
+        }));
+        states.push(Box::new(move |e| {
+            e.selected = Some(ground);
+            e.set_tool(Some(Tool::Terrain));
+            e.material_open = true;
+            e.material_for = MaterialFor::Peaks;
+            e.picker = Some(ColourFor::Surface);
+        }));
+        states.push(Box::new(move |e| {
+            e.selected = Some(ground);
+            e.set_tool(Some(Tool::Select));
+        }));
+        states.push(Box::new(move |e| {
+            e.selected = Some(id);
+            e.sizes_open = true;
+        }));
         states.push(Box::new(|e| e.menu = Some(Target::SceneBead)));
         states.push(Box::new(move |e| e.menu = Some(Target::Object(id))));
         states.push(Box::new(move |e| {
@@ -1305,4 +1340,147 @@ fn picture_beads_show_the_picture() {
     let again = balls.sync(&e, Instant::now());
     let b = again.iter().find(|p| p.key == key).unwrap();
     assert!(std::sync::Arc::ptr_eq(&pic.rgba, &b.rgba));
+}
+
+// ---- Terrains (stage 3) ---------------------------------------------------------
+
+fn add_terrain_kind(e: &mut Editor) -> u64 {
+    let id = e.scene.as_mut().unwrap().add(
+        ObjectKind::Terrain(TerrainSpec::new("none.png".into(), 256)),
+        Default::default(),
+        Material::default(),
+    );
+    e.selected = Some(id);
+    e.set_tool(Some(Tool::Terrain));
+    id
+}
+
+#[test]
+fn terrain_pill_rows() {
+    let (mut e, _d) = open();
+    // No terrain selected: one line.
+    e.set_tool(Some(Tool::Terrain));
+    assert_eq!(texts(&build(&e, WIN)), ["Select a terrain to sculpt it"]);
+    e.selected = Some(sphere(&e));
+    assert_eq!(texts(&build(&e, WIN)), ["Select a terrain to sculpt it"]);
+    let id = add_terrain_kind(&mut e);
+    let s = build(&e, WIN);
+    let want = [
+        "Brush",
+        "Raise",
+        "Lower",
+        "Smooth",
+        "Flatten",
+        "Roughen",
+        "Brush size",
+        "Strength",
+        "Style",
+        "Hills",
+        "Mountains",
+        "Ridges",
+        "Dunes",
+        "Islands",
+        "Terraces",
+        "Roughness",
+        "Seed",
+        "Make new",
+        "Water erosion",
+        "Thermal erosion",
+        "Erosion amount",
+        "Resolution",
+        "128",
+        "256",
+        "512",
+        "1024",
+        "Import heightmap…",
+        "Look",
+        "Flats",
+        "Cliffs",
+        "Peaks",
+        "Cliff slope",
+        "Snow line",
+    ];
+    in_order(&s, &want);
+    assert_eq!(texts(&s).len(), want.len(), "{:?}", texts(&s));
+    let t = texts(&s);
+    assert!(t.contains(&"Brush size  0.15".to_string()), "{t:?}");
+    assert!(t.contains(&"Seed  1".to_string()), "{t:?}");
+    assert!(t.contains(&"Cliff slope  35°".to_string()), "{t:?}");
+    assert!(t.contains(&"Snow line  0.75".to_string()), "{t:?}");
+    for b in Brush::ALL {
+        assert!(has(&s, Target::Control(Control::TerrainBrush(b))), "{b:?}");
+    }
+    for st in Style::ALL {
+        assert!(
+            has(&s, Target::Control(Control::TerrainStyle(st))),
+            "{st:?}"
+        );
+    }
+    for r in [128, 256, 512, 1024] {
+        assert!(has(&s, Target::Control(Control::TerrainRes(r))), "{r}");
+    }
+    for c in [
+        Control::BrushSize,
+        Control::BrushStrength,
+        Control::Roughness,
+        Control::Seed,
+        Control::MakeNew,
+        Control::WaterErode,
+        Control::ThermalErode,
+        Control::ErosionAmount,
+        Control::ImportHeightmap,
+        Control::Look(MaterialFor::Flats),
+        Control::Look(MaterialFor::Cliffs),
+        Control::Look(MaterialFor::Peaks),
+        Control::CliffSlope,
+        Control::SnowLine,
+    ] {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+    // The chosen brush, style and resolution are lit.
+    let lit = s
+        .items
+        .iter()
+        .filter(|i| matches!(i, Item::Pill { alpha, .. } if *alpha == 0.9))
+        .count();
+    assert_eq!(lit, 3, "Raise, Mountains and 256");
+    // A Look row opens the material pill for that band.
+    e.material_open = true;
+    e.material_for = MaterialFor::Cliffs;
+    let s = build(&e, (1200.0, 800.0));
+    in_order(&s, &["Color", "Second color", "Pattern", "Save as preset…"]);
+    let _ = id;
+}
+
+#[test]
+fn terrain_object_pill_has_look_rows_for_edit_material() {
+    let (mut e, _d) = open();
+    let id = add_terrain_kind(&mut e);
+    e.set_tool(Some(Tool::Select));
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Terrain", "Position", "Turn", "Size", "Flats", "Cliffs", "Peaks",
+        ],
+    );
+    assert!(!texts(&s).iter().any(|t| t == "Edit material"));
+    assert!(!has(&s, Target::ObjectMenu(id, ObjectAction::EditMaterial)));
+    assert!(has(&s, Target::Control(Control::Look(MaterialFor::Cliffs))));
+}
+
+#[test]
+fn terrain_bead_shows_its_flats() {
+    let (mut e, _d) = open();
+    let id = add_terrain_kind(&mut e);
+    let ObjectKind::Terrain(t) = &e.scene.as_ref().unwrap().get(id).unwrap().kind else {
+        unreachable!()
+    };
+    let key = ball_key(&t.look.flats);
+    let s = build(&e, WIN);
+    assert!(
+        s.items
+            .iter()
+            .any(|i| matches!(i, Item::Image { key: k, .. } if *k == key))
+    );
 }

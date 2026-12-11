@@ -21,7 +21,7 @@
 //! a user event, and also wake the loop after [`Balls::wake_in`].
 
 use crate::{
-    editor::Editor,
+    editor::{Editor, terrain_edit::surface},
     geom::Picture,
     io::assets,
     scene::{Material, ObjectKind, presets},
@@ -153,7 +153,7 @@ fn wanted(ed: &Editor) -> Vec<(Option<u64>, Material)> {
         .objects
         .iter()
         .filter(|o| o.kind.is_body() && !matches!(o.kind, ObjectKind::Picture(_)))
-        .map(|o| (Some(o.id), o.material.clone()))
+        .map(|o| (Some(o.id), surface(o).clone()))
         .collect();
     if ed.material_open && ed.tool_open {
         let presets = presets::builtin_presets().into_iter();
@@ -171,8 +171,7 @@ fn previewed(ed: &Editor) -> Option<(u64, &Material)> {
     if !(ed.material_open && ed.tool_open) {
         return None;
     }
-    let o = ed.scene.as_ref()?.get(ed.selected?)?;
-    o.kind.is_body().then_some((o.id, &o.material))
+    Some((ed.selected?, ed.edited_material()?))
 }
 
 enum Done {

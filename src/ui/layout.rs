@@ -208,6 +208,7 @@ mod tests {
                 ("Turn", 'r'),
                 ("Size", 's'),
                 ("Add", 'a'),
+                ("Terrain", 't'),
                 ("Camera", 'c'),
                 ("Sky", 'k')
             ]

@@ -7,6 +7,7 @@ pub mod colour;
 pub mod gizmo;
 pub mod numbers;
 pub mod render_job;
+pub mod terrain_edit;
 pub mod text_edit;
 
 use std::{
@@ -30,6 +31,8 @@ use crate::{
 };
 use glam::Vec3;
 use render_job::RenderState;
+use terrain_edit::TerrainStroke;
+pub use terrain_edit::{ErodeKind, MaterialFor};
 use text_edit::Typing;
 pub use text_edit::{FONT_ROWS, FontSearch};
 
@@ -87,17 +90,19 @@ pub enum Tool {
     Turn,
     Size,
     Add,
+    Terrain,
     Camera,
     Sky,
 }
 
 impl Tool {
     /// Top to bottom.
-    pub const ALL: [Tool; 6] = [
+    pub const ALL: [Tool; 7] = [
         Tool::Select,
         Tool::Turn,
         Tool::Size,
         Tool::Add,
+        Tool::Terrain,
         Tool::Camera,
         Tool::Sky,
     ];
@@ -108,6 +113,7 @@ impl Tool {
             Tool::Turn => "Turn",
             Tool::Size => "Size",
             Tool::Add => "Add",
+            Tool::Terrain => "Terrain",
             Tool::Camera => "Camera",
             Tool::Sky => "Sky",
         }
@@ -120,6 +126,7 @@ impl Tool {
             Tool::Turn => 'r',
             Tool::Size => 's',
             Tool::Add => 'a',
+            Tool::Terrain => 't',
             Tool::Camera => 'c',
             Tool::Sky => 'k',
         }
@@ -204,6 +211,15 @@ pub enum Effect {
     ToGallery,
     /// A short message (also kept in [`Editor::note`] for drawing).
     Note(String),
+    /// Erode terrain `id`'s heights `from` off the window thread, keep the
+    /// result, then call [`Editor::apply_erosion`].
+    Erode {
+        id: u64,
+        from: String,
+        kind: ErodeKind,
+        amount: f32,
+        seed: u32,
+    },
 }
 
 /// What an Open picker is for.
@@ -211,6 +227,9 @@ pub enum Effect {
 pub enum OpenFor {
     Logo,
     Picture,
+    /// Then [`Editor::add_heightmap`] for the terrain selected when asked
+    /// (see [`Editor::selected_terrain`]).
+    Heightmap,
 }
 
 /// The scene bead's pill.
@@ -341,10 +360,11 @@ pub enum AddItem {
     Logo,
     /// Picks a picture first.
     Picture,
+    Terrain,
 }
 
 impl AddItem {
-    pub const MENU: [AddItem; 14] = [
+    pub const MENU: [AddItem; 15] = [
         AddItem::Shape(Shape::Sphere),
         AddItem::Shape(Shape::Cube),
         AddItem::Shape(Shape::Cylinder),
@@ -355,6 +375,7 @@ impl AddItem {
         AddItem::Shape(Shape::Square),
         AddItem::Shape(Shape::Ground),
         AddItem::Shape(Shape::Water),
+        AddItem::Terrain,
         AddItem::Light,
         AddItem::Text,
         AddItem::Logo,
@@ -377,6 +398,7 @@ impl AddItem {
             AddItem::Text => "Text",
             AddItem::Logo => "Logo…",
             AddItem::Picture => "Picture…",
+            AddItem::Terrain => "Terrain",
         }
     }
 }
@@ -473,6 +495,23 @@ pub enum Control {
     Italic,
     BevelStyle(Side, BevelStyle),
     Align(Align),
+    // The Terrain pill: numbers, then chips and buttons.
+    BrushSize,
+    BrushStrength,
+    Roughness,
+    Seed,
+    ErosionAmount,
+    CliffSlope,
+    SnowLine,
+    TerrainBrush(crate::scene::Brush),
+    TerrainStyle(crate::scene::Style),
+    MakeNew,
+    WaterErode,
+    ThermalErode,
+    TerrainRes(u32),
+    ImportHeightmap,
+    /// A Look row: opens the material pill for that band.
+    Look(MaterialFor),
 }
 
 /// What a click landed on (topmost first in the UI scene).
@@ -560,6 +599,8 @@ pub struct Editor {
     pub tool_open: bool,
     /// The material pill shows instead of the object pill.
     pub material_open: bool,
+    /// Which material the material pill edits.
+    pub material_for: MaterialFor,
     pub view: View,
     pub win: (f32, f32),
     /// The view is the render camera: navigating moves the camera.
@@ -607,17 +648,8 @@ pub struct Editor {
     out: Vec<Effect>,
     /// This drop holds the open kept scene.
     claim: Option<Claim>,
-    /// A brush stroke under way on a terrain.
-    pub stroke: Option<TerrainStroke>,
-}
-
-/// A brush stroke under way: the terrain's id and its heights as stroked so
-/// far, which the preview draws live (uploaded every frame) until the
-/// stroke is kept.
-#[derive(Clone, Debug)]
-pub struct TerrainStroke {
-    pub id: u64,
-    pub heights: crate::terrain::Heights,
+    /// Brush strokes begun (seeds each stroke's Roughen anew).
+    strokes: u32,
 }
 
 /// What a run of scroll events is changing (one undo step for the run).
@@ -670,6 +702,8 @@ enum Gesture {
         r: f32,
         before: Option<Scene>,
     },
+    /// Sculpting a terrain (the scene is unchanged until it ends).
+    Stroke(TerrainStroke),
 }
 
 impl Editor {
@@ -683,6 +717,7 @@ impl Editor {
             tool: Some(Tool::Select),
             tool_open: true,
             material_open: false,
+            material_for: MaterialFor::Object,
             view: View::from_camera(&crate::scene::new_scene().camera),
             win: (960.0, 680.0),
             look_through: false,
@@ -712,14 +747,8 @@ impl Editor {
             thumb: None,
             out: Vec::new(),
             claim: None,
-            stroke: None,
+            strokes: 0,
         }
-    }
-
-    /// The terrain being stroked and its grid so far, while a stroke is
-    /// under way.
-    pub fn live_terrain(&self) -> Option<(u64, &crate::terrain::Heights)> {
-        self.stroke.as_ref().map(|s| (s.id, &s.heights))
     }
 
     // ---- Scenes in and out ----------------------------------------------
@@ -996,6 +1025,9 @@ impl Editor {
 
     /// The selected object's gizmo handles (screen polylines), for drawing.
     pub fn gizmo(&self) -> Vec<(gizmo::Handle, Vec<(f32, f32)>)> {
+        if self.tool == Some(Tool::Terrain) {
+            return self.brush_circle();
+        }
         match (self.gizmo_mode(), self.selected_object()) {
             (Some(mode), Some(o)) => gizmo::handles(mode, &o.at, &self.view, self.win),
             _ => Vec::new(),
@@ -1054,6 +1086,7 @@ impl Editor {
         let (kind, material) = match item {
             AddItem::Logo => return self.out.push(Effect::PickOpen(OpenFor::Logo)),
             AddItem::Picture => return self.out.push(Effect::PickOpen(OpenFor::Picture)),
+            AddItem::Terrain => return self.add_terrain(),
             AddItem::Light => (
                 ObjectKind::Light(PointLight {
                     colour: [1.0; 3],
@@ -1080,6 +1113,17 @@ impl Editor {
     /// floats 3 up. One undo step; it's selected. `name` replaces the
     /// kind's own name.
     fn add_object(&mut self, kind: ObjectKind, material: Material, name: Option<String>) {
+        self.add_object_sized(kind, material, name, Vec3::ONE);
+    }
+
+    /// [`Editor::add_object`] at `size`.
+    fn add_object_sized(
+        &mut self,
+        kind: ObjectKind,
+        material: Material,
+        name: Option<String>,
+        size: Vec3,
+    ) {
         // Typing in progress is its own undo step, before this one.
         self.finish_typing();
         self.font_search = None;
@@ -1093,11 +1137,14 @@ impl Editor {
         let p = ray.at(t);
         let y = match &kind {
             ObjectKind::Light(_) => 3.0,
-            ObjectKind::Shape(s) => rest_height(*s),
-            k => text_edit::local_bounds(k).map_or(0.0, |(lo, _)| -lo.y),
+            ObjectKind::Shape(s) => rest_height(*s) * size.y,
+            // Its bottom is y = 0 (without building its mesh).
+            ObjectKind::Terrain(_) => terrain_edit::TERRAIN_LIFT,
+            k => text_edit::local_bounds(k).map_or(0.0, |(lo, _)| -lo.y * size.y),
         };
         let at = Transform {
             pos: Vec3::new(p.x, y, p.z),
+            size,
             ..Transform::default()
         };
         let mut new = None;
@@ -1137,6 +1184,7 @@ impl Editor {
                 self.tool_open = true;
                 self.picker = None;
                 self.material_open = shape;
+                self.material_for = MaterialFor::Object;
             }
             ObjectAction::Export => {
                 if exports(&o.kind) {
@@ -1156,16 +1204,21 @@ impl Editor {
         }
     }
 
-    /// Change the selected shape's material, as one undo step.
+    /// Change the material the material pill edits, as one undo step.
     fn edit_material(&mut self, f: impl FnOnce(&mut Material)) {
-        let Some(id) = self.selected else { return };
+        let (Some(id), which) = (self.selected, self.material_for) else {
+            return;
+        };
         self.edit(|s| {
-            if let Some(o) = s.get_mut(id)
-                && o.kind.is_body()
-            {
-                f(&mut o.material);
+            if let Some(m) = s.get_mut(id).and_then(|o| terrain_edit::band_mut(o, which)) {
+                f(m);
             }
         });
+    }
+
+    /// The material the material pill edits (see [`MaterialFor`]).
+    pub fn edited_material(&self) -> Option<&Material> {
+        terrain_edit::band(self.selected_object()?, self.material_for)
     }
 
     /// Built-in presets, then the owner's.
@@ -1203,15 +1256,15 @@ impl Editor {
             return;
         };
         let name = name.trim();
-        let Some(o) = self.selected_object() else {
+        let Some(m) = self.edited_material() else {
             return;
         };
-        if name.is_empty() || !o.kind.is_body() {
+        if name.is_empty() {
             return;
         }
         let m = Material {
             name: name.to_string(),
-            ..o.material.clone()
+            ..m.clone()
         };
         match presets::save_user_preset(self.store.root(), &m) {
             Ok(()) => self.user_presets = presets::user_presets(self.store.root()),
@@ -1287,10 +1340,9 @@ impl Editor {
     fn linear_of(&self, which: ColourFor) -> Option<Rgb> {
         let s = self.scene.as_ref()?;
         let o = || self.selected_object();
-        let shape = || o().filter(|o| o.kind.is_body());
         Some(match which {
-            ColourFor::Surface => shape()?.material.colour,
-            ColourFor::Surface2 => shape()?.material.colour2,
+            ColourFor::Surface => self.edited_material()?.colour,
+            ColourFor::Surface2 => self.edited_material()?.colour2,
             ColourFor::SkyTop => s.sky.top,
             ColourFor::SkyHorizon => s.sky.horizon,
             ColourFor::Sun => s.sky.sun_colour,
@@ -1324,7 +1376,7 @@ impl Editor {
     fn put_colour(&mut self, which: ColourFor, hsv: [f32; 3]) {
         self.hsv.insert(which, hsv);
         let c = colour::from_srgb8(colour::hsv_to_rgb(hsv));
-        let sel = self.selected;
+        let (sel, band) = (self.selected, self.material_for);
         let Some(s) = &mut self.scene else { return };
         let slot = match which {
             ColourFor::SkyTop => Some(&mut s.sky.top),
@@ -1333,14 +1385,16 @@ impl Editor {
             ColourFor::Haze => Some(&mut s.sky.haze_colour),
             ColourFor::Fog => Some(&mut s.sky.fog_colour),
             ColourFor::Clouds => Some(&mut s.sky.cloud_colour),
-            ColourFor::Surface | ColourFor::Surface2 | ColourFor::Light => sel
-                .and_then(|id| s.get_mut(id))
-                .and_then(|o| match (&mut o.kind, which) {
-                    (ObjectKind::Light(l), ColourFor::Light) => Some(&mut l.colour),
-                    (k, ColourFor::Surface) if k.is_body() => Some(&mut o.material.colour),
-                    (k, ColourFor::Surface2) if k.is_body() => Some(&mut o.material.colour2),
-                    _ => None,
-                }),
+            ColourFor::Surface | ColourFor::Surface2 | ColourFor::Light => {
+                sel.and_then(|id| s.get_mut(id)).and_then(|o| match which {
+                    ColourFor::Light => match &mut o.kind {
+                        ObjectKind::Light(l) => Some(&mut l.colour),
+                        _ => None,
+                    },
+                    ColourFor::Surface => terrain_edit::band_mut(o, band).map(|m| &mut m.colour),
+                    _ => terrain_edit::band_mut(o, band).map(|m| &mut m.colour2),
+                })
+            }
         };
         if let Some(slot) = slot
             && *slot != c
@@ -1477,6 +1531,14 @@ impl Editor {
             | Control::Italic
             | Control::BevelStyle(..)
             | Control::Align(_) => self.text_control(c),
+            Control::TerrainBrush(_)
+            | Control::TerrainStyle(_)
+            | Control::MakeNew
+            | Control::WaterErode
+            | Control::ThermalErode
+            | Control::TerrainRes(_)
+            | Control::ImportHeightmap
+            | Control::Look(_) => self.terrain_control(c),
             _ => {}
         }
     }
@@ -1550,6 +1612,10 @@ impl Editor {
             return;
         }
         self.run = None;
+        // Esc mid-stroke drops it: the heights stay as they were.
+        if key == Key::Escape && self.cancel_stroke() {
+            return;
+        }
         // Writing takes the keys first.
         let writing = if let Some((_, t)) = &mut self.entering {
             Some(t)
@@ -1747,6 +1813,12 @@ impl Editor {
                 self.gesture = orbit;
                 return;
             }
+            (Button::Primary, Some(Tool::Terrain)) => {
+                if !self.press_terrain(at) {
+                    self.gesture = orbit;
+                }
+                return;
+            }
             (Button::Primary, _) => {}
             _ => return,
         }
@@ -1936,6 +2008,7 @@ impl Editor {
                 let (c, r) = (*c, *r);
                 self.set_sun(c, r, at);
             }
+            Gesture::Stroke(_) => self.drag_stroke(at),
         }
     }
 
@@ -1948,6 +2021,7 @@ impl Editor {
                 ..
             } => self.entering = Some((control, String::new())),
             Gesture::Object { before, .. } => self.commit(before),
+            Gesture::Stroke(st) => self.keep_stroke(st),
             Gesture::Orbit {
                 before: Some(b), ..
             }
@@ -1978,7 +2052,10 @@ impl Editor {
     pub fn hides_pills(&self) -> bool {
         matches!(
             self.gesture,
-            Gesture::Orbit { .. } | Gesture::Pan { .. } | Gesture::Object { .. }
+            Gesture::Orbit { .. }
+                | Gesture::Pan { .. }
+                | Gesture::Object { .. }
+                | Gesture::Stroke(_)
         )
     }
 }

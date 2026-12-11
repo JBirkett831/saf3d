@@ -245,14 +245,22 @@ fn jpeg_luma(bytes: &[u8]) -> Option<(u32, u32, Vec<f32>)> {
     Some((w, h, lum))
 }
 
-type Cache = Mutex<Vec<(String, Arc<Heights>)>>;
+/// The last 8 heights used, by asset name, most recent last.
+static CACHE: Mutex<Vec<(String, Arc<Heights>)>> = Mutex::new(Vec::new());
+
+/// Puts `h` in the cache as asset `name`, as most recently used.
+fn cache_put(c: &mut Vec<(String, Arc<Heights>)>, name: &str, h: Arc<Heights>) {
+    c.retain(|(n, _)| n != name);
+    if c.len() >= 8 {
+        c.remove(0);
+    }
+    c.push((name.to_string(), h));
+}
 
 /// Heights kept as asset `asset`, through a cache of the last 8 used.
 pub fn load(asset: &str) -> Option<Arc<Heights>> {
-    static CACHE: Mutex<Vec<(String, Arc<Heights>)>> = Mutex::new(Vec::new());
-    let cache: &Cache = &CACHE;
     {
-        let mut c = cache.lock().ok()?;
+        let mut c = CACHE.lock().ok()?;
         if let Some(p) = c.iter().position(|(n, _)| n == asset) {
             let e = c.remove(p);
             let a = e.1.clone();
@@ -262,17 +270,33 @@ pub fn load(asset: &str) -> Option<Arc<Heights>> {
     }
     let bytes = std::fs::read(assets::path(asset)?).ok()?;
     let a = Arc::new(Heights::from_png16(&bytes)?);
-    let mut c = cache.lock().ok()?;
-    if c.len() >= 8 {
-        c.remove(0);
-    }
-    c.push((asset.to_string(), a.clone()));
+    cache_put(&mut *CACHE.lock().ok()?, asset, a.clone());
     Some(a)
+}
+
+/// Tells [`load`]'s cache that asset `name` holds `h`, so the next load
+/// doesn't decode the file. `h` must be what the file decodes to.
+pub fn remember(name: &str, h: Arc<Heights>) {
+    if let Ok(mut c) = CACHE.lock() {
+        cache_put(&mut c, name, h);
+    }
 }
 
 /// Keeps `h` in the asset folder and returns its name.
 pub fn keep(h: &Heights) -> std::io::Result<String> {
     assets::put(&h.to_png16(), "png")
+}
+
+/// [`keep`]s `h` and [`remember`]s it, as the file holds it (to 16 bits),
+/// so the first draw after an edit doesn't read the file back.
+pub fn keep_and_remember(mut h: Heights) -> std::io::Result<(String, Arc<Heights>)> {
+    let name = keep(&h)?;
+    for v in &mut h.h {
+        *v = (v.clamp(0.0, 1.0) * 65535.0).round() / 65535.0;
+    }
+    let h = Arc::new(h);
+    remember(&name, h.clone());
+    Ok((name, h))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

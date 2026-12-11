@@ -153,3 +153,15 @@ fn enums_in_copy_order() {
     assert_eq!(Style::ALL.len(), 6);
     assert_eq!(Style::ALL[5], Style::Terraces);
 }
+
+#[test]
+fn keep_and_remember_seeds_the_load_cache() {
+    crate::io::assets::test_dir();
+    let mut h = super::generate::generate(Style::Ridges, 33, 0.4, 5);
+    h.h[7] = 0.123_456_7;
+    let (name, a) = super::keep_and_remember(h).unwrap();
+    let disk = Heights::from_png16(&std::fs::read(assets::path(&name).unwrap()).unwrap()).unwrap();
+    assert_eq!(*a, disk, "remembered as the file holds it");
+    let b = super::load(&name).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&a, &b), "served from the cache");
+}

@@ -191,6 +191,7 @@ fn copy_in_order() {
             ("Turn", 'r'),
             ("Size", 's'),
             ("Add", 'a'),
+            ("Terrain", 't'),
             ("Camera", 'c'),
             ("Sky", 'k')
         ]
@@ -224,6 +225,7 @@ fn copy_in_order() {
             "Square",
             "Ground",
             "Water",
+            "Terrain",
             "Light",
             "Text",
             "Logo…",
@@ -1855,10 +1857,522 @@ fn live_terrain_none_without_stroke() {
     e.selected = Some(id);
     assert!(e.live_terrain().is_none());
     // A stroke under way gives its object and grid.
-    e.stroke = Some(TerrainStroke {
-        id,
-        heights: crate::terrain::Heights::flat(4, 0.5),
-    });
+    crate::io::assets::test_dir();
+    let name = crate::terrain::keep(&crate::terrain::Heights::flat(4, 0.5)).unwrap();
+    if let Some(ObjectKind::Terrain(t)) = e.scene.as_mut().unwrap().get_mut(id).map(|o| &mut o.kind)
+    {
+        (t.heights, t.res) = (name, 4);
+    }
+    assert!(e.begin_stroke(id));
     let (lid, h) = e.live_terrain().unwrap();
     assert_eq!((lid, h.res), (id, 4));
+    e.cancel_stroke();
+    assert!(e.live_terrain().is_none());
+}
+
+// ---- Terrains (stage 3) ---------------------------------------------------------
+
+use crate::scene::{Brush, Pattern, Style, TerrainSpec};
+use crate::terrain::{self, Heights};
+
+/// A terrain over `h`, kept, at `at`: selected, with the Terrain tool.
+fn put_terrain(e: &mut Editor, h: &Heights, at: Transform) -> u64 {
+    assets::test_dir();
+    let name = terrain::keep(h).unwrap();
+    let id = e.scene.as_mut().unwrap().add(
+        ObjectKind::Terrain(TerrainSpec::new(name, h.res)),
+        at,
+        Material::default(),
+    );
+    e.selected = Some(id);
+    e.set_tool(Some(Tool::Terrain));
+    id
+}
+
+/// Adds a terrain from the Add pill and picks the Terrain tool.
+fn add_terrain(e: &mut Editor) -> u64 {
+    assets::test_dir();
+    click(e, Target::Add(AddItem::Terrain));
+    e.set_tool(Some(Tool::Terrain));
+    e.selected.unwrap()
+}
+
+fn tspec(e: &Editor, id: u64) -> &TerrainSpec {
+    match &obj(e, id).kind {
+        ObjectKind::Terrain(t) => t,
+        k => panic!("{k:?} isn't a terrain"),
+    }
+}
+
+/// Where object point `p` of `id` shows on screen.
+fn on_terrain(e: &Editor, id: u64, p: Vec3) -> (f32, f32) {
+    scr(e, obj(e, id).at.matrix().transform_point3(p))
+}
+
+/// Makes the stroke's last step `secs` older (pointer time passing).
+fn age_stroke(e: &mut Editor, secs: f32) {
+    let Gesture::Stroke(st) = &mut e.gesture else {
+        panic!("no stroke under way");
+    };
+    st.last -= Duration::from_secs_f32(secs);
+}
+
+/// How many kept heights are `res` a side.
+fn kept_of_res(res: u32) -> usize {
+    std::fs::read_dir(assets::dir()).map_or(0, |rd| {
+        rd.flatten()
+            .filter(|f| {
+                std::fs::read(f.path())
+                    .ok()
+                    .and_then(|b| Heights::from_png16(&b))
+                    .is_some_and(|h| h.res == res)
+            })
+            .count()
+    })
+}
+
+fn max_diff(a: &Heights, b: &Heights) -> f32 {
+    assert_eq!(a.res, b.res);
+    a.h.iter()
+        .zip(&b.h)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn t_key_picks_terrain_tool() {
+    let (mut e, _d) = open();
+    e.on(key('t', false, false), None);
+    assert_eq!(e.tool, Some(Tool::Terrain));
+    assert!(e.tool_open);
+    assert_eq!(
+        shortcut(&Key::Char('t'), Mods::default()),
+        Some(Command::Tool(Tool::Terrain))
+    );
+}
+
+#[test]
+fn add_terrain_defaults() {
+    let (mut e, _d) = open();
+    let n = scene(&e).objects.len();
+    let undo = e.undo.len();
+    let id = add_terrain(&mut e);
+    assert_eq!(scene(&e).objects.len(), n + 1);
+    assert_eq!(e.undo.len(), undo + 1, "one undo step");
+    let o = obj(&e, id);
+    assert_eq!(o.name, "Terrain");
+    let t = tspec(&e, id);
+    assert_eq!(*t, TerrainSpec::new(t.heights.clone(), 256));
+    assert_eq!(
+        (t.style, t.roughness, t.seed),
+        (Style::Mountains, 0.5, 1),
+        "generated with the defaults"
+    );
+    assert_eq!(
+        (t.brush, t.brush_size, t.strength, t.erosion),
+        (Brush::Raise, 0.15, 0.5, 0.5)
+    );
+    assert_eq!(o.at.size, Vec3::new(10.0, 3.0, 10.0));
+    assert_eq!(o.at.turn, Vec3::ZERO);
+    assert!((o.at.pos.y - 0.01).abs() < 1e-6, "rests 0.01 above y = 0");
+    // Kept, and the load cache holds just what's on disk.
+    let h = terrain::load(&t.heights).unwrap();
+    let disk =
+        Heights::from_png16(&std::fs::read(assets::path(&t.heights).unwrap()).unwrap()).unwrap();
+    assert_eq!(*h, disk);
+    let made = terrain::generate::generate(Style::Mountains, 256, 0.5, 1);
+    assert!(max_diff(&h, &made) < 1e-4);
+    e.undo();
+    assert_eq!(scene(&e).objects.len(), n);
+}
+
+#[test]
+fn stroke_is_one_undo_step_and_one_asset() {
+    let (mut e, _d) = open();
+    let at = Transform {
+        size: Vec3::new(4.0, 1.0, 4.0),
+        ..Transform::default()
+    };
+    // 37 a side: no other test keeps heights this size.
+    let id = put_terrain(&mut e, &Heights::flat(37, 0.2), at);
+    let (undo0, asset0, kept0) = (e.undo.len(), tspec(&e, id).heights.clone(), kept_of_res(37));
+    let p = on_terrain(&e, id, Vec3::new(0.0, 0.2, 0.0));
+    e.on(down(p), None);
+    assert!(e.busy());
+    let live = |e: &Editor| e.live_terrain().map(|(i, h)| (i, h.clone()));
+    let (lid, h1) = live(&e).expect("a stroke under way");
+    assert_eq!(lid, id);
+    assert!(h1.sample(0.0, 0.0) > 0.2, "the press dabs");
+    for k in 0..4 {
+        age_stroke(&mut e, 0.05);
+        e.on(
+            Input::Move {
+                at: (p.0 + k as f32, p.1),
+            },
+            None,
+        );
+    }
+    let h2 = live(&e).unwrap().1;
+    assert!(h2.sample(0.0, 0.0) > h1.sample(0.0, 0.0) + 0.02, "it rises");
+    assert_eq!(tspec(&e, id).heights, asset0, "nothing kept mid-stroke");
+    assert_eq!(e.undo.len(), undo0);
+    assert_eq!(kept_of_res(37), kept0);
+    up(&mut e, p);
+    assert!(!e.busy() && e.live_terrain().is_none());
+    let asset1 = tspec(&e, id).heights.clone();
+    assert_ne!(asset1, asset0);
+    assert!(max_diff(&terrain::load(&asset1).unwrap(), &h2) < 1e-4);
+    assert_eq!(e.undo.len(), undo0 + 1, "one undo step");
+    assert_eq!(kept_of_res(37), kept0 + 1, "one asset for the stroke");
+    e.undo();
+    assert_eq!(tspec(&e, id).heights, asset0);
+    e.redo();
+    assert_eq!(tspec(&e, id).heights, asset1);
+    // Esc mid-stroke puts the heights back.
+    e.on(down(p), None);
+    age_stroke(&mut e, 0.05);
+    e.on(Input::Move { at: p }, None);
+    assert!(e.live_terrain().is_some());
+    e.on(esc(), None);
+    assert!(e.live_terrain().is_none() && !e.busy());
+    assert_eq!(e.tool, Some(Tool::Terrain), "Esc only stopped the stroke");
+    up(&mut e, p);
+    assert_eq!(tspec(&e, id).heights, asset1);
+    assert_eq!(e.undo.len(), undo0 + 1);
+    assert_eq!(kept_of_res(37), kept0 + 1);
+    // A press that misses the terrain orbits.
+    let yaw = e.view.yaw;
+    e.on(down((400.0, 40.0)), None);
+    e.on(Input::Move { at: (440.0, 40.0) }, None);
+    up(&mut e, (440.0, 40.0));
+    assert_ne!(e.view.yaw, yaw);
+    assert_eq!(tspec(&e, id).heights, asset1);
+    assert_eq!(e.selected, Some(id));
+}
+
+#[test]
+fn stroke_on_turned_terrain_hits_under_pointer() {
+    let (mut e, _d) = open();
+    let at = Transform {
+        pos: Vec3::new(0.5, 0.0, -0.5),
+        turn: Vec3::new(10.0, 90.0, 0.0),
+        size: Vec3::new(3.0, 1.0, 5.0),
+    };
+    let id = put_terrain(&mut e, &Heights::flat(64, 0.5), at);
+    let target = (0.4, -0.3);
+    let p = on_terrain(&e, id, Vec3::new(target.0, 0.5, target.1));
+    e.on(down(p), None);
+    up(&mut e, p);
+    let h = terrain::load(&tspec(&e, id).heights).unwrap();
+    let (mut best, mut cell) = (0.0, (0, 0));
+    for j in 0..h.res {
+        for i in 0..h.res {
+            if h.at(i, j) - 0.5 > best {
+                (best, cell) = (h.at(i, j) - 0.5, (i, j));
+            }
+        }
+    }
+    assert!(best > 0.0, "the press raised it");
+    let n = (h.res - 1) as f32;
+    let (x, z) = (
+        -1.0 + 2.0 * cell.0 as f32 / n,
+        -1.0 + 2.0 * cell.1 as f32 / n,
+    );
+    assert!(
+        (x - target.0).abs() < 0.05 && (z - target.1).abs() < 0.05,
+        "rose most at {x}, {z}, not under the pointer"
+    );
+}
+
+#[test]
+fn a_press_on_another_terrain_selects_it() {
+    let (mut e, _d) = open();
+    let at = Transform {
+        size: Vec3::new(4.0, 1.0, 4.0),
+        ..Transform::default()
+    };
+    let id = put_terrain(&mut e, &Heights::flat(16, 0.3), at);
+    e.selected = None;
+    let p = on_terrain(&e, id, Vec3::new(0.0, 0.3, 0.0));
+    e.on(down(p), None);
+    up(&mut e, p);
+    assert_eq!(e.selected, Some(id));
+    assert_eq!(e.undo.len(), 0, "selecting isn't sculpting");
+}
+
+#[test]
+fn make_new_and_resolution_are_one_step_each() {
+    let (mut e, _d) = open();
+    let id = add_terrain(&mut e);
+    let a0 = tspec(&e, id).heights.clone();
+    press(&mut e, Control::TerrainStyle(Style::Hills));
+    assert_eq!(tspec(&e, id).style, Style::Hills);
+    assert_eq!(tspec(&e, id).heights, a0, "a style alone doesn't remake");
+    let n = e.undo.len();
+    press(&mut e, Control::MakeNew);
+    let a1 = tspec(&e, id).heights.clone();
+    assert_ne!(a1, a0);
+    let made = terrain::generate::generate(Style::Hills, 256, 0.5, 1);
+    assert!(max_diff(&terrain::load(&a1).unwrap(), &made) < 1e-4);
+    assert_eq!(e.undo.len(), n + 1);
+    press(&mut e, Control::TerrainRes(128));
+    let t = tspec(&e, id);
+    assert_eq!(t.res, 128);
+    let h = terrain::load(&t.heights).unwrap();
+    assert_eq!(h.res, 128);
+    assert!((h.sample(0.3, -0.2) - made.sample(0.3, -0.2)).abs() < 0.02);
+    assert_eq!(e.undo.len(), n + 2);
+    press(&mut e, Control::TerrainRes(128));
+    assert_eq!(e.undo.len(), n + 2, "the same resolution does nothing");
+    e.undo();
+    assert_eq!(
+        (tspec(&e, id).res, tspec(&e, id).heights.clone()),
+        (256, a1)
+    );
+    e.undo();
+    assert_eq!(tspec(&e, id).heights, a0);
+}
+
+#[test]
+fn stale_erosion_is_dropped() {
+    let (mut e, _d) = open();
+    let id = add_terrain(&mut e);
+    let a0 = tspec(&e, id).heights.clone();
+    let fx = press(&mut e, Control::WaterErode);
+    assert_eq!(
+        fx,
+        [Effect::Erode {
+            id,
+            from: a0.clone(),
+            kind: ErodeKind::Water,
+            amount: 0.5,
+            seed: 1,
+        }]
+    );
+    e.set_number(Control::ErosionAmount, 0.8);
+    let fx = press(&mut e, Control::ThermalErode);
+    assert!(
+        matches!(&fx[..], [Effect::Erode { kind: ErodeKind::Thermal, amount, .. }] if (*amount - 0.8).abs() < 1e-6),
+        "{fx:?}"
+    );
+    // Remade (new seed) while the erosion ran.
+    e.set_number(Control::Seed, 7.0);
+    press(&mut e, Control::MakeNew);
+    let a1 = tspec(&e, id).heights.clone();
+    assert_ne!(a1, a0);
+    let n = e.undo.len();
+    let mut h = (*terrain::load(&a0).unwrap()).clone();
+    terrain::erode::thermal(&mut h, 0.5);
+    let r = terrain::keep(&h).unwrap();
+    e.apply_erosion(id, &a0, r.clone());
+    assert_eq!(tspec(&e, id).heights, a1, "made from old heights: dropped");
+    e.apply_erosion(id + 99, &a1, r.clone());
+    assert_eq!(
+        (tspec(&e, id).heights.clone(), e.undo.len()),
+        (a1.clone(), n)
+    );
+    e.apply_erosion(id, &a1, r.clone());
+    assert_eq!(tspec(&e, id).heights, r);
+    assert_eq!(e.undo.len(), n + 1);
+    e.undo();
+    assert_eq!(tspec(&e, id).heights, a1);
+}
+
+#[test]
+fn heightmap_import_asks_then_replaces_the_heights() {
+    let (mut e, _d) = open();
+    let id = add_terrain(&mut e);
+    let fx = press(&mut e, Control::ImportHeightmap);
+    assert_eq!(fx, [Effect::PickOpen(OpenFor::Heightmap)]);
+    assert_eq!(e.selected_terrain().map(|(i, _)| i), Some(id));
+    let a0 = tspec(&e, id).heights.clone();
+    let n = e.undo.len();
+    let asset = terrain::keep(&Heights::flat(128, 0.25)).unwrap();
+    e.add_heightmap(id, asset.clone());
+    assert_eq!(
+        (tspec(&e, id).heights.clone(), tspec(&e, id).res),
+        (asset, 128)
+    );
+    assert_eq!(e.undo.len(), n + 1);
+    e.undo();
+    assert_eq!(
+        (tspec(&e, id).heights.clone(), tspec(&e, id).res),
+        (a0, 256)
+    );
+}
+
+#[test]
+fn terrain_numbers_and_chips_hold_their_limits() {
+    let (mut e, _d) = open();
+    let id = add_terrain(&mut e);
+    for (c, typed, want) in [
+        (Control::BrushSize, 5.0, 1.0),
+        (Control::BrushSize, 0.0, 0.01),
+        (Control::BrushStrength, 0.0, 0.01),
+        (Control::BrushStrength, 0.4, 0.4),
+        (Control::Roughness, 2.0, 1.0),
+        (Control::Roughness, -1.0, 0.0),
+        (Control::Seed, 12345.0, 9999.0),
+        (Control::Seed, 3.6, 4.0),
+        (Control::ErosionAmount, 0.0, 0.05),
+        (Control::CliffSlope, 90.0, 85.0),
+        (Control::CliffSlope, 1.0, 5.0),
+        (Control::SnowLine, 1.5, 1.0),
+        (Control::SnowLine, 0.6, 0.6),
+    ] {
+        e.set_number(c, typed);
+        let got = e.number(c).unwrap();
+        assert!((got - want).abs() < 1e-5, "{c:?} {typed} gave {got}");
+    }
+    let t = tspec(&e, id);
+    assert_eq!(t.seed, 4);
+    assert!((t.look.cliff_slope - 5.0).abs() < 1e-6 && (t.look.snow_line - 0.6).abs() < 1e-6);
+    press(&mut e, Control::TerrainBrush(Brush::Flatten));
+    assert_eq!(tspec(&e, id).brush, Brush::Flatten);
+    // Not a terrain: no terrain numbers.
+    e.selected = Some(sphere(&e));
+    assert_eq!(e.number(Control::BrushSize), None);
+}
+
+#[test]
+fn look_rows_edit_band_materials() {
+    let (mut e, _d) = open();
+    let id = add_terrain(&mut e);
+    let before = obj(&e, id).clone();
+    let ObjectKind::Terrain(t0) = &before.kind else {
+        unreachable!()
+    };
+    let at = |name: &str| {
+        crate::scene::presets::builtin_presets()
+            .iter()
+            .position(|p| p.name == name)
+            .unwrap()
+    };
+    press(&mut e, Control::Look(MaterialFor::Cliffs));
+    assert!(e.material_open && e.tool_open);
+    assert_eq!(e.material_for, MaterialFor::Cliffs);
+    press(&mut e, Control::Preset(at("Gold")));
+    let t = tspec(&e, id);
+    assert_eq!(t.look.cliffs.name, "Gold");
+    assert_eq!(
+        (&t.look.flats, &t.look.peaks),
+        (&t0.look.flats, &t0.look.peaks)
+    );
+    assert_eq!(
+        obj(&e, id).material,
+        before.material,
+        "not the object's own"
+    );
+    e.set_number(Control::Gloss, 10.0);
+    assert!((tspec(&e, id).look.cliffs.gloss - 0.1).abs() < 1e-6);
+    assert_eq!(
+        e.colour_of(ColourFor::Surface),
+        Some(colour::to_srgb8(tspec(&e, id).look.cliffs.colour))
+    );
+    // Esc goes back to the terrain pill.
+    e.on(esc(), None);
+    assert!(!e.material_open && e.tool == Some(Tool::Terrain));
+    press(&mut e, Control::Look(MaterialFor::Peaks));
+    press(&mut e, Control::Pattern(Pattern::Marble));
+    assert_eq!(tspec(&e, id).look.peaks.pattern, Pattern::Marble);
+    assert_eq!(tspec(&e, id).look.cliffs.name, "Gold");
+    // Edit material on a terrain edits its flats.
+    click(&mut e, Target::ObjectMenu(id, ObjectAction::EditMaterial));
+    press(&mut e, Control::Preset(at("Glass")));
+    assert_eq!(tspec(&e, id).look.flats.name, "Glass");
+    // A sphere's material pill still edits the sphere.
+    let s = sphere(&e);
+    click(&mut e, Target::ObjectMenu(s, ObjectAction::EditMaterial));
+    assert_eq!(e.material_for, MaterialFor::Object);
+    press(&mut e, Control::Preset(at("Gold")));
+    assert_eq!(obj(&e, s).material.name, "Gold");
+    assert_eq!(tspec(&e, id).look.flats.name, "Glass");
+}
+
+#[test]
+fn brush_circle_follows_the_pointer_over_the_terrain() {
+    let (mut e, _d) = open();
+    let at = Transform {
+        size: Vec3::new(4.0, 1.0, 4.0),
+        ..Transform::default()
+    };
+    let id = put_terrain(&mut e, &Heights::flat(32, 0.2), at);
+    let p = on_terrain(&e, id, Vec3::new(0.1, 0.2, 0.2));
+    e.on(Input::Move { at: p }, None);
+    let g = e.gizmo();
+    assert_eq!(g.len(), 1);
+    let (h, pts) = &g[0];
+    assert_eq!(*h, gizmo::Handle::Brush);
+    assert!(pts.len() > 16);
+    let n = pts.len() as f32;
+    let c = pts
+        .iter()
+        .fold((0.0, 0.0), |a, q| (a.0 + q.0 / n, a.1 + q.1 / n));
+    assert!((c.0 - p.0).hypot(c.1 - p.1) < 25.0, "{c:?} round {p:?}");
+    assert_eq!(e.hot_handle(), None);
+    // Off the terrain: no circle.
+    e.on(Input::Move { at: (400.0, 40.0) }, None);
+    assert!(e.gizmo().is_empty());
+    // Other tools as before.
+    e.on(Input::Move { at: p }, None);
+    e.set_tool(Some(Tool::Select));
+    assert!(e.gizmo().iter().all(|(h, _)| *h != gizmo::Handle::Brush));
+}
+
+#[test]
+fn missing_terrain_has_its_own_note() {
+    assets::test_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().to_path_buf());
+    let id = store.create();
+    let mut s = crate::scene::new_scene();
+    s.add(
+        ObjectKind::Terrain(TerrainSpec::new("00000000000000ee-9.png".into(), 256)),
+        Default::default(),
+        Material::default(),
+    );
+    store.save(&id, &s, None).unwrap();
+    let mut e = Editor::new(Store::new(dir.path().to_path_buf()));
+    e.open_kept(id).unwrap();
+    assert_eq!(
+        e.note.as_ref().map(|n| n.0.as_str()),
+        Some("A terrain this scene uses is missing.")
+    );
+}
+
+#[test]
+#[ignore = "release timing"]
+fn terrain_edits_512_speed() {
+    let (mut e, _d) = open();
+    let id = add_terrain(&mut e);
+    let t = Instant::now();
+    press(&mut e, Control::TerrainRes(512));
+    println!("resolution to 512 (resample + keep): {:?}", t.elapsed());
+    let t = Instant::now();
+    press(&mut e, Control::MakeNew);
+    let ms = t.elapsed().as_millis();
+    println!("Make new 512 (generate + keep): {ms} ms");
+    assert!(ms <= 150, "{ms} ms");
+    let p = on_terrain(&e, id, Vec3::new(0.0, 0.6, 0.0));
+    e.on(Input::Move { at: p }, None);
+    let t = Instant::now();
+    for _ in 0..100 {
+        assert!(!e.gizmo().is_empty());
+    }
+    println!("brush circle: {:?} a frame", t.elapsed() / 100);
+    e.on(down(p), None);
+    let t = Instant::now();
+    for k in 0..100 {
+        age_stroke(&mut e, 0.016);
+        e.on(
+            Input::Move {
+                at: (p.0 + (k % 10) as f32, p.1),
+            },
+            None,
+        );
+    }
+    println!("stroke step: {:?}", t.elapsed() / 100);
+    let t = Instant::now();
+    up(&mut e, p);
+    println!("stroke end (keep): {:?}", t.elapsed());
 }

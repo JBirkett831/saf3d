@@ -14,6 +14,8 @@ pub enum Handle {
     /// The object's own axis.
     SizeBox(usize),
     SizeAll,
+    /// The Terrain tool's brush circle (drawn, never dragged).
+    Brush,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -237,6 +239,7 @@ pub fn drag(
                 }
             }
         }
+        Handle::Brush => {}
     }
     out
 }

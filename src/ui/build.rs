@@ -5,7 +5,7 @@
 use crate::{
     editor::{
         ColourFor, Control, Editor, NOTE_FOR, ObjectAction, RenameOf, SceneAction, StartAction,
-        Target, Tool, numbers,
+        Target, Tool, numbers, terrain_edit::surface,
     },
     scene::ObjectKind,
     ui::{
@@ -28,6 +28,7 @@ fn icon_of(t: Tool) -> &'static str {
         Tool::Turn => "turn",
         Tool::Size => "size",
         Tool::Add => "plus",
+        Tool::Terrain => "mountain",
         Tool::Camera => "camera",
         Tool::Sky => "sun",
     }
@@ -52,6 +53,10 @@ pub(super) enum Row {
     Cells(Vec<(String, Target, bool)>),
     /// A name, then buttons side by side.
     Chips(&'static str, Vec<(String, Target, bool)>),
+    /// A name, then buttons in lines of this many.
+    ChipLines(&'static str, Vec<(String, Target, bool)>, usize),
+    /// Numbers side by side: (which, name, unit).
+    Nums(Vec<(Control, &'static str, &'static str)>),
     /// The sun dome.
     Dome,
 }
@@ -60,6 +65,7 @@ impl Row {
     fn height(&self) -> f32 {
         match self {
             Row::Dome => 2.0 * crate::ui::wheel::DOME_R + 14.0,
+            Row::ChipLines(_, cells, per) => ROW * cells.len().div_ceil((*per).max(1)) as f32,
             _ => ROW,
         }
     }
@@ -284,12 +290,23 @@ impl B<'_> {
                     }
                 }
                 Row::Chips(label, cells) => {
-                    let label_w = 84.0;
-                    self.label(c.0 - w / 2.0 + label_w / 2.0, ry, label, 0.07);
-                    let cw = (w - label_w - PAD / 2.0) / cells.len().max(1) as f32;
-                    for (k, (text, t, on)) in cells.into_iter().enumerate() {
-                        let x = c.0 - w / 2.0 + label_w + cw * (k as f32 + 0.5);
-                        self.row((x, ry), cw, text, t, on);
+                    let per = cells.len();
+                    self.chip_lines((c.0, ry), w, label, cells, per);
+                }
+                Row::ChipLines(label, cells, per) => {
+                    self.chip_lines(
+                        (c.0, ry - h_of_lines(cells.len(), per) / 2.0 + ROW / 2.0),
+                        w,
+                        label,
+                        cells,
+                        per,
+                    );
+                }
+                Row::Nums(cells) => {
+                    let cw = w / cells.len().max(1) as f32;
+                    for (k, (control, label, unit)) in cells.into_iter().enumerate() {
+                        let x = c.0 - w / 2.0 + cw * (k as f32 + 0.5);
+                        self.num_cell((x, ry), cw, control, label, unit);
                     }
                 }
                 Row::Dome => self.sun_dome((c.0, ry)),
@@ -300,6 +317,26 @@ impl B<'_> {
             w,
             chips,
             rows: ys,
+        }
+    }
+
+    /// A name at the left of the first line at `c` (`w` wide), then
+    /// `cells` in lines of `per`.
+    fn chip_lines(
+        &mut self,
+        c: (f32, f32),
+        w: f32,
+        label: &str,
+        cells: Vec<(String, Target, bool)>,
+        per: usize,
+    ) {
+        let label_w = 84.0;
+        self.label(c.0 - w / 2.0 + label_w / 2.0, c.1, label, 0.07);
+        let per = per.max(1);
+        let cw = (w - label_w - PAD / 2.0) / per as f32;
+        for (k, (text, t, on)) in cells.into_iter().enumerate() {
+            let x = c.0 - w / 2.0 + label_w + cw * ((k % per) as f32 + 0.5);
+            self.row((x, c.1 + (k / per) as f32 * ROW), cw, text, t, on);
         }
     }
 
@@ -323,6 +360,11 @@ impl B<'_> {
                 .collect(),
         )
     }
+}
+
+/// The height of `n` chips in lines of `per`.
+fn h_of_lines(n: usize, per: usize) -> f32 {
+    ROW * n.div_ceil(per.max(1)) as f32
 }
 
 /// What a number row says, and whether it is being typed in.
@@ -544,7 +586,7 @@ fn editing(b: &mut B, win: (f32, f32)) {
                 y: p.1,
                 w: BEAD_R * 1.7,
                 h: BEAD_R * 1.7,
-                key: ball_key(&o.material),
+                key: ball_key(surface(o)),
                 round: true,
                 alpha: a,
             }),

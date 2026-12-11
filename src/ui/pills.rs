@@ -3,13 +3,14 @@
 
 use crate::{
     editor::{
-        AddItem, ColourFor, Control, Editor, FONT_ROWS, ObjectAction, RENDER_SIZES, Side, Target,
-        Tool,
+        AddItem, ColourFor, Control, Editor, FONT_ROWS, MaterialFor, ObjectAction, RENDER_SIZES,
+        Side, Target, Tool, colour,
+        terrain_edit::{RESOLUTIONS, band},
         text_edit::{font_name, solid},
     },
     scene::{
-        Align, BEVEL_STYLES, BevelStyle, Material, ObjectKind, Pattern, Quality, Shape, TextSpec,
-        presets,
+        Align, BEVEL_STYLES, BevelStyle, Brush, Material, Object, ObjectKind, Pattern, Quality,
+        Shape, Style, TerrainSpec, TextSpec, presets,
     },
     ui::{
         balls::{PREVIEW_KEY, ball_key},
@@ -94,6 +95,41 @@ fn bevel_row(label: &'static str, side: Side, now: BevelStyle) -> Row {
     )
 }
 
+const BRUSHES: [(Brush, &str); 5] = [
+    (Brush::Raise, "Raise"),
+    (Brush::Lower, "Lower"),
+    (Brush::Smooth, "Smooth"),
+    (Brush::Flatten, "Flatten"),
+    (Brush::Roughen, "Roughen"),
+];
+
+const STYLES: [(Style, &str); 6] = [
+    (Style::Hills, "Hills"),
+    (Style::Mountains, "Mountains"),
+    (Style::Ridges, "Ridges"),
+    (Style::Dunes, "Dunes"),
+    (Style::Islands, "Islands"),
+    (Style::Terraces, "Terraces"),
+];
+
+/// Chips a line in the Brush and Style rows.
+const CHIPS_PER_LINE: usize = 3;
+
+/// A terrain's three Look rows: each band's swatch, opening its material.
+fn look_rows(o: &Object) -> Vec<Row> {
+    MaterialFor::LOOK
+        .iter()
+        .map(|(which, name)| {
+            let rgb = band(o, *which).map_or([128; 3], |m| colour::to_srgb8(m.colour));
+            Row::Swatch(
+                name.to_string(),
+                rgb,
+                Target::Control(Control::Look(*which)),
+            )
+        })
+        .collect()
+}
+
 /// Preset beads per row in the material pill, and their pitch.
 const PER_ROW: usize = 7;
 const PITCH: f32 = 28.0;
@@ -120,6 +156,24 @@ impl B<'_> {
                     .map(|a| (a.label().to_string(), Target::Add(*a), false))
                     .collect();
                 self.list(Place::Beside(at), 140.0, rows);
+            }
+            Tool::Terrain => {
+                let ed = self.ed;
+                match ed.selected_terrain() {
+                    None => {
+                        self.list(
+                            Place::Beside(at),
+                            230.0,
+                            vec![(
+                                "Select a terrain to sculpt it".into(),
+                                Target::Backing,
+                                false,
+                            )],
+                        );
+                    }
+                    Some(_) if ed.material_open => self.material_pill(at),
+                    Some((id, t)) => self.terrain_pill(at, id, t),
+                }
             }
             Tool::Camera => self.camera_pill(at),
             Tool::Sky => self.sky_pill(at),
@@ -210,6 +264,7 @@ impl B<'_> {
                 rows.push(num(ed, Control::LightRange, "Range", ""));
                 rows.push(Row::Chip("Color".into(), ColourFor::Light));
             }
+            ObjectKind::Terrain(_) => rows.extend(look_rows(o)),
             kind => {
                 if matches!(kind, ObjectKind::Shape(Shape::Torus { .. })) {
                     rows.push(num(ed, Control::TorusMinor, "Thickness", ""));
@@ -256,6 +311,75 @@ impl B<'_> {
             rows.push((name.clone(), Target::FontPick(i), *name == now));
         }
         self.list(Place::RightOf(at), 200.0, rows);
+    }
+
+    /// The Terrain pill for terrain `id`: brushes, making it anew,
+    /// erosion, resolution, heightmaps and its look.
+    fn terrain_pill(&mut self, at: (f32, f32), id: u64, t: &TerrainSpec) {
+        let ed = self.ed;
+        let Some(o) = ed.scene.as_ref().and_then(|s| s.get(id)) else {
+            return;
+        };
+        let chips = |all: &[(Control, &str, bool)]| {
+            all.iter()
+                .map(|(c, name, on)| (name.to_string(), Target::Control(*c), *on))
+                .collect::<Vec<_>>()
+        };
+        let brushes: Vec<_> = BRUSHES
+            .iter()
+            .map(|(b, n)| (Control::TerrainBrush(*b), *n, t.brush == *b))
+            .collect();
+        let styles: Vec<_> = STYLES
+            .iter()
+            .map(|(st, n)| (Control::TerrainStyle(*st), *n, t.style == *st))
+            .collect();
+        let mut rows = vec![
+            Row::ChipLines("Brush", chips(&brushes), CHIPS_PER_LINE),
+            Row::Nums(vec![
+                (Control::BrushSize, "Brush size", ""),
+                (Control::BrushStrength, "Strength", ""),
+            ]),
+            Row::ChipLines("Style", chips(&styles), CHIPS_PER_LINE),
+            Row::Nums(vec![
+                (Control::Roughness, "Roughness", ""),
+                (Control::Seed, "Seed", ""),
+            ]),
+            button("Make new", Control::MakeNew),
+            Row::Cells(vec![
+                (
+                    "Water erosion".into(),
+                    Target::Control(Control::WaterErode),
+                    false,
+                ),
+                (
+                    "Thermal erosion".into(),
+                    Target::Control(Control::ThermalErode),
+                    false,
+                ),
+            ]),
+            num(ed, Control::ErosionAmount, "Erosion amount", ""),
+            Row::Chips(
+                "Resolution",
+                RESOLUTIONS
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.to_string(),
+                            Target::Control(Control::TerrainRes(*r)),
+                            t.res == *r,
+                        )
+                    })
+                    .collect(),
+            ),
+            button("Import heightmap…", Control::ImportHeightmap),
+            Row::Line("Look".into(), Target::Backing, false),
+        ];
+        rows.extend(look_rows(o));
+        rows.push(Row::Nums(vec![
+            (Control::CliffSlope, "Cliff slope", "°"),
+            (Control::SnowLine, "Snow line", ""),
+        ]));
+        self.stack(Place::Beside(at), 300.0, rows);
     }
 
     fn camera_pill(&mut self, at: (f32, f32)) {
@@ -336,13 +460,14 @@ impl B<'_> {
     }
 
     /// The material pill: presets, the live ball and colours on the left,
-    /// pattern and numbers on the right.
+    /// pattern and numbers on the right. It edits the selected object's
+    /// material, or the terrain band chosen by its Look row.
     fn material_pill(&mut self, at: (f32, f32)) {
         let ed = self.ed;
-        let Some(o) = ed.selected.and_then(|id| ed.scene.as_ref()?.get(id)) else {
+        let Some(m) = ed.edited_material() else {
             return;
         };
-        let m: &Material = &o.material;
+        let m: &Material = m;
         let mut all = presets::builtin_presets();
         all.extend(ed.user_presets.iter().cloned());
         let grid_rows = all.len().div_ceil(PER_ROW);

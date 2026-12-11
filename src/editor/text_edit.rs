@@ -415,7 +415,9 @@ impl Editor {
     pub(super) fn note_missing(&mut self) {
         let Some(s) = &self.scene else { return };
         let mut notes = Vec::new();
-        if missing_assets(s) {
+        if crate::geom::missing_terrain(s) {
+            notes.push(super::terrain_edit::MISSING_TERRAIN.to_string());
+        } else if missing_assets(s) {
             notes.push(MISSING.to_string());
         }
         let mut seen = HashSet::new();

@@ -23,7 +23,7 @@ use winit::{
 use crate::{
     editor::{
         AddItem, Button, Control, Editor, Effect, Input, Key, Mods, ObjectAction, OpenFor,
-        SceneAction, Target, TerrainStroke, Tool,
+        SceneAction, Target, Tool,
         render_job::RenderThread,
         text_edit::{CANT_OPEN, CANT_OPEN_SVG, FILE_MAX, keep_picture},
     },
@@ -272,6 +272,8 @@ fn prepare(
     };
     Some(match kind {
         OpenFor::Logo => Ok(Picked::Logo { name, svg: bytes }),
+        // Wired with the erosion worker (Task 7).
+        OpenFor::Heightmap => Err(crate::editor::terrain_edit::CANT_OPEN_HEIGHTMAP.into()),
         OpenFor::Picture => keep_picture(&bytes).map(|(asset, aspect)| {
             let spec = PictureSpec {
                 asset: asset.clone(),
@@ -312,6 +314,7 @@ fn read_picked(
             let what = match kind {
                 OpenFor::Logo => "logo",
                 OpenFor::Picture => "picture",
+                OpenFor::Heightmap => "heightmap",
             };
             return Some(Err(format!("Couldn't add the {what}: {e}.")));
         }
@@ -319,6 +322,7 @@ fn read_picked(
     let cant = match kind {
         OpenFor::Logo => CANT_OPEN_SVG,
         OpenFor::Picture => CANT_OPEN,
+        OpenFor::Heightmap => crate::editor::terrain_edit::CANT_OPEN_HEIGHTMAP,
     };
     let name = path
         .file_name()
@@ -461,12 +465,14 @@ impl App {
                 }
                 // Drawn from `Editor::note`.
                 Effect::Note(_) => {}
+                // The erosion worker and the heightmap picker come in Task 7.
+                Effect::Erode { .. } | Effect::PickOpen(OpenFor::Heightmap) => {}
                 Effect::PickOpen(kind) => {
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
                         let picked = match kind {
                             OpenFor::Logo => portal::open_file("Add a logo", &LOGO_FILTERS),
-                            OpenFor::Picture => {
+                            OpenFor::Picture | OpenFor::Heightmap => {
                                 portal::open_file("Add a picture", &PICTURE_FILTERS)
                             }
                         };
@@ -1041,15 +1047,12 @@ fn apply(ed: &mut Editor, step: &Step) -> Result<Vec<Effect>, String> {
         }
         Step::Stroke => {
             let id = ed.selected.ok_or("stroke: nothing selected")?;
-            let kind = ed.scene.as_ref().and_then(|s| s.get(id)).map(|o| &o.kind);
-            let Some(ObjectKind::Terrain(t)) = kind else {
+            if ed.selected_terrain().is_none() {
                 return Err("stroke: not a terrain".into());
-            };
-            let h = crate::terrain::load(&t.heights).ok_or("stroke: heights missing")?;
-            ed.stroke = Some(TerrainStroke {
-                id,
-                heights: (*h).clone(),
-            });
+            }
+            if !ed.begin_stroke(id) {
+                return Err("stroke: heights missing".into());
+            }
             Vec::new()
         }
         Step::WaitRender | Step::Orbit(_) | Step::Wait(_) => Vec::new(),

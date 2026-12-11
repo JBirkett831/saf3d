@@ -3,6 +3,7 @@
 
 use super::{
     Control, Editor, MAX_RENDER, MIN_RENDER, Side, TOO_BIG,
+    terrain_edit::band_mut,
     text_edit::{solid, solid_mut},
 };
 use crate::scene::{ObjectKind, Shape};
@@ -59,6 +60,11 @@ pub fn spec(c: Control) -> Option<Num> {
         BevelSize(_) => num(0.01, 0.0, 0.2),
         LetterSpacing => num(0.01, -0.3, 1.0),
         LineSpacing => num(0.05, 0.5, 3.0),
+        BrushSize | BrushStrength => num(0.01, 0.01, 1.0),
+        Roughness | SnowLine => num(0.01, 0.0, 1.0),
+        Seed => num(1.0, 0.0, 9999.0),
+        ErosionAmount => num(0.05, 0.05, 1.0),
+        CliffSlope => num(1.0, 5.0, 85.0),
         _ => return None,
     })
 }
@@ -71,7 +77,7 @@ impl Editor {
         let n = spec(c)?;
         let s = self.scene.as_ref()?;
         let o = || self.selected.and_then(|id| s.get(id));
-        let m = || o().filter(|o| o.kind.is_body()).map(|o| &o.material);
+        let m = || self.edited_material();
         let l = || match &o()?.kind {
             ObjectKind::Light(l) => Some(l),
             _ => None,
@@ -80,6 +86,7 @@ impl Editor {
             ObjectKind::Text(t) => Some(t),
             _ => None,
         };
+        let ter = || self.selected_terrain().map(|(_, t)| t);
         let v = match c {
             PosX => o()?.at.pos.x,
             PosY => o()?.at.pos.y,
@@ -120,6 +127,13 @@ impl Editor {
             BevelSize(Side::Back) => solid(&o()?.kind)?.2.size,
             LetterSpacing => t()?.spacing,
             LineSpacing => t()?.line_spacing,
+            BrushSize => ter()?.brush_size,
+            BrushStrength => ter()?.strength,
+            Roughness => ter()?.roughness,
+            Seed => ter()?.seed as f32,
+            ErosionAmount => ter()?.erosion,
+            CliffSlope => ter()?.look.cliff_slope,
+            SnowLine => ter()?.look.snow_line,
             _ => return None,
         };
         Some(v * n.scale)
@@ -137,7 +151,7 @@ impl Editor {
         } else {
             v.clamp(n.lo, n.hi)
         } / n.scale;
-        let sel = self.selected;
+        let (sel, band) = (self.selected, self.material_for);
         let Some(s) = &mut self.scene else { return };
         match c {
             Fov => {
@@ -210,8 +224,22 @@ impl Editor {
                             }
                         }
                     }
-                    _ if o.kind.is_body() => {
-                        let m = &mut o.material;
+                    BrushSize | BrushStrength | Roughness | Seed | ErosionAmount | CliffSlope
+                    | SnowLine => {
+                        if let ObjectKind::Terrain(t) = &mut o.kind {
+                            match c {
+                                BrushSize => t.brush_size = v,
+                                BrushStrength => t.strength = v,
+                                Roughness => t.roughness = v,
+                                Seed => t.seed = v.round() as u32,
+                                ErosionAmount => t.erosion = v,
+                                CliffSlope => t.look.cliff_slope = v,
+                                _ => t.look.snow_line = v,
+                            }
+                        }
+                    }
+                    _ => {
+                        let Some(m) = band_mut(o, band) else { return };
                         match c {
                             Gloss => m.gloss = v,
                             Shine => m.shine = v,
@@ -223,7 +251,6 @@ impl Editor {
                             _ => {}
                         }
                     }
-                    _ => {}
                 }
             }
         }

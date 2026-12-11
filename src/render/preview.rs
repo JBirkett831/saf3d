@@ -268,7 +268,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32, out: &mut Vec<[f32; 3]>) {
 fn handle_tone(h: Handle) -> [f32; 3] {
     match h {
         Handle::Axis(i) | Handle::Ring(i) | Handle::SizeBox(i) => [INK, GREY, PAPER][i.min(2)],
-        Handle::Body | Handle::SizeAll => INK,
+        Handle::Body | Handle::SizeAll | Handle::Brush => INK,
     }
 }
 
