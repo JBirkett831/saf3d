@@ -551,13 +551,29 @@ impl Preview {
         // See-through shapes, far to near, over everything solid.
         for it in &glassy {
             if it.selected {
+                // The body's depth first (no colour), so the dark outline
+                // hull survives only at the rim and doesn't show through
+                // the glass; the body then draws at that same depth.
                 // SAFETY: context current.
-                unsafe { gl.depth_mask(true) };
+                unsafe {
+                    gl.depth_mask(true);
+                    gl.color_mask(false, false, false, false);
+                }
+                self.body(gl, it, reach);
+                // SAFETY: context current.
+                unsafe { gl.color_mask(true, true, true, true) };
                 self.outline(gl, it, per_px);
                 // SAFETY: context current.
-                unsafe { gl.depth_mask(false) };
+                unsafe {
+                    gl.depth_mask(false);
+                    gl.depth_func(glow::LEQUAL);
+                }
+                self.body(gl, it, reach);
+                // SAFETY: context current.
+                unsafe { gl.depth_func(glow::LESS) };
+            } else {
+                self.body(gl, it, reach);
             }
-            self.body(gl, it, reach);
         }
         // SAFETY: context current.
         unsafe {
