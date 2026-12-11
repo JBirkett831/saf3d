@@ -200,6 +200,7 @@ pub enum Effect {
 pub enum SceneAction {
     Gallery,
     New,
+    Rename,
     Render,
     RenderSize,
     SavePng,
@@ -208,9 +209,10 @@ pub enum SceneAction {
 }
 
 impl SceneAction {
-    pub const MENU: [SceneAction; 7] = [
+    pub const MENU: [SceneAction; 8] = [
         SceneAction::Gallery,
         SceneAction::New,
+        SceneAction::Rename,
         SceneAction::Render,
         SceneAction::RenderSize,
         SceneAction::SavePng,
@@ -222,6 +224,7 @@ impl SceneAction {
         match self {
             SceneAction::Gallery => "Back to gallery",
             SceneAction::New => "New",
+            SceneAction::Rename => "Rename",
             SceneAction::Render => "Render",
             SceneAction::RenderSize => "Render size…",
             SceneAction::SavePng => "Save PNG…",
@@ -229,6 +232,29 @@ impl SceneAction {
             SceneAction::Redo => "Redo",
         }
     }
+}
+
+/// What the typed name is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameOf {
+    Object(u64),
+    Scene,
+}
+
+/// The longest name an object or scene can have, in characters.
+const NAME_MAX: usize = 60;
+
+/// A name that is safe to suggest as a file name.
+fn safe_file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// An object bead's menu (right-click).
@@ -477,7 +503,7 @@ pub struct Editor {
     /// A number being typed in: which, and the digits so far.
     pub entering: Option<(Control, String)>,
     /// An object being renamed, and its name so far.
-    pub renaming: Option<(u64, String)>,
+    pub renaming: Option<(RenameOf, String)>,
     /// The name so far of a material being kept as a preset.
     pub naming_preset: Option<String>,
     /// Each wheel's colour (hue and saturation kept even at black).
@@ -955,7 +981,7 @@ impl Editor {
                 self.edit(|s| new = s.duplicate(id));
                 self.selected = new.or(self.selected);
             }
-            ObjectAction::Rename => self.renaming = Some((id, o.name.clone())),
+            ObjectAction::Rename => self.renaming = Some((RenameOf::Object(id), o.name.clone())),
             ObjectAction::Hide => self.edit(|s| {
                 if let Some(o) = s.get_mut(id) {
                     o.visible = !o.visible;
@@ -1003,17 +1029,22 @@ impl Editor {
     }
 
     fn finish_rename(&mut self) {
-        let Some((id, name)) = self.renaming.take() else {
+        let Some((what, name)) = self.renaming.take() else {
             return;
         };
-        let name = name.trim().to_string();
-        if !name.is_empty() {
-            self.edit(|s| {
+        let name: String = name.trim().chars().take(NAME_MAX).collect();
+        let name = name.trim_end().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.edit(|s| match what {
+            RenameOf::Object(id) => {
                 if let Some(o) = s.get_mut(id) {
                     o.name = name;
                 }
-            });
-        }
+            }
+            RenameOf::Scene => s.name = name,
+        });
     }
 
     /// Keep the selected shape's material as a preset under the typed name.
@@ -1214,6 +1245,10 @@ impl Editor {
                 self.out.push(Effect::ToGallery);
             }
             SceneAction::New => self.out.push(Effect::Spawn(vec!["--new".into()])),
+            SceneAction::Rename => {
+                self.picker = None;
+                self.renaming = Some((RenameOf::Scene, scene.name.clone()));
+            }
             SceneAction::Render => self.start_render(),
             SceneAction::RenderSize => {
                 self.picker = None;
@@ -1221,7 +1256,7 @@ impl Editor {
             }
             SceneAction::SavePng => {
                 if self.render.latest.is_some() {
-                    let name = format!("{}.png", scene.name);
+                    let name = format!("{}.png", safe_file_name(&scene.name));
                     self.out.push(Effect::PickSave { name });
                 } else {
                     self.say("Render the scene first, then save it as a PNG.");

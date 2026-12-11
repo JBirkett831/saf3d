@@ -904,6 +904,21 @@ mod tests {
     }
 
     #[test]
+    fn png_suggestion_uses_new_name_and_is_safe() {
+        let (mut e, _d) = ed();
+        e.scene.as_mut().unwrap().name = "a/b\\c\u{7}d".into();
+        let g = render(&mut e);
+        deliver(&mut e, Msg::Frame(g, frame(true)));
+        let fx = click(&mut e, Target::SceneMenu(SceneAction::SavePng));
+        assert!(
+            fx.contains(&Effect::PickSave {
+                name: "a_b_c_d.png".into()
+            }),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
     fn save_png_failures_are_said() {
         let (mut e, d) = ed();
         let f = frame(true);

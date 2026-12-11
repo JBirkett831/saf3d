@@ -4,8 +4,8 @@
 
 use crate::{
     editor::{
-        ColourFor, Control, Editor, NOTE_FOR, ObjectAction, SceneAction, StartAction, Target, Tool,
-        numbers,
+        ColourFor, Control, Editor, NOTE_FOR, ObjectAction, RenameOf, SceneAction, StartAction,
+        Target, Tool, numbers,
     },
     scene::ObjectKind,
     ui::{
@@ -610,7 +610,12 @@ fn editing(b: &mut B, win: (f32, f32)) {
     }
 
     // Renaming an object.
-    if let Some((id, name)) = &ed.renaming
+    if let Some((RenameOf::Scene, name)) = &ed.renaming {
+        let c = pill_at(top, (200.0, 34.0), win);
+        b.pill(c, (200.0, 34.0));
+        b.label(c.0, c.1, format!("{name}|"), 0.07);
+    }
+    if let Some((RenameOf::Object(id), name)) = &ed.renaming
         && let Some((_, p)) = slots
             .beads
             .iter()

@@ -201,6 +201,7 @@ fn copy_in_order() {
         [
             "Back to gallery",
             "New",
+            "Rename",
             "Render",
             "Render size…",
             "Save PNG…",
@@ -1144,4 +1145,70 @@ fn undo_keeps_at_least_100_steps() {
         e.undo();
     }
     assert_eq!(e.number(Control::PosX), Some(20.0));
+}
+
+#[test]
+fn rename_scene_types_confirms_and_undoes_once() {
+    let (mut e, _d) = open();
+    let old = scene(&e).name.clone();
+    click(&mut e, Target::SceneMenu(SceneAction::Rename));
+    assert!(e.renaming.is_some());
+    // Typing starts from the old name; clear it first.
+    assert_eq!(e.renaming.as_ref().unwrap().1, old);
+    for _ in 0..old.chars().count() {
+        e.on(plain(Key::Backspace), None);
+    }
+    e.on(Input::Text("  Beach day ".into()), None);
+    e.on(plain(Key::Enter), None);
+    assert!(e.renaming.is_none());
+    assert_eq!(scene(&e).name, "Beach day");
+    assert!(e.due_save(true).is_some(), "autosave is due");
+    e.undo();
+    assert_eq!(scene(&e).name, old, "one undo step");
+    e.redo();
+    assert_eq!(scene(&e).name, "Beach day");
+}
+
+#[test]
+fn rename_scene_esc_empty_click_away_and_cap() {
+    let (mut e, _d) = open();
+    let old = scene(&e).name.clone();
+    click(&mut e, Target::SceneMenu(SceneAction::Rename));
+    e.on(Input::Text("zzz".into()), None);
+    e.on(esc(), None);
+    assert!(e.renaming.is_none());
+    assert_eq!(scene(&e).name, old, "Esc cancels");
+    // Emptied: keeps the old name, and no undo step.
+    click(&mut e, Target::SceneMenu(SceneAction::Rename));
+    for _ in 0..old.chars().count() + 3 {
+        e.on(plain(Key::Backspace), None);
+    }
+    e.on(plain(Key::Enter), None);
+    assert_eq!(scene(&e).name, old);
+    assert!(e.undo.is_empty());
+    // Click away confirms.
+    click(&mut e, Target::SceneMenu(SceneAction::Rename));
+    e.on(Input::Text("!".into()), None);
+    click(&mut e, Target::SceneBead);
+    assert_eq!(scene(&e).name, format!("{old}!"));
+    // Capped at 60 characters.
+    click(&mut e, Target::SceneMenu(SceneAction::Rename));
+    e.on(Input::Text("x".repeat(100)), None);
+    e.on(plain(Key::Enter), None);
+    assert_eq!(scene(&e).name.chars().count(), 60);
+}
+
+#[test]
+fn renamed_scene_shows_in_gallery_after_save() {
+    let (mut e, _d) = open();
+    click(&mut e, Target::SceneMenu(SceneAction::Rename));
+    for _ in 0..40 {
+        e.on(plain(Key::Backspace), None);
+    }
+    e.on(Input::Text("Harbor".into()), None);
+    e.on(plain(Key::Enter), None);
+    let job = e.due_save(true).unwrap();
+    e.store.save(&job.id, &job.scene, None).unwrap();
+    e.close_scene();
+    assert_eq!(e.recent[0].name, "Harbor");
 }

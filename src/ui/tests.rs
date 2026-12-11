@@ -95,6 +95,7 @@ fn scene_menu_copy_in_order() {
         [
             "Back to gallery",
             "New",
+            "Rename",
             "Render",
             "Render size…",
             "Save PNG…",
@@ -346,7 +347,9 @@ fn every_bead_and_pill_is_inside_the_oval() {
         states.push(Box::new(|e| e.sizes_open = true));
         states.push(Box::new(|e| e.menu = Some(Target::SceneBead)));
         states.push(Box::new(move |e| e.menu = Some(Target::Object(id))));
-        states.push(Box::new(move |e| e.renaming = Some((id, "Ball".into()))));
+        states.push(Box::new(move |e| {
+            e.renaming = Some((RenameOf::Object(id), "Ball".into()))
+        }));
         for (n, st) in states.iter().enumerate() {
             st(&mut e);
             let s = build(&e, win);
