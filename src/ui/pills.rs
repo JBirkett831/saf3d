@@ -532,7 +532,40 @@ impl B<'_> {
             num(ed, Control::CloudHeight, "Cloud height", ""),
             num(ed, Control::Ambient, "Ambient", "%"),
         ];
-        let st = self.stack(Place::Beside(at), 220.0, rows);
+        // The newer rows in a second column, so it fits in the drop.
+        let mut more = vec![
+            num(ed, Control::TimeOfDay, "Time of day", " h"),
+            num(ed, Control::SunGlow, "Sun glow", ""),
+        ];
+        if let Some(s) = &ed.scene {
+            let k = &s.sky;
+            for (label, c, on, n) in [
+                (
+                    "Moon",
+                    Control::Moon,
+                    k.moon,
+                    (Control::MoonPhase, "Moon phase"),
+                ),
+                (
+                    "Stars",
+                    Control::Stars,
+                    k.stars,
+                    (Control::StarDensity, "Star density"),
+                ),
+                (
+                    "Rainbow",
+                    Control::Rainbow,
+                    k.rainbow,
+                    (Control::RainbowStrength, "Rainbow strength"),
+                ),
+            ] {
+                more.push(toggle(label, c, on));
+                if on {
+                    more.push(num(ed, n.0, n.1, ""));
+                }
+            }
+        }
+        let st = self.columns(Place::Beside(at), 220.0, vec![rows, more]);
         self.wheel_for(&st);
     }
 

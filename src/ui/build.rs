@@ -248,17 +248,51 @@ impl B<'_> {
 
     /// A pill of `rows` of width `w`. Opens `place`d.
     pub fn stack(&mut self, place: Place, w: f32, rows: Vec<Row>) -> Stacked {
-        let h = rows.iter().map(Row::height).sum::<f32>() + PAD;
-        let size = (w, h);
+        self.columns(place, w, vec![rows])
+    }
+
+    /// A pill of `cols` stacks of rows side by side, each `w` wide, a
+    /// `PAD` apart, as tall as the tallest.
+    pub fn columns(&mut self, place: Place, w: f32, cols: Vec<Vec<Row>>) -> Stacked {
+        let n = cols.len().max(1) as f32;
+        let h = cols
+            .iter()
+            .map(|rows| rows.iter().map(Row::height).sum::<f32>())
+            .fold(0.0, f32::max)
+            + PAD;
+        let all_w = w * n + PAD * (n - 1.0);
+        let size = (all_w, h);
         let c = match place {
             Place::Beside(a) => pill_at(a, size, self.ed.win),
             Place::Below(a) => (a.0, a.1 + BEAD_R + 10.0 + h / 2.0),
             Place::RightOf(a) => pill_right_of(a, size, self.ed.win),
         };
         self.pill(c, size);
-        let mut y = c.1 - h / 2.0 + PAD / 2.0;
         let mut chips = Vec::new();
         let mut ys = Vec::new();
+        for (k, rows) in cols.into_iter().enumerate() {
+            let x = c.0 - all_w / 2.0 + w / 2.0 + k as f32 * (w + PAD);
+            self.rows((x, c.1 - h / 2.0 + PAD / 2.0), w, rows, &mut chips, &mut ys);
+        }
+        Stacked {
+            c,
+            w: all_w,
+            chips,
+            rows: ys,
+        }
+    }
+
+    /// `rows` down from (`c.0` the middle, `c.1` the top), `w` wide; their
+    /// colour chips and middles go on `chips` and `ys`.
+    fn rows(
+        &mut self,
+        c: (f32, f32),
+        w: f32,
+        rows: Vec<Row>,
+        chips: &mut Vec<(ColourFor, (f32, f32))>,
+        ys: &mut Vec<f32>,
+    ) {
+        let mut y = c.1;
         for r in rows {
             let ry = y + r.height() / 2.0;
             y += r.height();
@@ -311,12 +345,6 @@ impl B<'_> {
                 }
                 Row::Dome => self.sun_dome((c.0, ry)),
             }
-        }
-        Stacked {
-            c,
-            w,
-            chips,
-            rows: ys,
         }
     }
 

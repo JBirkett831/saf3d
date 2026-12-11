@@ -3740,3 +3740,70 @@ fn reflection_blur_is_a_material_number() {
     e.undo();
     assert_eq!(scene(&e).get(id).unwrap().material.blur, 0.4);
 }
+
+#[test]
+fn time_of_day_row_moves_sun() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Sky));
+    assert_eq!(scene(&e).sky.time, None);
+    // With no time set, the row reads the hour from the sun's azimuth.
+    assert_eq!(e.number(Control::TimeOfDay), Some(9.0));
+    type_in(&mut e, Control::TimeOfDay, "18");
+    let sky = &scene(&e).sky;
+    assert_eq!(sky.time, Some(18.0));
+    assert!(sky.sun_elevation.abs() < 1e-3, "{}", sky.sun_elevation);
+    assert!((sky.sun_azimuth - 270.0).abs() < 1e-3);
+    assert_eq!(e.number(Control::TimeOfDay), Some(18.0));
+    // Held to 0–24; night puts the sun under the horizon.
+    type_in(&mut e, Control::TimeOfDay, "30");
+    assert_eq!(scene(&e).sky.time, Some(24.0));
+    type_in(&mut e, Control::TimeOfDay, "1");
+    assert!(scene(&e).sky.sun_elevation < -10.0);
+    e.undo();
+    assert_eq!(scene(&e).sky.time, Some(24.0));
+    // Dragging the sun on the dome lets go of the time.
+    e.on(down((100.0, 50.0)), Some(Target::SunDome(100, 100, 100)));
+    up(&mut e, (100.0, 50.0));
+    let sky = &scene(&e).sky;
+    assert_eq!(sky.time, None);
+    assert!((sky.sun_elevation - 45.0).abs() < 1e-3);
+    // As does typing the sun's angles.
+    type_in(&mut e, Control::TimeOfDay, "12");
+    e.set_number(Control::SunEl, 20.0);
+    assert_eq!(scene(&e).sky.time, None);
+}
+
+#[test]
+fn sky_switches_and_numbers_are_undoable() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Sky));
+    type On = fn(&crate::scene::Sky) -> bool;
+    let switches: [(Control, On); 3] = [
+        (Control::Moon, |k| k.moon),
+        (Control::Stars, |k| k.stars),
+        (Control::Rainbow, |k| k.rainbow),
+    ];
+    for (c, on) in switches {
+        press(&mut e, c);
+        assert!(on(&scene(&e).sky), "{c:?} on");
+        e.undo();
+        assert!(!on(&scene(&e).sky), "{c:?} undone");
+        press(&mut e, c);
+    }
+    for (c, v, want) in [
+        (Control::SunGlow, 2.0, 1.0),
+        (Control::SunGlow, 0.4, 0.4),
+        (Control::MoonPhase, -1.0, 0.0),
+        (Control::MoonPhase, 0.25, 0.25),
+        (Control::StarDensity, 0.75, 0.75),
+        (Control::RainbowStrength, 0.3, 0.3),
+    ] {
+        type_in(&mut e, c, &v.to_string());
+        assert_eq!(e.number(c), Some(want), "{c:?} {v}");
+    }
+    let k = &scene(&e).sky;
+    assert_eq!(
+        (k.glow, k.moon_phase, k.star_density, k.rainbow_strength),
+        (0.4, 0.25, 0.75, 0.3)
+    );
+}

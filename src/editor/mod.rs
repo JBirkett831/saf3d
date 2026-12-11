@@ -585,6 +585,16 @@ pub enum Control {
     BlurredReflections,
     DepthBlur,
     SkyLight,
+    // The Sky pill's new rows: numbers, then the switches.
+    /// Hours, 0..24.
+    TimeOfDay,
+    SunGlow,
+    MoonPhase,
+    StarDensity,
+    RainbowStrength,
+    Moon,
+    Stars,
+    Rainbow,
     TorusMinor,
     /// A text or logo's depth.
     Depth,
@@ -1711,9 +1721,11 @@ impl Editor {
     fn set_sun(&mut self, c: (f32, f32), r: f32, at: (f32, f32)) {
         let (az, el) = dome_angles(c, r, at);
         if let Some(s) = &mut self.scene
-            && (s.sky.sun_azimuth, s.sky.sun_elevation) != (az, el)
+            && ((s.sky.sun_azimuth, s.sky.sun_elevation) != (az, el) || s.sky.time.is_some())
         {
+            // The sun placed by hand: no longer a time of day.
             (s.sky.sun_azimuth, s.sky.sun_elevation) = (az, el);
+            s.sky.time = None;
             self.dirty();
         }
     }
@@ -1812,6 +1824,9 @@ impl Editor {
             Control::BlurredReflections => self.edit(|s| s.effects.blurred_reflections ^= true),
             Control::DepthBlur => self.edit(|s| s.effects.depth_blur ^= true),
             Control::SkyLight => self.edit(|s| s.effects.sky_light ^= true),
+            Control::Moon => self.edit(|s| s.sky.moon ^= true),
+            Control::Stars => self.edit(|s| s.sky.stars ^= true),
+            Control::Rainbow => self.edit(|s| s.sky.rainbow ^= true),
             Control::SizePreset(i) => {
                 if let Some(&size) = RENDER_SIZES.get(i) {
                     self.edit(|s| s.render_size = size);

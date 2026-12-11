@@ -266,6 +266,8 @@ pub struct Tracer {
     lamps: Vec<Lamp>,
     sky: SkyShade,
     sun_on: bool,
+    /// The moon's direction and light, while it gives any.
+    moon: Option<(Vec3, Rgb)>,
     fx: Fx,
     cam: Vec3,
     right: Vec3,
@@ -311,6 +313,11 @@ impl Tracer {
             .collect();
         let sky = SkyShade::new(&scene.sky);
         let sun_on = sky.sun_light().iter().any(|c| *c > 0.0);
+        let moon = sky
+            .moon_light()
+            .iter()
+            .any(|c| *c > 0.0)
+            .then(|| (sky.moon_dir(), sky.moon_light()));
         let (right, up, fwd) = scene.camera.ray_basis(w / h);
         Tracer {
             objs,
@@ -318,6 +325,7 @@ impl Tracer {
             lamps,
             sky,
             sun_on,
+            moon,
             fx: Fx::new(&scene.effects),
             cam: scene.camera.pos,
             right,

@@ -29,18 +29,29 @@ pub struct Sky {
     #[serde(default)]
     pub moon: bool,
     /// 0 new .. 1 full.
-    #[serde(default)]
+    #[serde(default = "full")]
     pub moon_phase: f32,
     #[serde(default)]
     pub stars: bool,
     /// 0..1.
-    #[serde(default)]
+    #[serde(default = "half")]
     pub star_density: f32,
     #[serde(default)]
     pub rainbow: bool,
     /// 0..1.
-    #[serde(default)]
+    #[serde(default = "rainbow_strength")]
     pub rainbow_strength: f32,
+}
+
+// What the new sky numbers start at (R47); their switches start off.
+fn full() -> f32 {
+    1.0
+}
+fn half() -> f32 {
+    0.5
+}
+fn rainbow_strength() -> f32 {
+    0.6
 }
 
 impl Default for Sky {
@@ -65,11 +76,11 @@ impl Default for Sky {
             time: None,
             glow: 0.0,
             moon: false,
-            moon_phase: 0.0,
+            moon_phase: full(),
             stars: false,
-            star_density: 0.0,
+            star_density: half(),
             rainbow: false,
-            rainbow_strength: 0.0,
+            rainbow_strength: rainbow_strength(),
         }
     }
 }

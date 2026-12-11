@@ -469,7 +469,7 @@ fn new_field_defaults() {
     assert!(!k.moon && !k.stars && !k.rainbow);
     assert_eq!(
         (k.glow, k.moon_phase, k.star_density, k.rainbow_strength),
-        (0.0, 0.0, 0.0, 0.0)
+        (0.0, 1.0, 0.5, 0.6) // R47
     );
     assert_eq!(Material::default().blur, 0.0);
 }

@@ -4,7 +4,7 @@
 
 use super::pattern::{bumped_normal, surface_colour};
 use super::sample::{self, rand2, square_grid};
-use super::sky::SUN_RADIUS_DEG;
+use super::sky::MOON_RADIUS_DEG;
 use super::{Beam, Ctx, Hit, Lamp, MAX_DEPTH, Ray, Tracer, first_hit};
 use crate::geom::Geom;
 use crate::scene::material::Rgb;
@@ -106,6 +106,32 @@ fn lamp_light(
     }
 }
 
+/// Calls `light` for a light `colour` from far away along unit `l`: once,
+/// or (`half`, soft shadows) over a grid of n×n cells of a disc `half`
+/// radians across, drawing from `stream`.
+fn far_light(
+    l: Vec3,
+    colour: Rgb,
+    half: Option<f32>,
+    stream: u32,
+    depth: u32,
+    ctx: Ctx,
+    light: &mut impl FnMut(Vec3, Rgb, f32),
+) {
+    match half {
+        Some(half) => {
+            let n = ctx.grid.clamp(1, 4);
+            let colour = scale(colour, 1.0 / (n * n) as f32);
+            for i in 0..n * n {
+                let r = rand2(ctx.px, ctx.py, ctx.s, depth, stream + i);
+                let (u, v) = square_grid(n, i, r);
+                light(sample::cone(l, half, u, v), colour, f32::INFINITY);
+            }
+        }
+        None => light(l, colour, f32::INFINITY),
+    }
+}
+
 impl Tracer {
     /// Linear colour seen along `ray` (unit direction), `depth` bounces in,
     /// as sample 0 of pixel (0, 0) at Draft.
@@ -143,6 +169,9 @@ impl Tracer {
                 let sun = scale(self.sky.sun_light(), 0.25 * self.sky.sun_dir().y.max(0.0));
                 let mut light = self.sky.ambient();
                 add(&mut light, sun);
+                if let Some((l, moon)) = self.moon {
+                    add(&mut light, scale(moon, 0.25 * l.y.max(0.0)));
+                }
                 return mul(surface_colour(&o.m, local), light);
             }
         }
@@ -181,10 +210,6 @@ impl Tracer {
             _ => (4, 4),
         };
         let o = p + nf * EPS;
-        // The sun's disc is already direct light (and would leave specks):
-        // a ray landing on it sees the sky just past its rim.
-        let sun = self.sky.sun_dir();
-        let rim = (SUN_RADIUS_DEG * 1.2).to_radians();
         let mut c = [0.0f32; 3];
         for i in 0..a * b {
             let (u, v) = rand2(ctx.px, ctx.py, ctx.s, depth, sample::SKY + i);
@@ -193,14 +218,9 @@ impl Tracer {
             let d = sample::cosine_hemisphere(nf, u, v);
             let tr = self.transmit(&Ray { o, d }, f32::INFINITY);
             if tr != [0.0; 3] {
-                let cos = d.dot(sun);
-                let look = if cos > rim.cos() {
-                    let side = (d - sun * cos).normalize_or(sample::basis(sun).0);
-                    sun * rim.cos() + side * rim.sin()
-                } else {
-                    d
-                };
-                add(&mut c, mul(self.sky.background(o, look), tr));
+                // Without the sun and moon discs: they're direct light
+                // already (and would leave specks).
+                add(&mut c, mul(self.sky.diffuse(o, d), tr));
             }
         }
         scale(c, 1.0 / (a * b) as f32)
@@ -313,19 +333,21 @@ impl Tracer {
                     add(&mut spec, scale(lc, s));
                 }
             };
-            match (sun, self.fx.sun_half) {
-                // Soft shadows: over the sun's disc, n×n cells.
-                (Some((l, colour)), Some(half)) => {
-                    let n = ctx.grid.clamp(1, 4);
-                    let colour = scale(colour, 1.0 / (n * n) as f32);
-                    for i in 0..n * n {
-                        let r = rand2(ctx.px, ctx.py, ctx.s, depth, sample::SUN + i);
-                        let (u, v) = square_grid(n, i, r);
-                        light(sample::cone(l, half, u, v), colour, f32::INFINITY);
-                    }
-                }
-                (Some((l, colour)), None) => light(l, colour, f32::INFINITY),
-                (None, _) => {}
+            if let Some((l, colour)) = sun {
+                far_light(
+                    l,
+                    colour,
+                    self.fx.sun_half,
+                    sample::SUN,
+                    depth,
+                    ctx,
+                    &mut light,
+                );
+            }
+            // The moon: with soft shadows on, over its own disc.
+            if let Some((l, colour)) = self.moon {
+                let half = self.fx.sun_half.map(|_| MOON_RADIUS_DEG.to_radians());
+                far_light(l, colour, half, sample::MOON, depth, ctx, &mut light);
             }
             for (k, lamp) in self.lamps.iter().enumerate() {
                 lamp_light(lamp, k as u32, p, depth, ctx, &mut light);

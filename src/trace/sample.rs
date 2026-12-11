@@ -17,6 +17,8 @@ pub const MIRROR: u32 = 0x0300_0000;
 pub const LENS: u32 = 0x0400_0000;
 /// Sky light ray `i`: `SKY + i` (`i` < 16).
 pub const SKY: u32 = 0x0500_0000;
+/// The moon's cell `i` (soft shadows): `MOON + i`.
+pub const MOON: u32 = 0x0600_0000;
 
 /// A well-mixed 32-bit hash.
 pub(crate) fn hash(mut v: u32) -> u32 {
@@ -29,7 +31,7 @@ pub(crate) fn hash(mut v: u32) -> u32 {
 }
 
 /// Top 24 bits as a number in 0..1.
-fn unit(v: u32) -> f32 {
+pub(crate) fn unit(v: u32) -> f32 {
     (v >> 8) as f32 / (1u32 << 24) as f32
 }
 

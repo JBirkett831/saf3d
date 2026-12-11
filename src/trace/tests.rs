@@ -1829,3 +1829,45 @@ fn sky_light_skips_the_sun_disc() {
     let most = all.iter().cloned().fold(0.0, f32::max);
     assert!(most < 1.5 * mean, "most {most}, mean {mean}");
 }
+
+// ---- Sky: moon light --------------------------------------------------------
+
+/// Night (the sun at −20°, the moon at +20° the other way): grey ground
+/// with a block standing between it and the moon at x = 0.
+fn moon_scene(moon: bool, soft: bool) -> Scene {
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 5.0, 8.0), Vec3::ZERO, 45.0));
+    s.sky.sun_azimuth = 270.0;
+    s.sky.sun_elevation = -20.0;
+    s.sky.moon = moon;
+    s.sky.ambient = 0.0;
+    s.effects.soft_shadows = soft;
+    add(&mut s, Shape::Ground, Transform::default(), matte(GREY));
+    // The moon is east (+x), 20° up: a tall block at x = 3 shades x = 0.
+    add(
+        &mut s,
+        Shape::Cube,
+        Transform {
+            pos: Vec3::new(3.0, 2.0, 0.0),
+            size: Vec3::new(0.5, 2.0, 0.5),
+            ..Transform::default()
+        },
+        matte(GREY),
+    );
+    s
+}
+
+#[test]
+fn moon_lights_the_night() {
+    let dark = Tracer::new(&moon_scene(false, false), (8, 8));
+    assert!(sum(ground_light(&dark, 0.0, 4.0, 1)) < 1e-6);
+    for soft in [false, true] {
+        let t = Tracer::new(&moon_scene(true, soft), (8, 8));
+        let open = ground_light(&t, 0.0, 4.0, 16);
+        // Cool and dim: 0.08 at most, × the ground's grey × cos(70°).
+        assert!(open[2] > open[0], "{open:?}");
+        assert!(sum(open) > 0.005 && sum(open) < 0.1, "{open:?}");
+        // The block's shadow.
+        let shade = sum(ground_light(&t, 0.0, 0.0, 16));
+        assert!(shade < 0.2 * sum(open), "soft {soft}: {shade} vs {open:?}");
+    }
+}

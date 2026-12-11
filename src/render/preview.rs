@@ -43,13 +43,18 @@ const VERT_UNIFORMS: [&str; 10] = [
     "heights",
 ];
 /// From sky.frag's shared part.
-const SKY_SHARED: [&str; 6] = [
+const SKY_SHARED: [&str; 11] = [
     "sun_dir",
     "sun_light",
     "sky_top",
     "sky_horizon",
     "haze",
     "haze_colour",
+    "sun_glow",
+    "moon_dir",
+    "moon_phase",
+    "star_density",
+    "rainbow",
 ];
 const SKY_ONLY: [&str; 4] = ["viewport", "cam_right", "cam_up", "cam_fwd"];
 const MESH_ONLY: [&str; 26] = [
@@ -1037,11 +1042,17 @@ impl Preview {
         let s = &scene.sky;
         p.vec3(gl, "sun_dir", sh.sun_dir());
         p.vec3(gl, "sun_light", sh.sun_light());
-        p.vec3(gl, "sky_top", s.top);
-        p.vec3(gl, "sky_horizon", s.horizon);
+        p.vec3(gl, "sky_top", sh.top());
+        p.vec3(gl, "sky_horizon", sh.horizon());
         p.f32(gl, "haze", s.haze);
-        p.vec3(gl, "haze_colour", s.haze_colour);
+        p.vec3(gl, "haze_colour", sh.haze_colour());
         p.vec3(gl, "cam", eye);
+        p.f32(gl, "sun_glow", sh.glow());
+        let (moon, phase) = sh.moon().unwrap_or((Vec3::Y, -1.0));
+        p.vec3(gl, "moon_dir", moon);
+        p.f32(gl, "moon_phase", phase);
+        p.f32(gl, "star_density", sh.stars());
+        p.f32(gl, "rainbow", sh.rainbow());
     }
 
     fn lamps(&self, gl: &glow::Context, scene: &Scene, lay: &Layout) {

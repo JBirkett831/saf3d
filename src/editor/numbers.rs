@@ -61,6 +61,8 @@ pub fn spec(c: Control) -> Option<Num> {
         LightWidth | LightHeight => num(0.05, 0.05, 50.0),
         GelScale => num(0.05, 0.05, 20.0),
         ReflectionBlur | Aperture | SkyLightAmount => num(0.01, 0.0, 1.0),
+        TimeOfDay => num(0.1, 0.0, 24.0),
+        SunGlow | MoonPhase | StarDensity | RainbowStrength => num(0.01, 0.0, 1.0),
         SunSize => num(0.1, 0.1, 10.0),
         Focus => num(0.1, 0.1, 1000.0),
         TorusMinor => num(0.01, 0.01, 1.0),
@@ -122,6 +124,15 @@ impl Editor {
             CloudCover => s.sky.cloud_cover,
             CloudHeight => s.sky.cloud_height,
             Ambient => s.sky.ambient,
+            // With no time set, the hour the sun's azimuth stands for.
+            TimeOfDay => s
+                .sky
+                .time
+                .unwrap_or(s.sky.sun_azimuth.rem_euclid(360.0) / 15.0),
+            SunGlow => s.sky.glow,
+            MoonPhase => s.sky.moon_phase,
+            StarDensity => s.sky.star_density,
+            RainbowStrength => s.sky.rainbow_strength,
             Gloss => m()?.gloss,
             Shine => m()?.shine,
             Mirror => m()?.mirror,
@@ -207,8 +218,14 @@ impl Editor {
                     self.view.fov = v;
                 }
             }
-            SunAz => s.sky.sun_azimuth = v,
-            SunEl => s.sky.sun_elevation = v,
+            // Placing the sun by hand lets go of the time of day.
+            SunAz => (s.sky.sun_azimuth, s.sky.time) = (v, None),
+            SunEl => (s.sky.sun_elevation, s.sky.time) = (v, None),
+            TimeOfDay => s.sky.set_time(v),
+            SunGlow => s.sky.glow = v,
+            MoonPhase => s.sky.moon_phase = v,
+            StarDensity => s.sky.star_density = v,
+            RainbowStrength => s.sky.rainbow_strength = v,
             SunStrength => s.sky.sun_strength = v,
             Haze => s.sky.haze = v,
             Fog => s.sky.fog = v,

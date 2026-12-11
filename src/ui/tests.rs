@@ -402,6 +402,15 @@ fn every_bead_and_pill_is_inside_the_oval() {
             e.set_tool(Some(Tool::Sky));
             e.picker = Some(ColourFor::SkyTop);
         }));
+        // The sky pill at its tallest: every switch on, a wheel open.
+        states.push(Box::new(|e| {
+            let k = &mut e.scene.as_mut().unwrap().sky;
+            (k.moon, k.stars, k.rainbow) = (true, true, true);
+            e.picker = Some(ColourFor::Sun);
+        }));
+        states.push(Box::new(|e| {
+            e.picker = None;
+        }));
         states.push(Box::new(move |e| {
             e.selected = Some(torus);
         }));
@@ -731,6 +740,64 @@ fn sky_pill_copy() {
     ] {
         assert!(has(&s, Target::Control(c)), "{c:?}");
     }
+}
+
+#[test]
+fn sky_pill_new_rows() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Sky));
+    let s = build(&e, WIN);
+    // The new rows come after Ambient; the switches are off.
+    in_order(
+        &s,
+        &[
+            "Ambient",
+            "Time of day  9.0 h",
+            "Sun glow  0.00",
+            "Moon",
+            "Stars",
+            "Rainbow",
+        ],
+    );
+    for c in [
+        Control::TimeOfDay,
+        Control::SunGlow,
+        Control::Moon,
+        Control::Stars,
+        Control::Rainbow,
+    ] {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+    for c in [
+        Control::MoonPhase,
+        Control::StarDensity,
+        Control::RainbowStrength,
+    ] {
+        assert!(!has(&s, Target::Control(c)), "{c:?} while off");
+    }
+    // Each switch on shows its number under it.
+    let k = &mut e.scene.as_mut().unwrap().sky;
+    (k.moon, k.stars, k.rainbow) = (true, true, true);
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Ambient",
+            "Time of day",
+            "Sun glow",
+            "Moon",
+            "Moon phase  1.00",
+            "Stars",
+            "Star density  0.50",
+            "Rainbow",
+            "Rainbow strength  0.60",
+        ],
+    );
+    let k = &mut e.scene.as_mut().unwrap().sky;
+    k.stars = false;
+    let s = build(&e, WIN);
+    assert!(has(&s, Target::Control(Control::MoonPhase)));
+    assert!(!has(&s, Target::Control(Control::StarDensity)));
 }
 
 #[test]
