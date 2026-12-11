@@ -3794,10 +3794,11 @@ fn sky_switches_and_numbers_are_undoable() {
     let (mut e, _d) = open();
     e.set_tool(Some(Tool::Sky));
     type On = fn(&crate::scene::Sky) -> bool;
-    let switches: [(Control, On); 3] = [
+    let switches: [(Control, On); 4] = [
         (Control::Moon, |k| k.moon),
         (Control::Stars, |k| k.stars),
         (Control::Rainbow, |k| k.rainbow),
+        (Control::Clouds3d, |k| k.clouds3d),
     ];
     for (c, on) in switches {
         press(&mut e, c);
@@ -3813,6 +3814,12 @@ fn sky_switches_and_numbers_are_undoable() {
         (Control::MoonPhase, 0.25, 0.25),
         (Control::StarDensity, 0.75, 0.75),
         (Control::RainbowStrength, 0.3, 0.3),
+        (Control::CloudThickness, 0.0, 1.0),
+        (Control::CloudThickness, 900.0, 500.0),
+        (Control::CloudThickness, 12.0, 12.0),
+        (Control::CloudDensity, 0.0, 0.001),
+        (Control::CloudDensity, 3.0, 1.0),
+        (Control::CloudDensity, 0.125, 0.125),
     ] {
         type_in(&mut e, c, &v.to_string());
         assert_eq!(e.number(c), Some(want), "{c:?} {v}");
@@ -3822,6 +3829,10 @@ fn sky_switches_and_numbers_are_undoable() {
         (k.glow, k.moon_phase, k.star_density, k.rainbow_strength),
         (0.4, 0.25, 0.75, 0.3)
     );
+    assert_eq!((k.cloud_thickness, k.cloud_density), (12.0, 0.125));
+    // Undo steps back through the typed numbers.
+    e.undo();
+    assert_eq!(scene(&e).sky.cloud_density, 1.0);
 }
 
 /// R58: with no time set, the row reads the hour that matches the sun's

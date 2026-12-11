@@ -305,6 +305,8 @@ pub struct Tracer {
     planes: Vec<usize>,
     /// Indices into `objs` of the volume objects.
     vols: Vec<usize>,
+    /// The sky's 3D clouds, while they're on.
+    deck: Option<volume::Deck>,
     lamps: Vec<Lamp>,
     sky: SkyShade,
     sun_on: bool,
@@ -379,6 +381,7 @@ impl Tracer {
             objs,
             planes,
             vols,
+            deck: volume::Deck::new(&scene.sky),
             lamps,
             sky,
             sun_on,

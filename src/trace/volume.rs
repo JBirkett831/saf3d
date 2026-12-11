@@ -5,12 +5,12 @@
 
 use super::noise::{fbm, noise3};
 use super::sample::{self, rand2};
-use super::shapes::{local_point, spans};
+use super::shapes::{Prepared, local_point, spans};
 use super::{Ctx, Obj, Ray, Tracer};
 use crate::geom::Geom;
-use crate::scene::material::Rgb;
-use crate::scene::{Shape, Volume};
-use glam::Vec3;
+use crate::scene::material::{Material, Rgb};
+use crate::scene::{Shape, Sky, Volume};
+use glam::{Mat4, Vec3};
 
 /// A span with no exit (an open mesh) is marched to this far along the ray.
 pub const CAP: f32 = 1000.0;
@@ -216,24 +216,84 @@ impl Obj {
     /// (patchiness 0 is overcast), times the density, faded out toward
     /// the cap along `ray` ([`cap_fade`]).
     fn density(&self, v: &Volume, ray: &Ray, x: Vec3) -> f32 {
-        let p = local_point(&self.p, &self.geom, x);
         match self.geom {
-            Geom::Prim(Shape::CloudPlane) => {
-                let h = p.y / self.p.m.y_axis.y;
-                let cover = 1.0 - v.patchiness.clamp(0.0, 1.0);
-                let t = (x - ray.o).length() / ray.d.length();
-                v.density.max(0.0) * cloud_shape(p / CLOUD_PUFF, cover, h) * cap_fade(t)
-            }
-            _ => density_at(v, p),
+            Geom::Prim(Shape::CloudPlane) => self.cloud(v, ray, x, CLOUD_PUFF),
+            _ => density_at(v, local_point(&self.p, &self.geom, x)),
         }
+    }
+
+    /// A cloud plane's density at `x` with puffs about `puff` across.
+    fn cloud(&self, v: &Volume, ray: &Ray, x: Vec3, puff: f32) -> f32 {
+        let p = local_point(&self.p, &self.geom, x);
+        let h = p.y / self.p.m.y_axis.y;
+        let cover = 1.0 - v.patchiness.clamp(0.0, 1.0);
+        let t = (x - ray.o).length() / ray.d.length();
+        v.density.max(0.0) * cloud_shape(p / puff, cover, h) * cap_fade(t)
+    }
+}
+
+/// The sky's 3D clouds (`Sky::clouds3d`): a cloud plane from
+/// `cloud_height` up `cloud_thickness`, of cover `cloud_cover`, density
+/// `cloud_density` and colour `cloud_colour`, its puffs as wide as the
+/// flat layer's (40 × `cloud_scale`). It replaces the flat layer.
+pub(super) struct Deck {
+    obj: Obj,
+    vol: Volume,
+    puff: f32,
+}
+
+impl Deck {
+    /// The deck for `sky`; `None` with the switch off, or with no cover or
+    /// density (nothing to draw).
+    pub(super) fn new(sky: &Sky) -> Option<Deck> {
+        if !sky.clouds3d || sky.cloud_cover <= 0.0 || sky.cloud_density <= 0.0 {
+            return None;
+        }
+        let geom = Geom::Prim(Shape::CloudPlane);
+        let m = Mat4::from_translation(Vec3::new(0.0, sky.cloud_height, 0.0))
+            * Mat4::from_scale(Vec3::new(1.0, sky.cloud_thickness.max(1e-3), 1.0));
+        let vol = Volume {
+            density: sky.cloud_density,
+            colour: sky.cloud_colour,
+            patchiness: 1.0 - sky.cloud_cover.clamp(0.0, 1.0),
+        };
+        Some(Deck {
+            obj: Obj {
+                p: Prepared::new(0, &geom, m),
+                geom,
+                m: Material::default(),
+                look: None,
+                texs: Vec::new(),
+                // Its volume is the deck's own `vol`.
+                vol: None,
+            },
+            vol,
+            puff: 40.0 * sky.cloud_scale.max(1e-3),
+        })
+    }
+
+    fn density(&self, ray: &Ray, x: Vec3) -> f32 {
+        self.obj.cloud(&self.vol, ray, x, self.puff)
+    }
+
+    /// The share of light the deck lets through along `ray` from `t_min`
+    /// to `dist`: [`SHADOW_STEPS`] steps, no light scattered in.
+    pub(super) fn transmit(&self, ray: &Ray, t_min: f32, dist: f32) -> f32 {
+        let tau: f32 = self
+            .obj
+            .volume_spans(ray, t_min, dist)
+            .map(|(a, b)| optical_depth(ray, a, b, &|x| self.density(ray, x)))
+            .sum();
+        (-tau).exp()
     }
 }
 
 impl Tracer {
-    /// What the volume objects do to `ray` from its origin to `t_end` (the
-    /// nearest surface, or infinity): the light let through and the light
-    /// scattered in. Each span it crosses is marched in turn, nearest
-    /// first; overlapping ones are taken one after the other.
+    /// What the volume objects and the sky's 3D clouds do to `ray` from its
+    /// origin to `t_end` (the nearest surface, or infinity): the light let
+    /// through and the light scattered in. Each span it crosses is marched
+    /// in turn, nearest first; overlapping ones are taken one after the
+    /// other. The deck draws from its own stream, [`sample::DECK`].
     pub(super) fn through_volumes(
         &self,
         ray: &Ray,
@@ -241,29 +301,61 @@ impl Tracer {
         depth: u32,
         ctx: Ctx,
     ) -> (Rgb, Rgb) {
-        let mut segs: Vec<(f32, f32, usize)> = Vec::new();
+        // `None`: the sky's deck.
+        let mut segs: Vec<(f32, f32, Option<usize>)> = Vec::new();
         for &i in &self.vols {
             segs.extend(
                 self.objs[i]
                     .volume_spans(ray, 0.0, t_end)
-                    .map(|(a, b)| (a, b, i)),
+                    .map(|(a, b)| (a, b, Some(i))),
+            );
+        }
+        if let Some(d) = &self.deck {
+            segs.extend(
+                d.obj
+                    .volume_spans(ray, 0.0, t_end)
+                    .map(|(a, b)| (a, b, None)),
             );
         }
         segs.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut through = [1.0f32; 3];
         let mut s = [0.0f32; 3];
-        for (k, (a, b, i)) in segs.into_iter().enumerate() {
-            let o = &self.objs[i];
-            let Some(v) = &o.vol else { continue };
-            let field = |x: Vec3| o.density(v, ray, x);
-            let stream = sample::VOLUME.wrapping_add(k as u32);
-            let octaves = match o.geom {
-                Geom::Prim(Shape::CloudPlane) => CLOUD_OCTAVES,
-                _ => 1,
+        // The object volumes' spans, counted for their streams.
+        let mut k = 0u32;
+        for (a, b, i) in segs {
+            let (t, sc) = match (i, &self.deck) {
+                (Some(i), _) => {
+                    let stream = sample::VOLUME.wrapping_add(k);
+                    k += 1;
+                    let o = &self.objs[i];
+                    let Some(v) = &o.vol else { continue };
+                    let field = |x: Vec3| o.density(v, ray, x);
+                    let octaves = match o.geom {
+                        Geom::Prim(Shape::CloudPlane) => CLOUD_OCTAVES,
+                        _ => 1,
+                    };
+                    march(
+                        self, ray, a, b, &field, v.colour, depth, ctx, stream, octaves,
+                    )
+                }
+                (None, Some(d)) => {
+                    let field = |x: Vec3| d.density(ray, x);
+                    let (t, sc) = march(
+                        self,
+                        ray,
+                        a,
+                        b,
+                        &field,
+                        d.vol.colour,
+                        depth,
+                        ctx,
+                        sample::DECK,
+                        CLOUD_OCTAVES,
+                    );
+                    (t, self.hazed(sc, t[0], ray, a, t_end))
+                }
+                (None, None) => continue,
             };
-            let (t, sc) = march(
-                self, ray, a, b, &field, v.colour, depth, ctx, stream, octaves,
-            );
             for c in 0..3 {
                 s[c] += through[c] * sc[c];
                 through[c] *= t[c];
@@ -273,6 +365,20 @@ impl Tracer {
             }
         }
         (through, s)
+    }
+
+    /// The deck's scattered light `sc` (letting `through` of what's behind
+    /// pass) seen through the haze and fog in front of it, as the flat
+    /// layer was: composited before the atmosphere, so that with what's
+    /// behind (already hazed) it comes to `atmosphere(through × behind +
+    /// sc)`. Seen against the sky (`t_end` infinite) the sky's haze is used;
+    /// in front of a surface, that out to where the ray enters it (`a`).
+    fn hazed(&self, sc: Rgb, through: f32, ray: &Ray, a: f32, t_end: f32) -> Rgb {
+        let at = if t_end.is_finite() { a } else { f32::INFINITY };
+        // The atmosphere is c ↦ A·c + B: B lights the cloud's share.
+        let b = self.sky.atmosphere([0.0; 3], ray, at);
+        let one = self.sky.atmosphere([1.0; 3], ray, at);
+        [0, 1, 2].map(|c| sc[c] * (one[c] - b[c]) + b[c] * (1.0 - through))
     }
 
     /// The share of light a volume object `o` lets through along `ray`, from

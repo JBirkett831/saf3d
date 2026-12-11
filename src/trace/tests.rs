@@ -2906,3 +2906,218 @@ fn cloud_deck_fades_to_the_horizon() {
     // patchiness shows (about 0.47).
     assert!(step < 0.3 * clear, "step {step} against sky {clear}");
 }
+
+// ---- Sky 3D clouds ---------------------------------------------------------------
+
+/// An empty scene with the sky's 3D clouds on at `cover`: the sun at 60°,
+/// no haze or fog, the deck 60..90 (the defaults).
+fn deck_scene(cover: f32) -> Scene {
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(10.0, 8.0, 0.0),
+        60.0,
+    ));
+    s.sky.sun_elevation = 60.0;
+    s.sky.cloud_cover = cover;
+    s.sky.clouds3d = true;
+    s
+}
+
+/// The ground points under the deck that the cover tests look up from:
+/// 30 × 30 of them, 23 units apart (about 17 puffs across).
+fn deck_columns() -> impl Iterator<Item = Vec3> {
+    (0..900).map(|i| Vec3::new(23.0 * (i % 30) as f32, 0.0, 23.0 * (i / 30) as f32))
+}
+
+/// With the switch off, the new numbers change nothing: the reference
+/// scene matches its stage 4a fixture byte for byte. On, it doesn't.
+#[test]
+fn clouds3d_off_identical() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let want = std::fs::read(dir.join("ref64.png")).expect("fixture");
+    let (_, _, px) = crate::io::png::decode_png(&want).expect("fixture decodes");
+    let mut s = reference_scene();
+    s.sky.cloud_thickness = 123.0;
+    s.sky.cloud_density = 0.7;
+    let f = quick(&s, (64, 36), Quality::Good);
+    assert!(
+        f.rgba == px,
+        "3D cloud numbers changed a render with the switch off"
+    );
+    assert!(crate::io::png::encode_png(64, 36, &f.rgba) == want);
+    s.sky.clouds3d = true;
+    assert!(quick(&s, (64, 36), Quality::Good).rgba != px);
+}
+
+/// Looking straight up from a grid of ground points, the share of the sky
+/// the deck clouds over is within 0.15 of `cloud_cover`, and within 0.1 of
+/// the flat layer's share. A column is clouded when the deck stops at
+/// least half what a full-thickness cloud would (the flat layer's is when
+/// its cloud is more than half on).
+#[test]
+fn clouds3d_cover_matches_2d_roughly() {
+    let cols: Vec<_> = deck_columns().collect();
+    let share = |n: usize| n as f32 / cols.len() as f32;
+    for cover in [0.2, 0.35, 0.6, 0.8] {
+        let s = deck_scene(cover);
+        let t = Tracer::new(&s, (64, 48));
+        let full = (-s.sky.cloud_density * s.sky.cloud_thickness).exp();
+        let deck = share(
+            cols.iter()
+                .filter(|o| {
+                    t.transmit(&Ray { o: **o, d: Vec3::Y }, f32::INFINITY)[0] < (1.0 + full) / 2.0
+                })
+                .count(),
+        );
+        // sky.rs's flat layer, 40 units a puff, at the same points.
+        let edge = 0.5 + 0.3 * (0.5 - cover);
+        let flat = share(
+            cols.iter()
+                .filter(|o| {
+                    let p = Vec3::new(o.x / 40.0, 0.37, o.z / 40.0);
+                    0.5 + 0.5 * super::noise::fbm(p, 5) > edge
+                })
+                .count(),
+        );
+        assert!(
+            (deck - cover).abs() < 0.15 && (deck - flat).abs() < 0.1,
+            "cover {cover}: deck {deck}, flat {flat}"
+        );
+    }
+    // No cover, no deck.
+    let t = Tracer::new(&deck_scene(0.0), (64, 48));
+    assert!(t.deck.is_none());
+}
+
+/// The deck is lit from the sun's side: seen from above (the sun at 60°)
+/// its tops scatter more light than its bases seen from below, by a lot
+/// once it is dense. A camera above the deck sees it too.
+#[test]
+fn clouds3d_lit_from_sun_side() {
+    let ctx = Ctx::new(0, 0, 0, 4);
+    let from =
+        |t: &Tracer, o: Vec3, d: Vec3| t.through_volumes(&Ray { o, d }, f32::INFINITY, 0, ctx);
+    // The default deck (thin: at most 1.5 deep), then a dense one.
+    for (density, ratio) in [(0.05, 1.03), (0.2, 1.3)] {
+        let mut s = deck_scene(0.6);
+        s.sky.cloud_density = density;
+        let t = Tracer::new(&s, (64, 48));
+        let full = (-density * s.sky.cloud_thickness).exp();
+        let (mut top, mut base, mut n) = (0.0, 0.0, 0);
+        for o in deck_columns() {
+            if t.transmit(&Ray { o, d: Vec3::Y }, f32::INFINITY)[0] > (1.0 + full) / 2.0 {
+                continue;
+            }
+            let up = from(&t, o, Vec3::Y);
+            let down = from(&t, o + Vec3::Y * 200.0, Vec3::NEG_Y);
+            assert!(finite(up.1) && finite(down.1));
+            assert!(
+                down.0[0] < 0.7,
+                "from above, the cloud stops light: {:?}",
+                down.0
+            );
+            top += sum(down.1);
+            base += sum(up.1);
+            n += 1;
+        }
+        assert!(n > 300, "{n} clouded columns");
+        assert!(
+            top > ratio * base,
+            "density {density}: tops {top} vs bases {base}"
+        );
+    }
+    // The sun lights it: without the sun its tops are far dimmer.
+    let (lit, dark) = (deck_scene(0.6), {
+        let mut s = deck_scene(0.6);
+        s.sky.sun_strength = 0.0;
+        s
+    });
+    let (lt, dt) = (Tracer::new(&lit, (64, 48)), Tracer::new(&dark, (64, 48)));
+    let o = deck_columns()
+        .find(|o| lt.transmit(&Ray { o: *o, d: Vec3::Y }, f32::INFINITY)[0] < 0.4)
+        .unwrap()
+        + Vec3::Y * 200.0;
+    let (a, b) = (from(&lt, o, Vec3::NEG_Y).1, from(&dt, o, Vec3::NEG_Y).1);
+    assert!(sum(a) > 2.0 * sum(b), "{a:?} vs {b:?}");
+}
+
+/// The deck replaces the flat layer: a clear column sees exactly the
+/// cloudless sky; a clouded one sees cloud. Mirrors see it, sky light is
+/// greyed (not darkened to nothing) under it, and it shades the ground.
+#[test]
+fn clouds3d_in_sky_mirrors_and_light() {
+    let s = deck_scene(0.5);
+    let t = Tracer::new(&s, (64, 48));
+    let mut bare = s.clone();
+    (bare.sky.clouds3d, bare.sky.cloud_cover) = (false, 0.0);
+    let b = Tracer::new(&bare, (64, 48));
+    let up = |o: Vec3| Ray { o, d: Vec3::Y };
+    let clear = deck_columns()
+        .find(|o| t.transmit(&up(*o), f32::INFINITY) == [1.0; 3])
+        .expect("a clear column");
+    assert_eq!(t.shade(&up(clear), 0), b.shade(&up(clear), 0));
+    let thick = deck_columns()
+        .find(|o| t.transmit(&up(*o), f32::INFINITY)[0] < 0.4)
+        .expect("a clouded column");
+    let (c, k) = (t.shade(&up(thick), 0), b.shade(&up(thick), 0));
+    assert!(
+        c[0] > 1.5 * k[0] && c[2] / c[0] < 0.8 * k[2] / k[0],
+        "{c:?} vs {k:?}"
+    );
+    // A mirror floor shows the cloud overhead.
+    let mut m = deck_scene(0.5);
+    let mirror = Material {
+        mirror: 1.0,
+        ..matte([1.0; 3])
+    };
+    add(&mut m, Shape::Ground, Transform::default(), mirror);
+    let mt = Tracer::new(&m, (64, 48));
+    // A ground point whose 45° view up meets thick cloud, seen in the
+    // mirror from 1 unit back.
+    let rise = Vec3::new(1.0, 1.0, 0.0).normalize();
+    let p = deck_columns()
+        .find(|o| t.transmit(&Ray { o: *o, d: rise }, f32::INFINITY)[0] < 0.3)
+        .expect("a clouded slant");
+    let down = Ray {
+        o: p + Vec3::new(-1.0, 1.0, 0.0),
+        d: Vec3::new(1.0, -1.0, 0.0).normalize(),
+    };
+    let seen = mt.shade(&down, 0);
+    let mut mb = m.clone();
+    (mb.sky.clouds3d, mb.sky.cloud_cover) = (false, 0.0);
+    let plain = Tracer::new(&mb, (64, 48)).shade(&down, 0);
+    assert!(seen[0] > 1.2 * plain[0], "{seen:?} vs {plain:?}");
+    // Sky light under an overcast deck: whiter than the blue sky's, and
+    // still bright.
+    let mut over = deck_scene(1.0);
+    over.effects.sky_light = true;
+    let mut sky = over.clone();
+    sky.sky.clouds3d = false;
+    sky.sky.cloud_cover = 0.0;
+    let ctx = Ctx::new(3, 5, 0, 16);
+    let lo = Tracer::new(&over, (64, 48)).sky_light(Vec3::ZERO, Vec3::Y, 0, ctx);
+    let lb = Tracer::new(&sky, (64, 48)).sky_light(Vec3::ZERO, Vec3::Y, 0, ctx);
+    assert!(lo[2] / lo[0] < 0.9 * lb[2] / lb[0], "{lo:?} vs {lb:?}");
+    assert!(sum(lo) > 0.5 * sum(lb), "{lo:?} vs {lb:?}");
+    // Cloud shadows: the sun is dimmer under the thick column.
+    let sun = t.sky.sun_dir();
+    let shade_at = |o: Vec3| t.transmit(&Ray { o, d: sun }, f32::INFINITY)[0];
+    let shaded = deck_columns().filter(|o| shade_at(*o) < 0.5).count();
+    assert!(
+        shaded > 100,
+        "{shaded} of 900 ground points in cloud shadow"
+    );
+}
+
+/// The reference scene with the sky's 3D clouds on, 1920×1080 Good, in at
+/// most 90 s on the M2. `cargo test --release sky3d_reference_speed --
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn sky3d_reference_speed() {
+    let mut s = reference_scene();
+    s.sky.clouds3d = true;
+    let took = timed(&s);
+    eprintln!("reference + sky 3D clouds, 1920x1080 Good: {took:?}");
+    assert!(took <= Duration::from_secs(90), "took {took:?}");
+}

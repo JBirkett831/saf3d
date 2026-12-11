@@ -191,8 +191,17 @@ impl Tracer {
 
     /// How much light gets from the start of `ray` to `dist` along it: opaque
     /// objects block it, see-through ones pass `clear × colour` each, and
-    /// volumes `exp(−optical depth)`.
+    /// volumes and the sky's 3D clouds `exp(−optical depth)`.
     pub(super) fn transmit(&self, ray: &Ray, dist: f32) -> Rgb {
+        let tr = self.transmit_objects(ray, dist);
+        match &self.deck {
+            Some(d) if tr != [0.0; 3] => scale(tr, d.transmit(ray, T_MIN, dist)),
+            _ => tr,
+        }
+    }
+
+    /// [`Tracer::transmit`] through the scene's objects alone.
+    fn transmit_objects(&self, ray: &Ray, dist: f32) -> Rgb {
         let mut tr = [1.0f32; 3];
         for o in &self.objs {
             if let Some(v) = &o.vol {
@@ -226,7 +235,9 @@ impl Tracer {
 
     /// The sky's light reaching `p` on a surface facing unit `nf`: the
     /// mean of the sky along cosine-weighted rays (4, 8 or 16 by the
-    /// quality's grid), each blocked or tinted by what's in its way.
+    /// quality's grid), each blocked or tinted by what's in its way. The
+    /// sky's 3D clouds are cheap there: what they stop of the sky (8
+    /// steps) is made up by the flat layer's lit cloud colour.
     pub(super) fn sky_light(&self, p: Vec3, nf: Vec3, depth: u32, ctx: Ctx) -> Rgb {
         // Columns × rows of the stratified rays.
         let (a, b) = match ctx.grid {
@@ -241,11 +252,18 @@ impl Tracer {
             let u = ((i % a) as f32 + u) / a as f32;
             let v = ((i / a) as f32 + v) / b as f32;
             let d = sample::cosine_hemisphere(nf, u, v);
-            let tr = self.transmit(&Ray { o, d }, f32::INFINITY);
+            let ray = Ray { o, d };
+            let tr = self.transmit_objects(&ray, f32::INFINITY);
             if tr != [0.0; 3] {
                 // Without the sun and moon discs: they're direct light
                 // already (and would leave specks).
-                add(&mut c, mul(self.sky.diffuse(o, d), tr));
+                let mut sky = self.sky.diffuse(o, d);
+                if let Some(deck) = &self.deck {
+                    let k = deck.transmit(&ray, T_MIN, f32::INFINITY);
+                    let lit = self.sky.cloud_lit();
+                    sky = [0, 1, 2].map(|i| sky[i] * k + lit[i] * (1.0 - k));
+                }
+                add(&mut c, mul(sky, tr));
             }
         }
         scale(c, 1.0 / (a * b) as f32)
@@ -257,7 +275,7 @@ impl Tracer {
     /// scattered light.
     fn trace(&self, ray: &Ray, depth: u32, weight: f32, ctx: Ctx) -> Rgb {
         let near = self.nearest(ray);
-        if self.vols.is_empty() {
+        if self.vols.is_empty() && self.deck.is_none() {
             return match near {
                 Some(n) => self.surface_light(ray, depth, weight, ctx, n),
                 None => self.miss(ray),

@@ -409,7 +409,7 @@ fn every_bead_and_pill_is_inside_the_oval() {
         // The sky pill at its tallest: every switch on, a wheel open.
         states.push(Box::new(|e| {
             let k = &mut e.scene.as_mut().unwrap().sky;
-            (k.moon, k.stars, k.rainbow) = (true, true, true);
+            (k.moon, k.stars, k.rainbow, k.clouds3d) = (true, true, true, true);
             e.picker = Some(ColourFor::Sun);
         }));
         states.push(Box::new(|e| {
@@ -871,6 +871,7 @@ fn sky_pill_new_rows() {
             "Moon",
             "Stars",
             "Rainbow",
+            "3D clouds",
         ],
     );
     for c in [
@@ -879,6 +880,7 @@ fn sky_pill_new_rows() {
         Control::Moon,
         Control::Stars,
         Control::Rainbow,
+        Control::Clouds3d,
     ] {
         assert!(has(&s, Target::Control(c)), "{c:?}");
     }
@@ -886,12 +888,14 @@ fn sky_pill_new_rows() {
         Control::MoonPhase,
         Control::StarDensity,
         Control::RainbowStrength,
+        Control::CloudThickness,
+        Control::CloudDensity,
     ] {
         assert!(!has(&s, Target::Control(c)), "{c:?} while off");
     }
     // Each switch on shows its number under it.
     let k = &mut e.scene.as_mut().unwrap().sky;
-    (k.moon, k.stars, k.rainbow) = (true, true, true);
+    (k.moon, k.stars, k.rainbow, k.clouds3d) = (true, true, true, true);
     let s = build(&e, WIN);
     in_order(
         &s,
@@ -905,6 +909,9 @@ fn sky_pill_new_rows() {
             "Star density  0.50",
             "Rainbow",
             "Rainbow strength  0.60",
+            "3D clouds",
+            "Cloud thickness  30",
+            "Cloud density  0.050",
         ],
     );
     let k = &mut e.scene.as_mut().unwrap().sky;

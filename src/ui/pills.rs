@@ -696,6 +696,11 @@ impl B<'_> {
                     more.push(num(ed, n.0, n.1, ""));
                 }
             }
+            more.push(toggle("3D clouds", Control::Clouds3d, k.clouds3d));
+            if k.clouds3d {
+                more.push(num(ed, Control::CloudThickness, "Cloud thickness", ""));
+                more.push(num(ed, Control::CloudDensity, "Cloud density", ""));
+            }
         }
         let st = self.columns(Place::Beside(at), 220.0, vec![rows, more]);
         self.wheel_for(&st);

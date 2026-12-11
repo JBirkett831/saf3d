@@ -21,6 +21,8 @@ pub const SKY: u32 = 0x0500_0000;
 pub const MOON: u32 = 0x0600_0000;
 /// The jitter of the `i`th volume span a ray marches: `VOLUME + i`.
 pub const VOLUME: u32 = 0x0700_0000;
+/// The jitter of the sky's 3D cloud deck (one span a ray).
+pub const DECK: u32 = 0x0800_0000;
 
 /// A well-mixed 32-bit hash.
 pub(crate) fn hash(mut v: u32) -> u32 {

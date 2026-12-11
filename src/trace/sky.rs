@@ -302,6 +302,22 @@ impl SkyShade {
         mix(c, face, a)
     }
 
+    /// The flat cloud layer's colour: lit by the ambient light, the sun
+    /// and the moon.
+    pub fn cloud_lit(&self) -> Rgb {
+        let s = &self.sky;
+        let amb = self.ambient();
+        let mut sun = self.light;
+        if let Some(m) = &self.moon {
+            sun = [0, 1, 2].map(|i| sun[i] + m.light[i]);
+        }
+        [
+            s.cloud_colour[0] * (amb[0] * 0.6 + sun[0] * 0.7),
+            s.cloud_colour[1] * (amb[1] * 0.6 + sun[1] * 0.7),
+            s.cloud_colour[2] * (amb[2] * 0.6 + sun[2] * 0.7),
+        ]
+    }
+
     /// `background`, with the sun and moon discs and the stars (`points`)
     /// or without.
     fn look(&self, o: Vec3, d: Vec3, points: bool) -> Rgb {
@@ -332,9 +348,9 @@ impl SkyShade {
             c = self.moon_disc(m, c, d);
         }
 
-        // Clouds: a flat layer at cloud_height.
+        // Clouds: a flat layer at cloud_height (3D clouds are the tracer's).
         let t = (s.cloud_height - o.y) / d.y;
-        if d.y.abs() > 0.01 && t > 0.0 && s.cloud_cover > 0.0 {
+        if !s.clouds3d && d.y.abs() > 0.01 && t > 0.0 && s.cloud_cover > 0.0 {
             let scale = 40.0 * s.cloud_scale.max(1e-3);
             let p = Vec3::new((o.x + d.x * t) / scale, 0.37, (o.z + d.z * t) / scale);
             let density = 0.5 + 0.5 * fbm(p, 5);
@@ -345,17 +361,7 @@ impl SkyShade {
             let h = s.cloud_height.abs().max(1.0);
             let fade = 1.0 - smoothstep(10.0 * h, 40.0 * h, t);
             let a = a * fade * 0.95;
-            let amb = self.ambient();
-            let mut sun = self.light;
-            if let Some(m) = &self.moon {
-                sun = [0, 1, 2].map(|i| sun[i] + m.light[i]);
-            }
-            let lit = [
-                s.cloud_colour[0] * (amb[0] * 0.6 + sun[0] * 0.7),
-                s.cloud_colour[1] * (amb[1] * 0.6 + sun[1] * 0.7),
-                s.cloud_colour[2] * (amb[2] * 0.6 + sun[2] * 0.7),
-            ];
-            c = mix(c, lit, a);
+            c = mix(c, self.cloud_lit(), a);
         }
 
         // Sun disc and glow.
@@ -542,6 +548,25 @@ mod tests {
             assert_eq!(sh.background(Vec3::ZERO, d), base.background(Vec3::ZERO, d));
             // pure gradient: no cloud white mixed in
             assert!(sh.background(Vec3::ZERO, d)[0] <= s.horizon[0].max(s.top[0]) + 1e-4);
+        }
+    }
+
+    /// With 3D clouds on the flat layer is gone (the tracer marches the
+    /// deck instead), from the background and the sky light alike.
+    #[test]
+    fn clouds3d_drop_the_flat_layer() {
+        let clear = SkyShade::new(&flat());
+        let deck = SkyShade::new(&Sky {
+            cloud_cover: 1.0,
+            clouds3d: true,
+            ..flat()
+        });
+        for d in cloud_dirs() {
+            assert_eq!(
+                deck.background(Vec3::ZERO, d),
+                clear.background(Vec3::ZERO, d)
+            );
+            assert_eq!(deck.diffuse(Vec3::ZERO, d), clear.diffuse(Vec3::ZERO, d));
         }
     }
 

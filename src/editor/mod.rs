@@ -650,9 +650,13 @@ pub enum Control {
     MoonPhase,
     StarDensity,
     RainbowStrength,
+    /// The sky's 3D clouds: their slab's thickness and density.
+    CloudThickness,
+    CloudDensity,
     Moon,
     Stars,
     Rainbow,
+    Clouds3d,
     TorusMinor,
     /// A text or logo's depth.
     Depth,
@@ -2034,6 +2038,7 @@ impl Editor {
             Control::Moon => self.edit(|s| s.sky.moon ^= true),
             Control::Stars => self.edit(|s| s.sky.stars ^= true),
             Control::Rainbow => self.edit(|s| s.sky.rainbow ^= true),
+            Control::Clouds3d => self.edit(|s| s.sky.clouds3d ^= true),
             Control::SizePreset(i) => {
                 if let Some(&size) = RENDER_SIZES.get(i) {
                     self.edit(|s| s.render_size = size);

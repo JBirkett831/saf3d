@@ -416,8 +416,10 @@ fn shown(c: Control, v: f32) -> String {
         0
     } else if step >= 0.1 {
         1
-    } else {
+    } else if step >= 0.01 {
         2
+    } else {
+        3
     };
     // No "-0.0".
     let v = if (v * 10f32.powi(places)).round() == 0.0 {
