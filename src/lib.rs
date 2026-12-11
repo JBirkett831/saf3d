@@ -1,6 +1,7 @@
 //! Saf3D: a drop-style 3D scene designer.
 
 pub mod app;
+pub mod editor;
 pub mod mesh;
 pub mod render;
 pub mod scene;
