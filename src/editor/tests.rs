@@ -4455,3 +4455,35 @@ fn volume_edits_undo() {
     assert!(look.flats.volume.is_some());
     assert!(look.peaks.volume.is_none() && obj(&e, ter).material.volume.is_none());
 }
+
+/// Where Volume… isn't shown (R67), its controls do nothing.
+#[test]
+fn volume_controls_need_a_closed_shape() {
+    let (mut e, _d) = open();
+    let disc = e.scene.as_mut().unwrap().add(
+        ObjectKind::Shape(Shape::Disc),
+        Default::default(),
+        Material::default(),
+    );
+    e.selected = Some(disc);
+    e.material_open = true;
+    let steps = e.undo.len();
+    press(&mut e, Control::Sub(MaterialSub::Volume));
+    assert_eq!(e.material_sub, None);
+    press(&mut e, Control::Volume);
+    assert!(obj(&e, disc).material.volume.is_none());
+    assert_eq!(e.undo.len(), steps);
+    // A terrain's Cliffs and Peaks can't; its Flats can.
+    let ter = add_terrain(&mut e);
+    for band in [MaterialFor::Cliffs, MaterialFor::Peaks] {
+        press(&mut e, Control::Look(band));
+        press(&mut e, Control::Sub(MaterialSub::Volume));
+        assert_eq!(e.material_sub, None, "{band:?}");
+        press(&mut e, Control::Volume);
+        let look = &tspec(&e, ter).look;
+        assert!(look.cliffs.volume.is_none() && look.peaks.volume.is_none());
+    }
+    press(&mut e, Control::Look(MaterialFor::Flats));
+    press(&mut e, Control::Sub(MaterialSub::Volume));
+    assert_eq!(e.material_sub, Some(MaterialSub::Volume));
+}

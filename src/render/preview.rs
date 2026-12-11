@@ -568,7 +568,8 @@ struct Item<'a> {
 }
 
 impl Item<'_> {
-    /// Drawn blended, after the solid ones. Terrains are always solid.
+    /// Drawn blended, after the solid ones: volumes, and see-through
+    /// materials (a terrain only with a volume).
     fn glassy(&self) -> bool {
         self.vol.is_some() || (self.terrain.is_none() && see_through(self.m))
     }
@@ -1183,12 +1184,25 @@ impl Preview {
         );
         if let Some((_, look)) = it.terrain {
             // The bands' colour, gloss and shine; a terrain is drawn
-            // opaque and without mirror (the stand-in for the tracer).
+            // without mirror or glass (the stand-in for the tracer), and
+            // opaque unless it holds a volume.
             let bands = [&look.flats, &look.cliffs, &look.peaks];
-            p.vec3(gl, "flats", albedo(bands[0]));
-            p.vec3(gl, "cliffs", albedo(bands[1]));
-            p.vec3(gl, "peaks", albedo(bands[2]));
-            p.vec3(gl, "band_gloss", bands.map(|b| b.gloss.clamp(0.0, 1.0)));
+            match it.vol {
+                // A volume terrain: all its colour, matte (and see-through
+                // by `opacity`).
+                Some((colour, _)) => {
+                    for band in ["flats", "cliffs", "peaks"] {
+                        p.vec3(gl, band, colour);
+                    }
+                    p.vec3(gl, "band_gloss", [0.0; 3]);
+                }
+                None => {
+                    p.vec3(gl, "flats", albedo(bands[0]));
+                    p.vec3(gl, "cliffs", albedo(bands[1]));
+                    p.vec3(gl, "peaks", albedo(bands[2]));
+                    p.vec3(gl, "band_gloss", bands.map(|b| b.gloss.clamp(0.0, 1.0)));
+                }
+            }
             p.vec3(gl, "band_shine", bands.map(|b| b.shine));
             p.f32(gl, "cliff_slope", look.cliff_slope);
             p.f32(gl, "snow_line", look.snow_line);
@@ -1211,6 +1225,7 @@ impl Preview {
             p.f32(gl, "clear", m.clear.clamp(0.0, 1.0));
             p.f32(gl, "metal", if m.metal { 1.0 } else { 0.0 });
         }
+        // A volume (a terrain's too) is see-through at its own alpha.
         p.f32(gl, "opacity", it.vol.map_or(-1.0, |v| v.1));
         p.f32(gl, "fade_r", if it.plane { reach } else { 0.0 });
         self.texture(gl, gm);
@@ -1403,10 +1418,12 @@ impl Preview {
 /// it): see-through in the volume's colour, alpha `1 − exp(−density·0.5)`.
 /// A terrain keeps its bands.
 fn volume_look(kind: &ObjectKind, m: &Material) -> Option<(Rgb, f32)> {
-    if matches!(kind, ObjectKind::Terrain(_)) || !kind.holds_volume() {
-        return None;
-    }
-    let v = m.volume.as_ref()?;
+    let v = match kind {
+        // A terrain's own material isn't used: its Flats is, as traced.
+        ObjectKind::Terrain(t) => t.look.flats.volume.as_ref()?,
+        k if k.holds_volume() => m.volume.as_ref()?,
+        _ => return None,
+    };
     Some((v.colour, 1.0 - (-v.density.max(0.0) * 0.5).exp()))
 }
 
@@ -1755,6 +1772,14 @@ mod tests {
         assert_eq!(volume_look(&ObjectKind::Shape(Shape::Water), &m), None);
         let plain = Material::default();
         assert_eq!(volume_look(&ObjectKind::Shape(Shape::Sphere), &plain), None);
+        // A terrain's comes from its Flats, not its own material.
+        let mut t = crate::scene::TerrainSpec::new("none.png".into(), 256);
+        assert_eq!(volume_look(&ObjectKind::Terrain(t.clone()), &m), None);
+        t.look.flats.volume = m.volume.clone();
+        assert_eq!(
+            volume_look(&ObjectKind::Terrain(t), &plain),
+            Some(([0.2, 0.4, 0.6], a))
+        );
         // The shader takes it as the alpha.
         assert!(MESH_ONLY.contains(&"opacity"));
         assert!(PREVIEW_FRAG.contains("if (opacity >= 0.0)"));

@@ -17,10 +17,12 @@ pub const CAP: f32 = 1000.0;
 pub const SHADOW_STEPS: u32 = 8;
 /// Marching stops once less than this share of the light gets through.
 pub const T_STOP: f32 = 1e-3;
-/// The even (isotropic) phase function, in the tracer's units: as a lit
-/// white surface gives back the light's whole colour, so a lit white
-/// medium scatters it all, in every direction alike.
-const PHASE: f32 = 1.0;
+/// The even (isotropic) phase function for the sun and moon (R68): 1/4π,
+/// times π for the tracer's units (a lit white Lambert surface gives back
+/// L = E, not E/π). So a thin medium sends out, over every direction, at
+/// most the light it stops. The ambient light is already a radiance from
+/// all round, so it scatters at 1.
+pub const PHASE: f32 = 0.25;
 
 /// A volume's density per world unit at object-space point `p`:
 /// `density × lerp(1, fbm(p·2)·0.5 + 0.5, patchiness)`.
@@ -212,6 +214,58 @@ mod tests {
     fn steps_by_quality() {
         let at = |samples| steps(Ctx::new(0, 0, 0, samples));
         assert_eq!([at(1), at(4), at(16)], [16, 32, 64]);
+    }
+
+    #[test]
+    fn exitless_span_stops_at_cap() {
+        use crate::geom::{Geom, MeshGeom};
+        use crate::mesh::Mesh;
+        use crate::scene::Material;
+        use glam::Mat4;
+        use std::sync::Arc;
+        // One triangle facing +z: a ray down −z enters and never leaves.
+        let mesh = Mesh {
+            pos: vec![
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, -1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            normal: vec![Vec3::Z; 3],
+            tri: vec![[0, 1, 2]],
+            uv: Vec::new(),
+        };
+        let geom = Geom::Mesh(Arc::new(MeshGeom::new(mesh, 1)));
+        let vol = Volume {
+            density: 0.5,
+            colour: [1.0; 3],
+            patchiness: 0.0,
+        };
+        let o = Obj {
+            p: super::super::Prepared::new(1, &geom, Mat4::IDENTITY),
+            geom,
+            m: Material::default(),
+            look: None,
+            texs: Vec::new(),
+            vol: Some(vol.clone()),
+        };
+        let ray = Ray {
+            o: Vec3::new(0.0, 0.0, 5.0),
+            d: Vec3::NEG_Z,
+        };
+        let all: Vec<_> = o.volume_spans(&ray, 0.0, f32::INFINITY).collect();
+        assert_eq!(all.len(), 1);
+        assert!((all[0].0 - 5.0).abs() < 1e-4 && all[0].1 == CAP, "{all:?}");
+        // A nearer surface cuts it short.
+        let short: Vec<_> = o.volume_spans(&ray, 0.0, 50.0).collect();
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[0].1, 50.0);
+        // Its optical depth is finite: 0.5 × (1000 − 5).
+        let (a, b) = all[0];
+        let tau = optical_depth(&ray, a, b, &|x| o.density(&vol, x));
+        assert!(
+            tau.is_finite() && (tau - 0.5 * (CAP - 5.0)).abs() < 0.1,
+            "{tau}"
+        );
     }
 
     #[test]

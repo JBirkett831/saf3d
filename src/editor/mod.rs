@@ -1606,6 +1606,21 @@ impl Editor {
         terrain_edit::band(self.selected_object()?, self.material_for)
     }
 
+    /// The material the pill edits can fill its object with a volume
+    /// (R67): a closed shape's, or a terrain's Flats (its own material is
+    /// its Flats too). Only then is Volume… offered.
+    pub fn volume_editable(&self) -> bool {
+        let Some(o) = self.selected_object() else {
+            return false;
+        };
+        match o.kind {
+            ObjectKind::Terrain(_) => {
+                matches!(self.material_for, MaterialFor::Object | MaterialFor::Flats)
+            }
+            ref k => k.holds_volume(),
+        }
+    }
+
     /// Built-in presets, then the owner's.
     fn preset_at(&self, i: usize) -> Option<Material> {
         let built = presets::builtin_presets();
@@ -1917,7 +1932,9 @@ impl Editor {
             }
             Control::Pattern(p) => self.edit_material(|m| m.pattern = p),
             Control::Sub(sub) => {
-                if self.edited_material().is_some() {
+                if self.edited_material().is_some()
+                    && (sub != MaterialSub::Volume || self.volume_editable())
+                {
                     self.material_sub = Some(sub);
                     self.picker = None;
                 }
@@ -1928,7 +1945,7 @@ impl Editor {
                 }
             }
             Control::TextureRemove => self.edit_material(|m| m.texture = None),
-            Control::Volume => {
+            Control::Volume if self.volume_editable() => {
                 // Off takes the volume, and its wheel, away; on starts a
                 // smoke of the material's colour.
                 if self.picker == Some(ColourFor::Volume) {

@@ -2377,6 +2377,13 @@ fn volume_deterministic_and_bounded() {
     let a = quick(&s, (64, 36), Quality::Good);
     let b = quick(&s, (64, 36), Quality::Good);
     assert!(a.rgba == b.rgba, "two renders differ");
+    // The same on one thread.
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| quick(&s, (64, 36), Quality::Good));
+    assert!(a.rgba == one.rgba, "one thread differs");
     // A different volume changes the picture: the volumes are traced.
     let plain = quick(&reference_scene(), (64, 36), Quality::Good);
     assert!(a.rgba != plain.rgba);
@@ -2476,4 +2483,54 @@ fn smoke_scene_speed() {
     let took = timed(&smoke_scene());
     eprintln!("reference + smoke ball, 1920x1080 Good: {took:?}");
     assert!(took <= Duration::from_secs(60), "took {took:?}");
+}
+
+/// A thin white fog slab under an overhead sun sends out no more light
+/// than it stops (R68). In the tracer's units a white Lambert surface
+/// gives back L = E in every direction, π·E per unit area in all; so the
+/// slab's ∫ L cos dω over both sides (π × the mean L over cosine-weighted
+/// directions) must be ≤ π·E·(1 − e^−τ).
+#[test]
+fn thin_fog_scatters_no_more_than_it_stops() {
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 5.0, 5.0), Vec3::ZERO, 40.0));
+    s.sky.ambient = 0.0;
+    s.sky.moon = false;
+    s.sky.sun_elevation = 90.0;
+    let (density, thick) = (0.2, 0.1);
+    add(
+        &mut s,
+        Shape::Cube,
+        Transform {
+            pos: Vec3::ZERO,
+            size: Vec3::new(50.0, thick / 2.0, 50.0),
+            ..Transform::default()
+        },
+        fog(density, [1.0; 3], 0.0),
+    );
+    let t = Tracer::new(&s, (64, 48));
+    let e = t.sky.sun_light();
+    let tau = density * thick;
+    let ctx = Ctx::new(0, 0, 0, 1);
+    let n = 8;
+    let mut out = [0.0f32; 3];
+    for side in [Vec3::Y, Vec3::NEG_Y] {
+        for i in 0..n * n {
+            let (u, v) = sample::square_grid(n, i, (0.5, 0.5));
+            let w = sample::cosine_hemisphere(side, u, v);
+            let ray = Ray { o: w * 10.0, d: -w };
+            let (_, scattered) = t.through_volumes(&ray, f32::INFINITY, 0, ctx);
+            for k in 0..3 {
+                out[k] += std::f32::consts::PI * scattered[k] / (n * n) as f32;
+            }
+        }
+    }
+    for k in 0..3 {
+        let stopped = std::f32::consts::PI * e[k] * (1.0 - (-tau).exp());
+        assert!(
+            out[k] <= stopped,
+            "channel {k}: sends {} > stops {stopped}",
+            out[k]
+        );
+        assert!(out[k] > 0.5 * stopped, "channel {k}: sends only {}", out[k]);
+    }
 }

@@ -807,12 +807,14 @@ impl B<'_> {
                 self.wheel_for(&st);
                 return;
             }
-            Some(MaterialSub::Volume) => {
+            Some(MaterialSub::Volume) if ed.volume_editable() => {
                 let st = self.stack(Place::Beside(at), 230.0, volume_rows(ed, m));
                 self.wheel_for(&st);
                 return;
             }
-            None => {}
+            // (A Volume pill left open for something that can't hold
+            // one shows the material pill.)
+            _ => {}
         }
         let mut all = presets::builtin_presets();
         all.extend(ed.user_presets.iter().cloned());
@@ -956,18 +958,22 @@ impl B<'_> {
             if let Control::Sub(_) = control {
                 // Shares of the row by text width (Inter at 11.5 px:
                 // 51, 68 and 54 px), so each keeps about 4 px a side.
-                let subs = [
-                    (MaterialSub::Picture, label.to_string(), 0.30),
+                // Volume… only for what can hold a volume (R67).
+                let mut subs = vec![
+                    (MaterialSub::Picture, label.to_string(), 30.0),
                     (
                         MaterialSub::Layers,
                         format!("Layers… ({})", m.layers.len()),
-                        0.38,
+                        38.0,
                     ),
-                    (MaterialSub::Volume, "Volume…".to_string(), 0.32),
                 ];
+                if ed.volume_editable() {
+                    subs.push((MaterialSub::Volume, "Volume…".to_string(), 32.0));
+                }
+                let total: f32 = subs.iter().map(|s| s.2).sum();
                 let mut x = x1;
                 for (sub, text, share) in subs {
-                    let cw = rw * share;
+                    let cw = rw * share / total;
                     let cell = (x + cw / 2.0, at.1);
                     self.row(cell, cw, text, Target::Control(Control::Sub(sub)), false);
                     x += cw;

@@ -2464,3 +2464,72 @@ fn volume_pill_copy_and_inside_oval() {
         }
     }
 }
+
+/// Volume… shows only for what can hold a volume: a closed shape, or a
+/// terrain's Flats (R67); the other two cells then share the row.
+#[test]
+fn volume_cell_only_for_closed_shapes() {
+    let (mut e, _d) = open();
+    let mut ids = Vec::new();
+    for kind in [
+        ObjectKind::Shape(Shape::Disc),
+        ObjectKind::Shape(Shape::Ground),
+        ObjectKind::Shape(Shape::Water),
+        ObjectKind::Picture(PictureSpec {
+            asset: "0000000000000000-1.png".into(),
+            aspect: 1.0,
+        }),
+    ] {
+        ids.push(
+            e.scene
+                .as_mut()
+                .unwrap()
+                .add(kind, Default::default(), Material::default()),
+        );
+    }
+    let ter = e.scene.as_mut().unwrap().add(
+        ObjectKind::Terrain(TerrainSpec::new("none.png".into(), 256)),
+        Default::default(),
+        Material::default(),
+    );
+    let show = |e: &mut Editor, id, tool, band| {
+        e.selected = Some(id);
+        e.set_tool(Some(tool));
+        e.material_open = true;
+        e.material_sub = None;
+        e.material_for = band;
+        let s = build(e, WIN);
+        let cells: Vec<f32> = s
+            .targets
+            .iter()
+            .filter_map(|(a, t)| match (a, t) {
+                (Area::Rect { w, .. }, Target::Control(Control::Sub(_))) => Some(*w),
+                _ => None,
+            })
+            .collect();
+        let shown = texts(&s).iter().any(|t| t == "Volume…");
+        assert_eq!(
+            shown,
+            has(&s, Target::Control(Control::Sub(MaterialSub::Volume)))
+        );
+        (shown, cells)
+    };
+    for id in ids {
+        let (shown, cells) = show(&mut e, id, Tool::Select, MaterialFor::Object);
+        assert!(!shown, "{id}");
+        // Picture… and Layers… (n) fill the row between them.
+        assert_eq!(cells.len(), 2);
+        assert!(
+            (cells.iter().sum::<f32>() - 200.0).abs() < 1e-3,
+            "{cells:?}"
+        );
+        assert!(cells[1] > cells[0]);
+    }
+    for band in [MaterialFor::Cliffs, MaterialFor::Peaks] {
+        assert!(!show(&mut e, ter, Tool::Terrain, band).0, "{band:?}");
+    }
+    let (shown, cells) = show(&mut e, ter, Tool::Terrain, MaterialFor::Flats);
+    assert!(shown && cells.len() == 3);
+    let id = sphere(&e);
+    assert!(show(&mut e, id, Tool::Select, MaterialFor::Object).0);
+}
