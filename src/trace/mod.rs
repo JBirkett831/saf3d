@@ -1,10 +1,389 @@
-//! The ray tracer. Task 3: geometry core (rays, spans, shape intersection).
+//! The ray tracer: a prepared scene (`Tracer`), Whitted shading (`shade.rs`),
+//! and the progressive multi-core render.
 
 pub mod noise;
 pub mod pattern;
 pub mod ray;
+mod shade;
 pub mod shapes;
 pub mod sky;
 
 pub use ray::{Hit, Ray, Span};
 pub use shapes::{Prepared, bound, first_hit, intersect};
+
+use crate::scene::material::{Material, Rgb};
+use crate::scene::presets::preset;
+use crate::scene::{Camera, ObjectKind, Quality, Scene, Shape, Transform};
+use glam::Vec3;
+use rayon::prelude::*;
+use sky::SkyShade;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Rays stop bouncing at this depth.
+pub const MAX_DEPTH: u32 = 8;
+
+/// One visible shape, ready to trace.
+struct Obj {
+    p: Prepared,
+    shape: Shape,
+    m: Material,
+}
+
+/// A point light: colour already scaled by strength.
+struct Lamp {
+    pos: Vec3,
+    colour: Rgb,
+    range: f32,
+}
+
+/// A scene prepared for tracing at one picture size.
+pub struct Tracer {
+    objs: Vec<Obj>,
+    /// Indices into `objs` of the Ground and Water half-spaces.
+    planes: Vec<usize>,
+    lamps: Vec<Lamp>,
+    sky: SkyShade,
+    sun_on: bool,
+    cam: Vec3,
+    right: Vec3,
+    up: Vec3,
+    fwd: Vec3,
+    w: f32,
+    h: f32,
+}
+
+impl Tracer {
+    /// Prepares `scene` for a `size` picture. Hidden objects are skipped.
+    pub fn new(scene: &Scene, size: (u32, u32)) -> Tracer {
+        let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+        let mut objs = Vec::new();
+        let mut lamps = Vec::new();
+        for o in scene.objects.iter().filter(|o| o.visible) {
+            match &o.kind {
+                ObjectKind::Shape(s) => objs.push(Obj {
+                    p: Prepared::new(o.id, s, &o.at),
+                    shape: s.clone(),
+                    m: o.material.clone(),
+                }),
+                ObjectKind::Light(l) => lamps.push(Lamp {
+                    pos: o.at.pos,
+                    colour: l.colour.map(|c| c * l.strength),
+                    range: l.range.max(1e-3),
+                }),
+            }
+        }
+        let planes = (0..objs.len())
+            .filter(|&i| matches!(objs[i].shape, Shape::Ground | Shape::Water))
+            .collect();
+        let sky = SkyShade::new(&scene.sky);
+        let sun_on = sky.sun_light().iter().any(|c| *c > 0.0);
+        let (right, up, fwd) = scene.camera.ray_basis(w / h);
+        Tracer {
+            objs,
+            planes,
+            lamps,
+            sky,
+            sun_on,
+            cam: scene.camera.pos,
+            right,
+            up,
+            fwd,
+            w,
+            h,
+        }
+    }
+
+    /// The camera ray through picture point (`fx`, `fy`), in pixels from the top left.
+    pub fn camera_ray(&self, fx: f32, fy: f32) -> Ray {
+        let u = 2.0 * fx / self.w - 1.0;
+        let v = 1.0 - 2.0 * fy / self.h;
+        Ray {
+            o: self.cam,
+            d: (self.fwd + self.right * u + self.up * v).normalize_or(self.fwd),
+        }
+    }
+
+    /// Linear colour of pixel (x, y): one centred sample, or `samples` jittered
+    /// over a √n×√n grid seeded from (x, y, sample).
+    pub fn pixel(&self, x: u32, y: u32, samples: u32) -> Rgb {
+        let n = (samples.max(1) as f32).sqrt().round().max(1.0) as u32;
+        if n == 1 {
+            return self.shade(&self.camera_ray(x as f32 + 0.5, y as f32 + 0.5), 0);
+        }
+        let mut sum = [0.0f32; 3];
+        for j in 0..n {
+            for i in 0..n {
+                let (jx, jy) = jitter(x, y, j * n + i);
+                let fx = x as f32 + (i as f32 + jx) / n as f32;
+                let fy = y as f32 + (j as f32 + jy) / n as f32;
+                let c = self.shade(&self.camera_ray(fx, fy), 0);
+                for k in 0..3 {
+                    sum[k] += c[k];
+                }
+            }
+        }
+        let k = 1.0 / (n * n) as f32;
+        sum.map(|c| c * k)
+    }
+}
+
+/// A well-mixed 32-bit hash.
+fn hash(mut v: u32) -> u32 {
+    v ^= v >> 16;
+    v = v.wrapping_mul(0x7feb_352d);
+    v ^= v >> 15;
+    v = v.wrapping_mul(0x846c_a68b);
+    v ^= v >> 16;
+    v
+}
+
+/// Two numbers in 0..1 for sample `s` of pixel (x, y).
+fn jitter(x: u32, y: u32, s: u32) -> (f32, f32) {
+    let a = hash(x ^ hash(y.wrapping_add(0x9e37_79b9) ^ hash(s.wrapping_add(0x85eb_ca6b))));
+    let b = hash(a ^ 0x68e3_1da4);
+    let f = |v: u32| (v >> 8) as f32 / (1u32 << 24) as f32;
+    (f(a), f(b))
+}
+
+fn to_srgb(c: f32) -> u8 {
+    let c = if c.is_nan() { 0.0 } else { c.clamp(0.0, 1.0) };
+    let s = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round() as u8
+}
+
+/// A picture in progress: sRGB RGBA, row-major.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+    /// 1-based pass that produced this frame.
+    pub pass: u32,
+    pub passes: u32,
+    pub done: bool,
+}
+
+const TILE: u32 = 32;
+/// During the final pass, frames go out about this often.
+const FRAME_EVERY: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy)]
+struct Tile {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+/// Traces `tiles` in parallel, each pixel block `block`×`block` filled from one
+/// pixel's colour. `None` if `stop` was set.
+fn run_tiles(
+    t: &Tracer,
+    tiles: &[Tile],
+    block: u32,
+    samples: u32,
+    size: (u32, u32),
+    stop: &AtomicBool,
+) -> Option<Vec<Vec<u8>>> {
+    tiles
+        .par_iter()
+        .map(|tile| {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let mut out = vec![255u8; (tile.w * tile.h * 4) as usize];
+            for by in (tile.y..tile.y + tile.h).step_by(block as usize) {
+                for bx in (tile.x..tile.x + tile.w).step_by(block as usize) {
+                    let sx = (bx + block / 2).min(size.0 - 1);
+                    let sy = (by + block / 2).min(size.1 - 1);
+                    let c = t.pixel(sx, sy, samples).map(to_srgb);
+                    for y in by..(by + block).min(tile.y + tile.h) {
+                        for x in bx..(bx + block).min(tile.x + tile.w) {
+                            let i = (((y - tile.y) * tile.w + (x - tile.x)) * 4) as usize;
+                            out[i..i + 3].copy_from_slice(&c);
+                        }
+                    }
+                }
+            }
+            Some(out)
+        })
+        .collect()
+}
+
+fn blit(frame: &mut Frame, tiles: &[Tile], data: &[Vec<u8>]) {
+    for (tile, d) in tiles.iter().zip(data) {
+        let row = (tile.w * 4) as usize;
+        for y in 0..tile.h {
+            let dst = (((tile.y + y) * frame.w + tile.x) * 4) as usize;
+            let src = (y * tile.w * 4) as usize;
+            frame.rgba[dst..dst + row].copy_from_slice(&d[src..src + row]);
+        }
+    }
+}
+
+/// Renders progressively: ⅛, ¼ and ½ resolution blocks, then full resolution at
+/// one sample, then (Good/Best) a final pass at the quality's samples, sent in
+/// bands of tile rows about every 250 ms. `on_frame` runs on this thread after
+/// each step; the last frame has `done`. Returns `None` if `stop` is set.
+pub fn render(
+    scene: &Scene,
+    size: (u32, u32),
+    quality: Quality,
+    stop: &AtomicBool,
+    mut on_frame: impl FnMut(&Frame),
+) -> Option<Frame> {
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    let size = (w, h);
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    let tracer = Tracer::new(scene, size);
+    let samples = quality.samples();
+    let passes = if samples > 1 { 5 } else { 4 };
+    let mut frame = Frame {
+        w,
+        h,
+        rgba: vec![255; (w * h * 4) as usize],
+        pass: 0,
+        passes,
+        done: false,
+    };
+    let mut tiles = Vec::new();
+    for y in (0..h).step_by(TILE as usize) {
+        for x in (0..w).step_by(TILE as usize) {
+            tiles.push(Tile {
+                x,
+                y,
+                w: TILE.min(w - x),
+                h: TILE.min(h - y),
+            });
+        }
+    }
+    for (pass, block) in [(1, 8), (2, 4), (3, 2), (4, 1)] {
+        let data = run_tiles(&tracer, &tiles, block, 1, size, stop)?;
+        blit(&mut frame, &tiles, &data);
+        frame.pass = pass;
+        frame.done = pass == passes;
+        on_frame(&frame);
+    }
+    if samples > 1 {
+        // Bands of whole tile rows, big enough to keep every thread busy.
+        let per_row = w.div_ceil(TILE) as usize;
+        let rows_per_band = (8 * rayon::current_num_threads()).div_ceil(per_row).max(1);
+        let bands: Vec<&[Tile]> = tiles.chunks(per_row * rows_per_band).collect();
+        let mut last = Instant::now();
+        frame.pass = passes;
+        for (i, band) in bands.iter().enumerate() {
+            let data = run_tiles(&tracer, band, 1, samples, size, stop)?;
+            blit(&mut frame, band, &data);
+            let end = i + 1 == bands.len();
+            if end || last.elapsed() >= FRAME_EVERY {
+                frame.done = end;
+                on_frame(&frame);
+                last = Instant::now();
+            }
+        }
+    }
+    Some(frame)
+}
+
+/// A preview of `m`: a ball on a small checker floor under the default sky,
+/// as an opaque `side`×`side` sRGB RGBA image.
+pub fn material_ball(m: &Material, side: u32) -> Vec<u8> {
+    let side = side.max(1);
+    let mut s = crate::scene::new_scene();
+    s.objects.clear();
+    s.camera = Camera::look_at(Vec3::new(0.0, 2.1, 4.4), Vec3::new(0.0, 0.8, 0.0), 40.0);
+    // Sun from the front left, so the ball's face is lit.
+    s.sky.sun_azimuth = -40.0;
+    s.sky.sun_elevation = 40.0;
+    let mut floor = preset("Checker").expect("Checker preset");
+    floor.colour = crate::scene::material::srgb_hex(0x3c3c40);
+    floor.colour2 = crate::scene::material::srgb_hex(0xe4e4e0);
+    floor.pattern_scale = 0.25;
+    s.add(
+        ObjectKind::Shape(Shape::Square),
+        Transform {
+            size: Vec3::new(2.6, 1.0, 2.6),
+            ..Transform::default()
+        },
+        floor,
+    );
+    s.add(
+        ObjectKind::Shape(Shape::Sphere),
+        Transform {
+            pos: Vec3::new(0.0, 1.0, 0.0),
+            ..Transform::default()
+        },
+        m.clone(),
+    );
+    let t = Tracer::new(&s, (side, side));
+    let mut out = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            let c = t.pixel(x, y, 4);
+            out.extend(c.map(to_srgb));
+            out.push(255);
+        }
+    }
+    out
+}
+
+/// The standard test picture: the new scene plus glass, gold, marble, a torus
+/// and water, under haze and clouds.
+pub fn reference_scene() -> Scene {
+    let mut s = crate::scene::new_scene();
+    s.name = "Reference".to_string();
+    let p = |name: &str| preset(name).expect("built-in preset");
+    let at = |pos: Vec3, turn: Vec3, size: Vec3| Transform { pos, turn, size };
+    s.add(
+        ObjectKind::Shape(Shape::Sphere),
+        at(Vec3::new(-2.3, 0.8, 1.0), Vec3::ZERO, Vec3::splat(0.8)),
+        p("Glass"),
+    );
+    s.add(
+        ObjectKind::Shape(Shape::Cube),
+        at(
+            Vec3::new(2.4, 0.7, 0.4),
+            Vec3::new(0.0, 30.0, 0.0),
+            Vec3::splat(0.7),
+        ),
+        p("Gold"),
+    );
+    s.add(
+        ObjectKind::Shape(Shape::Cylinder),
+        at(
+            Vec3::new(-1.5, 1.0, -2.2),
+            Vec3::ZERO,
+            Vec3::new(0.6, 1.0, 0.6),
+        ),
+        p("Marble"),
+    );
+    s.add(
+        ObjectKind::Shape(Shape::Torus { minor: 0.3 }),
+        at(
+            Vec3::new(1.9, 1.05, -2.2),
+            Vec3::new(90.0, 0.0, 0.0),
+            Vec3::splat(0.8),
+        ),
+        p("Plastic"),
+    );
+    // Water is an endless plane at y = 0.05 (x and z are ignored by the tracer);
+    // z = -6 only puts its handle "beyond" the other objects in the editor.
+    s.add(
+        ObjectKind::Shape(Shape::Water),
+        at(Vec3::new(0.0, 0.05, -6.0), Vec3::ZERO, Vec3::ONE),
+        p("Water"),
+    );
+    s.sky.haze = 0.3;
+    s.sky.cloud_cover = 0.4;
+    s
+}
+
+#[cfg(test)]
+mod tests;

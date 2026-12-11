@@ -1,0 +1,660 @@
+use super::*;
+use crate::scene::presets::preset;
+use crate::scene::{Camera, Material, ObjectKind, Pattern, Quality, Scene, Shape, Sky, Transform};
+use glam::Vec3;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// An empty scene with a clear sky (no clouds, haze or fog) and the given camera.
+fn empty(cam: Camera) -> Scene {
+    let mut s = crate::scene::new_scene();
+    s.objects.clear();
+    s.camera = cam;
+    s.sky = Sky {
+        cloud_cover: 0.0,
+        haze: 0.0,
+        fog: 0.0,
+        ..Sky::default()
+    };
+    s
+}
+
+fn place(pos: Vec3, size: f32) -> Transform {
+    Transform {
+        pos,
+        size: Vec3::splat(size),
+        ..Transform::default()
+    }
+}
+
+/// A matte, opaque single colour.
+fn matte(c: Rgb) -> Material {
+    Material {
+        name: "Matte".into(),
+        colour: c,
+        colour2: c,
+        pattern: Pattern::None,
+        gloss: 0.0,
+        mirror: 0.0,
+        clear: 0.0,
+        bump: 0.0,
+        metal: false,
+        ..preset("Plastic").unwrap()
+    }
+}
+
+const RED: Rgb = [0.8, 0.03, 0.03];
+const GREY: Rgb = [0.3, 0.3, 0.3];
+
+fn add(s: &mut Scene, shape: Shape, at: Transform, m: Material) -> u64 {
+    s.add(ObjectKind::Shape(shape), at, m)
+}
+
+fn is_red(c: Rgb) -> bool {
+    c[0] > 0.03 && c[0] > 2.0 * c[1] && c[0] > 2.0 * c[2]
+}
+
+fn finite(c: Rgb) -> bool {
+    c.iter().all(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// Linear colours of every pixel, one centred sample each.
+fn image(s: &Scene, w: u32, h: u32) -> Vec<Rgb> {
+    let t = Tracer::new(s, (w, h));
+    (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| t.pixel(x, y, 1))
+        .collect()
+}
+
+/// Nearest positive hit of a ray with a sphere.
+fn ray_sphere(o: Vec3, d: Vec3, c: Vec3, r: f32) -> Option<f32> {
+    let oc = o - c;
+    let b = oc.dot(d);
+    let disc = b * b - (oc.dot(oc) - r * r);
+    if disc < 0.0 {
+        return None;
+    }
+    let sq = disc.sqrt();
+    [-b - sq, -b + sq].into_iter().find(|t| *t > 1e-4)
+}
+
+fn reflect(d: Vec3, n: Vec3) -> Vec3 {
+    d - 2.0 * d.dot(n) * n
+}
+
+/// Pixels of the camera ray that hits the sphere (c, r) before any of `others`.
+fn sphere_mask(t: &Tracer, w: u32, h: u32, c: Vec3, r: f32) -> Vec<(u32, u32, Vec3, Vec3)> {
+    let mut out = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let ray = t.camera_ray(x as f32 + 0.5, y as f32 + 0.5);
+            if let Some(th) = ray_sphere(ray.o, ray.d, c, r) {
+                let p = ray.at(th);
+                out.push((x, y, p, ray.d));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn sky_pixel_at_top_is_blue() {
+    let mut s = crate::scene::new_scene();
+    s.sky.cloud_cover = 0.0;
+    let (w, h) = (48, 32);
+    let t = Tracer::new(&s, (w, h));
+    let c = t.pixel(w / 2, 0, 1);
+    assert!(c[2] > c[0] && c[2] > c[1] * 0.9 && c[2] > 0.1, "{c:?}");
+}
+
+#[test]
+fn chrome_sphere_reflects_ground() {
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 1.0, 5.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        40.0,
+    ));
+    s.sky.sun_azimuth = 0.0; // from behind the camera: the ground the ball sees is lit
+    let green = [0.05, 0.5, 0.05];
+    add(&mut s, Shape::Ground, Transform::default(), matte(green));
+    add(
+        &mut s,
+        Shape::Sphere,
+        place(Vec3::new(0.0, 1.0, 0.0), 1.0),
+        preset("Chrome").unwrap(),
+    );
+    let (w, h) = (48, 32);
+    let t = Tracer::new(&s, (w, h));
+    // The sphere's lower part, just above its bottom edge (centre row 16, radius ≈ 8.8 px).
+    let c = t.pixel(w / 2, 22, 1);
+    // A direct view of the ground, for scale.
+    let g = t.shade(
+        &Ray {
+            o: Vec3::new(0.0, 1.0, 5.0),
+            d: (Vec3::new(2.5, 0.0, 2.0) - Vec3::new(0.0, 1.0, 5.0)).normalize(),
+        },
+        0,
+    );
+    assert!(c[1] > 2.0 * c[0] && c[1] > 2.0 * c[2], "not green: {c:?}");
+    assert!(c[1] > 0.4 * g[1], "too dark: {c:?} vs ground {g:?}");
+}
+
+#[test]
+fn chrome_reflects_other_objects() {
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 1.0, 5.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        40.0,
+    ));
+    add(&mut s, Shape::Ground, Transform::default(), matte(GREY));
+    let centre = Vec3::new(0.0, 1.0, 0.0);
+    add(
+        &mut s,
+        Shape::Sphere,
+        place(centre, 1.0),
+        preset("Chrome").unwrap(),
+    );
+    let cube = add(
+        &mut s,
+        Shape::Cube,
+        place(Vec3::new(2.2, 1.0, 1.2), 0.5),
+        matte(RED),
+    );
+    let (w, h) = (96, 64);
+    let count = |s: &Scene| {
+        let t = Tracer::new(s, (w, h));
+        let mut right = 0;
+        let mut left = 0;
+        for (x, y, _, _) in sphere_mask(&t, w, h, centre, 1.0) {
+            if is_red(t.pixel(x, y, 1)) {
+                if x >= w / 2 {
+                    right += 1;
+                } else {
+                    left += 1;
+                }
+            }
+        }
+        (right, left)
+    };
+    let (right, left) = count(&s);
+    assert!(right >= 5, "red cube not reflected: {right} red pixels");
+    assert_eq!(left, 0, "red on the side away from the cube");
+    s.get_mut(cube).unwrap().visible = false;
+    assert_eq!(count(&s), (0, 0), "hidden cube still reflected");
+}
+
+#[test]
+fn mirrors_reflect_each_other() {
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 1.0, 6.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        45.0,
+    ));
+    add(&mut s, Shape::Ground, Transform::default(), matte(GREY));
+    let a = Vec3::new(-1.1, 1.0, 0.0);
+    let b = Vec3::new(1.1, 1.0, 0.0);
+    let chrome = preset("Chrome").unwrap();
+    add(&mut s, Shape::Sphere, place(a, 1.0), chrome.clone());
+    add(&mut s, Shape::Sphere, place(b, 1.0), chrome);
+    // A red wall behind the camera: out of the picture, but the spheres see it.
+    let red_wall = add(
+        &mut s,
+        Shape::Square,
+        Transform {
+            pos: Vec3::new(0.0, 1.0, 12.0),
+            turn: Vec3::new(90.0, 0.0, 0.0),
+            size: Vec3::new(30.0, 1.0, 30.0),
+        },
+        matte(RED),
+    );
+    // Only the pixels on A are traced, so a fine grid stays cheap.
+    let (w, h) = (320, 240);
+    let t = Tracer::new(&s, (w, h));
+    // Pixels on sphere A whose reflection lands on sphere B: their colour can only
+    // come from B's shading, so red there is the red wall seen in B seen in A.
+    let via_b: Vec<(u32, u32)> = sphere_mask(&t, w, h, a, 1.0)
+        .into_iter()
+        .filter(|&(_, _, p, d)| {
+            let r = reflect(d, (p - a).normalize());
+            ray_sphere(p, r, b, 1.0).is_some()
+        })
+        .map(|(x, y, _, _)| (x, y))
+        .collect();
+    assert!(via_b.len() >= 20, "B barely visible in A: {}", via_b.len());
+    // And some of those show A again inside B (A in B in A).
+    let a_in_b_in_a = sphere_mask(&t, w, h, a, 1.0)
+        .into_iter()
+        .filter(|&(_, _, p, d)| {
+            let r = reflect(d, (p - a).normalize());
+            ray_sphere(p, r, b, 1.0).is_some_and(|tb| {
+                let q = p + r * tb;
+                let r2 = reflect(r, (q - b).normalize());
+                ray_sphere(q, r2, a, 1.0).is_some()
+            })
+        })
+        .count();
+    assert!(a_in_b_in_a >= 4, "A in B in A too small: {a_in_b_in_a}");
+    let red = |t: &Tracer| {
+        via_b
+            .iter()
+            .filter(|&&(x, y)| is_red(t.pixel(x, y, 1)))
+            .count()
+    };
+    let with = red(&t);
+    assert!(
+        with * 4 >= via_b.len(),
+        "red wall not seen in B's reflection inside A: {with} of {}",
+        via_b.len()
+    );
+    s.get_mut(red_wall).unwrap().visible = false;
+    assert_eq!(red(&Tracer::new(&s, (w, h))), 0);
+}
+
+#[test]
+fn water_and_glass_reflect_objects() {
+    // Red sphere above water: its reflection shows in the water below it.
+    let cam = Camera::look_at(Vec3::new(0.0, 0.8, 5.0), Vec3::new(0.0, 0.3, 0.0), 40.0);
+    let ball = Vec3::new(0.0, 1.0, 0.0);
+    let (w, h) = (64, 48);
+
+    let reflected = |s: &Scene, plane_y: f32| -> Vec<(u32, u32)> {
+        let t = Tracer::new(s, (w, h));
+        let mut out = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let ray = t.camera_ray(x as f32 + 0.5, y as f32 + 0.5);
+                if ray.d.y >= 0.0 {
+                    continue;
+                }
+                let tp = (plane_y - ray.o.y) / ray.d.y;
+                if ray_sphere(ray.o, ray.d, ball, 0.6).is_some_and(|ts| ts < tp) {
+                    continue;
+                }
+                let p = ray.at(tp);
+                let r = reflect(ray.d, Vec3::Y);
+                if ray_sphere(p, r, ball, 0.6).is_some() {
+                    out.push((x, y));
+                }
+            }
+        }
+        out
+    };
+    let redness = |s: &Scene, px: &[(u32, u32)]| {
+        let t = Tracer::new(s, (w, h));
+        let reddish = px
+            .iter()
+            .filter(|&&(x, y)| {
+                let c = t.pixel(x, y, 1);
+                c[0] > c[2]
+            })
+            .count();
+        reddish as f32 / px.len() as f32
+    };
+
+    let mut s = empty(cam.clone());
+    add(
+        &mut s,
+        Shape::Water,
+        Transform::default(),
+        preset("Water").unwrap(),
+    );
+    // A low sun from behind the camera lights the ball's underside that the water sees.
+    s.sky.sun_azimuth = 0.0;
+    s.sky.sun_elevation = 20.0;
+    let id = add(&mut s, Shape::Sphere, place(ball, 0.6), matte(RED));
+    let px = reflected(&s, 0.0);
+    assert!(px.len() >= 10, "{}", px.len());
+    let with = redness(&s, &px);
+    assert!(with > 0.6, "water reflection not red: {with}");
+    s.get_mut(id).unwrap().visible = false;
+    let without = redness(&s, &px);
+    assert!(without < 0.1, "red without the sphere: {without}");
+
+    // The same over a glass floor seen at a low angle (Fresnel reflection).
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 0.5, 6.0),
+        Vec3::new(0.0, 0.3, 0.0),
+        40.0,
+    ));
+    add(&mut s, Shape::Ground, Transform::default(), matte(GREY));
+    add(
+        &mut s,
+        Shape::Square,
+        place(Vec3::new(0.0, 0.02, 0.0), 20.0),
+        preset("Glass").unwrap(),
+    );
+    s.sky.sun_azimuth = 0.0;
+    s.sky.sun_elevation = 20.0;
+    let id = add(&mut s, Shape::Sphere, place(ball, 0.6), matte(RED));
+    let px = reflected(&s, 0.02);
+    assert!(px.len() >= 10, "{}", px.len());
+    let with = redness(&s, &px);
+    assert!(with > 0.6, "glass reflection not red: {with}");
+    s.get_mut(id).unwrap().visible = false;
+    assert!(redness(&s, &px) < 0.1);
+}
+
+#[test]
+fn shadow_under_sphere_is_darker() {
+    let cam_pos = Vec3::new(0.0, 2.0, 6.0);
+    let mut s = empty(Camera::look_at(cam_pos, Vec3::ZERO, 45.0));
+    add(&mut s, Shape::Ground, Transform::default(), matte(GREY));
+    let id = add(
+        &mut s,
+        Shape::Sphere,
+        place(Vec3::new(0.0, 1.0, 0.0), 1.0),
+        matte([0.6, 0.6, 0.6]),
+    );
+    let sun = sky::SkyShade::new(&s.sky).sun_dir();
+    // The shadow centre: the sphere centre pushed down along the sun to the ground.
+    let shadow = Vec3::new(0.0, 1.0, 0.0) - sun * (1.0 / sun.y);
+    let lit = shadow + Vec3::new(3.0, 0.0, 0.0) * sun.x.signum() * -1.0 + Vec3::Z;
+    let look = |s: &Scene, p: Vec3| {
+        let t = Tracer::new(s, (64, 48));
+        let c = t.shade(
+            &Ray {
+                o: cam_pos,
+                d: (p - cam_pos).normalize(),
+            },
+            0,
+        );
+        c[0] + c[1] + c[2]
+    };
+    let (sh, li) = (look(&s, shadow), look(&s, lit));
+    assert!(sh < 0.6 * li, "shadow {sh} vs lit {li}");
+    // Glass casts a lighter shadow than an opaque ball.
+    s.get_mut(id).unwrap().material = preset("Glass").unwrap();
+    let glass = look(&s, shadow);
+    assert!(
+        glass > sh * 1.5 && glass < li,
+        "glass {glass}, opaque {sh}, lit {li}"
+    );
+}
+
+#[test]
+fn glass_sphere_flips_background() {
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 40.0));
+    s.sky.sun_azimuth = 0.0; // light the backdrop's front
+    let stand = |x: f32, c: Rgb| {
+        (
+            Transform {
+                pos: Vec3::new(x, 0.0, -4.0),
+                turn: Vec3::new(90.0, 0.0, 0.0),
+                size: Vec3::new(2.5, 1.0, 3.0),
+            },
+            matte(c),
+        )
+    };
+    let (at, m) = stand(-2.5, [0.8, 0.02, 0.02]);
+    add(&mut s, Shape::Square, at, m);
+    let (at, m) = stand(2.5, [0.02, 0.02, 0.8]);
+    add(&mut s, Shape::Square, at, m);
+    add(
+        &mut s,
+        Shape::Sphere,
+        place(Vec3::ZERO, 1.0),
+        preset("Glass").unwrap(),
+    );
+    let (w, h) = (64, 48);
+    let t = Tracer::new(&s, (w, h));
+    let red = |c: Rgb| c[0] > 2.0 * c[2];
+    let blue = |c: Rgb| c[2] > 2.0 * c[0];
+    let row = h / 2;
+    // Outside the sphere: red left, blue right.
+    assert!(red(t.pixel(4, row, 1)), "{:?}", t.pixel(4, row, 1));
+    assert!(blue(t.pixel(w - 5, row, 1)), "{:?}", t.pixel(w - 5, row, 1));
+    // Through it: swapped.
+    let l = t.pixel(w / 2 - 6, row, 1);
+    let r = t.pixel(w / 2 + 5, row, 1);
+    assert!(blue(l), "left of centre through glass: {l:?}");
+    assert!(red(r), "right of centre through glass: {r:?}");
+}
+
+#[test]
+fn nested_glass_terminates() {
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 0.2, 0.0),
+        Vec3::new(1.0, 0.1, -1.0),
+        60.0,
+    ));
+    add(
+        &mut s,
+        Shape::Water,
+        Transform::default(),
+        preset("Water").unwrap(),
+    );
+    let glass = preset("Glass").unwrap();
+    add(&mut s, Shape::Sphere, place(Vec3::ZERO, 2.0), glass.clone());
+    add(&mut s, Shape::Sphere, place(Vec3::ZERO, 1.0), glass.clone());
+    add(
+        &mut s,
+        Shape::Cube,
+        place(Vec3::new(0.3, 0.0, 0.0), 0.5),
+        glass,
+    );
+    let start = Instant::now();
+    let img = image(&s, 48, 32);
+    let took = start.elapsed();
+    assert!(img.iter().all(|c| finite(*c)));
+    assert!(took < Duration::from_secs(2), "took {took:?}");
+}
+
+#[test]
+fn camera_under_ground_is_finite() {
+    let mut s = crate::scene::new_scene();
+    add(
+        &mut s,
+        Shape::Water,
+        place(Vec3::new(0.0, 0.3, 0.0), 1.0),
+        preset("Water").unwrap(),
+    );
+    let sand = preset("Sand").unwrap();
+    for target in [
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 3.0, 0.0),
+        Vec3::new(0.0, -5.0, 0.0),
+    ] {
+        s.camera = Camera::look_at(Vec3::new(0.0, -1.0, 5.0), target, 60.0);
+        let img = image(&s, 48, 32);
+        assert!(
+            img.iter().all(|c| finite(*c)),
+            "non-finite looking at {target}"
+        );
+    }
+    // A level view under the ground sees darkened ground, not black or the sky.
+    let t = Tracer::new(&s, (48, 32));
+    let c = t.shade(
+        &Ray {
+            o: Vec3::new(0.0, -1.0, 5.0),
+            d: Vec3::NEG_Z,
+        },
+        0,
+    );
+    let sum = |c: Rgb| c[0] + c[1] + c[2];
+    assert!(sum(c) > 0.0 && sum(c) < sum(sand.colour), "{c:?}");
+    assert!(c[0] > c[2], "not the ground's colour: {c:?}");
+}
+
+#[test]
+fn fog_pulls_far_ground_to_fog_colour() {
+    let cam = Vec3::new(0.0, 1.5, 0.0);
+    let mut s = empty(Camera::look_at(cam, Vec3::new(0.0, 0.0, -5.0), 45.0));
+    s.sky.fog = 1.0;
+    s.sky.fog_height = 3.0;
+    s.sky.fog_colour = [1.0, 0.0, 1.0];
+    add(&mut s, Shape::Ground, Transform::default(), matte(GREY));
+    let t = Tracer::new(&s, (48, 32));
+    let at = |p: Vec3| {
+        t.shade(
+            &Ray {
+                o: cam,
+                d: (p - cam).normalize(),
+            },
+            0,
+        )
+    };
+    let dist = |c: Rgb| {
+        let f = [1.0, 0.0, 1.0];
+        (0..3).map(|i| (c[i] - f[i]).abs()).sum::<f32>()
+    };
+    let near = dist(at(Vec3::new(0.0, 0.0, -2.0)));
+    let far = dist(at(Vec3::new(0.0, 0.0, -400.0)));
+    assert!(far < 0.1, "far ground {far} from fog");
+    assert!(near > far + 0.3, "near {near}, far {far}");
+}
+
+fn quick(s: &Scene, size: (u32, u32), q: Quality) -> Frame {
+    render(s, size, q, &AtomicBool::new(false), |_| {}).expect("not stopped")
+}
+
+#[test]
+fn same_render_twice_identical() {
+    let s = reference_scene();
+    let a = quick(&s, (64, 36), Quality::Good);
+    let b = quick(&s, (64, 36), Quality::Good);
+    assert!(a.rgba == b.rgba);
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let c = one.install(|| quick(&s, (64, 36), Quality::Good));
+    assert!(a.rgba == c.rgba, "differs with one thread");
+    // Not a blank picture.
+    let distinct: std::collections::HashSet<&[u8]> = a.rgba.chunks(4).collect();
+    assert!(distinct.len() > 50);
+}
+
+#[test]
+fn stop_returns_none_quickly() {
+    let s = reference_scene();
+    let stop = AtomicBool::new(true);
+    let start = Instant::now();
+    assert!(render(&s, (1920, 1080), Quality::Best, &stop, |_| {}).is_none());
+    assert!(start.elapsed() < Duration::from_millis(300));
+
+    let stop = AtomicBool::new(false);
+    let (res, since) = std::thread::scope(|sc| {
+        let stopped_at = sc.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            stop.store(true, Ordering::SeqCst);
+            Instant::now()
+        });
+        let res = render(&s, (1920, 1080), Quality::Best, &stop, |_| {});
+        let end = Instant::now();
+        (res, end - stopped_at.join().unwrap())
+    });
+    assert!(res.is_none());
+    assert!(since < Duration::from_secs(1), "stopped after {since:?}");
+}
+
+#[test]
+fn frames_progress_and_last_is_done() {
+    let s = reference_scene();
+    let (w, h) = (80, 48);
+    let mut frames: Vec<Frame> = Vec::new();
+    let last = render(&s, (w, h), Quality::Good, &AtomicBool::new(false), |f| {
+        frames.push(f.clone())
+    })
+    .unwrap();
+    assert!(frames.len() >= 5);
+    assert!(frames.iter().all(|f| f.passes == 5 && f.w == w && f.h == h));
+    assert!(frames.iter().all(|f| f.rgba.len() == (w * h * 4) as usize));
+    let passes: Vec<u32> = frames.iter().map(|f| f.pass).collect();
+    assert!(passes.windows(2).all(|p| p[0] <= p[1]), "{passes:?}");
+    for p in 1..=5 {
+        assert!(passes.contains(&p), "{passes:?}");
+    }
+    let n = frames.len();
+    assert!(frames[..n - 1].iter().all(|f| !f.done));
+    assert!(frames[n - 1].done && last.done);
+    assert!(frames[n - 1].rgba == last.rgba);
+    assert!(last.rgba.chunks(4).all(|p| p[3] == 255));
+
+    // Pass 1 is ⅛ resolution: each 8×8 block is one colour.
+    let f1 = &frames[0];
+    assert_eq!(f1.pass, 1);
+    let px = |f: &Frame, x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        [f.rgba[i], f.rgba[i + 1], f.rgba[i + 2]]
+    };
+    for by in (0..h).step_by(8) {
+        for bx in (0..w).step_by(8) {
+            let c = px(f1, bx, by);
+            for y in by..(by + 8).min(h) {
+                for x in bx..(bx + 8).min(w) {
+                    assert_eq!(px(f1, x, y), c);
+                }
+            }
+        }
+    }
+    // The final pass refines it.
+    assert!(f1.rgba != last.rgba);
+
+    // Draft stops after the full-resolution single-sample pass.
+    let mut draft = Vec::new();
+    let d = render(&s, (w, h), Quality::Draft, &AtomicBool::new(false), |f| {
+        draft.push((f.pass, f.passes, f.done))
+    })
+    .unwrap();
+    assert_eq!(
+        draft,
+        vec![(1, 4, false), (2, 4, false), (3, 4, false), (4, 4, true)]
+    );
+    assert!(d.done);
+}
+
+#[test]
+fn material_ball_nonuniform() {
+    let side: u32 = 32;
+    let chrome = material_ball(&preset("Chrome").unwrap(), side);
+    assert_eq!(chrome.len(), (side * side * 4) as usize);
+    assert!(chrome.chunks(4).all(|p| p[3] == 255));
+    let distinct: std::collections::HashSet<&[u8]> = chrome.chunks(4).collect();
+    assert!(distinct.len() > 40, "{} colours", distinct.len());
+    let plastic = material_ball(&preset("Plastic").unwrap(), side);
+    let diff: u64 = chrome
+        .iter()
+        .zip(&plastic)
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum();
+    assert!(
+        diff > u64::from(side * side) * 20,
+        "chrome and plastic balls look alike: {diff}"
+    );
+    // The ball sits in the middle: its centre is red for plastic.
+    let i = ((side / 2 * side + side / 2) * 4) as usize;
+    assert!(plastic[i] > 2 * plastic[i + 2], "{:?}", &plastic[i..i + 3]);
+}
+
+#[test]
+#[ignore]
+fn reference_1080p_under_30s() {
+    let s = reference_scene();
+    let start = Instant::now();
+    let f = quick(&s, (1920, 1080), Quality::Good);
+    let took = start.elapsed();
+    eprintln!("reference 1920x1080 Good: {took:?}");
+    assert!(f.done);
+    assert!(took < Duration::from_secs(30), "took {took:?}");
+}
+
+/// Writes the reference scene to `$SAF3D_REF_PNG` (default: temp dir) for a look.
+#[test]
+#[ignore]
+fn write_reference_png() {
+    let path = std::env::var_os("SAF3D_REF_PNG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("saf3d-ref.png"));
+    let (w, h) = (960, 540);
+    let f = quick(&reference_scene(), (w, h), Quality::Good);
+    let file = std::fs::File::create(&path).unwrap();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()
+        .unwrap()
+        .write_image_data(&f.rgba)
+        .unwrap();
+    eprintln!("wrote {}", path.display());
+}
