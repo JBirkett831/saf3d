@@ -837,6 +837,7 @@ fn sky_pill_copy() {
             "Fog height",
             "Clouds",
             "Cloud height",
+            "Cloud scale  1.0",
             "Ambient",
         ],
     );
@@ -850,9 +851,17 @@ fn sky_pill_copy() {
         Control::FogHeight,
         Control::CloudCover,
         Control::CloudHeight,
+        Control::CloudScale,
         Control::Ambient,
     ] {
         assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+    // R76: with every switch on, the pill stays inside the drop.
+    let k = &mut e.scene.as_mut().unwrap().sky;
+    (k.moon, k.stars, k.rainbow, k.clouds3d) = (true, true, true, true);
+    for win in [(800.0, 600.0), (960.0, 680.0), (1200.0, 800.0)] {
+        e.on(Input::Resize(win), None);
+        pills_inside(&build(&e, win), win, "sky");
     }
 }
 
@@ -911,7 +920,7 @@ fn sky_pill_new_rows() {
             "Rainbow strength  0.60",
             "3D clouds",
             "Cloud thickness  30",
-            "Cloud density  0.050",
+            "Cloud density  0.150",
         ],
     );
     let k = &mut e.scene.as_mut().unwrap().sky;

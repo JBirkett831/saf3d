@@ -2,9 +2,10 @@
 
 Saf3D is Safyre's 3D designer. You build a scene from simple shapes, solid
 3D text, logos, pictures, sculpted terrain and imported models, give them
-materials (chrome, glass, water, wood and more), light it, and render it
-into a picture with a ray tracer: real mirror reflections, glass that bends
-light, and sharp or soft shadows. Models can be exported for other 3D apps.
+materials (chrome, glass, water, wood, picture textures, layered patterns,
+smoke and more), light it, and render it into a picture with a ray tracer:
+real mirror reflections, glass that bends light, sharp or soft shadows, and
+3D clouds. Models can be exported for other 3D apps.
 It follows Safyre's drop look: black and white, with glass beads and pills.
 It never uses the network.
 
@@ -26,7 +27,7 @@ Tools are beads down the edge. Hover one to see its name and key:
 | Sky     | K   |
 
 The Add pill has Sphere, Cube, Cylinder, Cone, Torus, Pyramid, Disc, Square,
-Ground, Water, Terrain, Light, Spot light, Square light, Area light, Text,
+Ground, Water, Slab, Clouds, Terrain, Light, Spot light, Square light, Area light, Text,
 Logo…, Picture… and Model…. Right-click an object's bead for Duplicate,
 Group (with two or more selected), Ungroup (on a group), Replicate… and
 Randomize… (all but lights), Rename, Hide/Show, Edit material (not on
@@ -193,6 +194,91 @@ The Sky pill gains these rows:
 - **Rainbow**, with **Rainbow strength**. It shows opposite the sun while
   the sun is between 0° and 42° up, and is stronger in haze or fog.
 
+### Picture textures
+
+The material pill's **Picture…** row opens the Picture pill. **Choose
+picture…** opens a PNG, JPEG or SVG and wraps it around the object. Its
+colors replace the material's color, and its see-through parts are ignored
+(See-through still comes from the material). With a picture set, the pill
+shows its name with **Remove**, then:
+
+- **Mapping:** how the picture wraps the object.
+  - **Flat:** projected straight on from the front, repeating across.
+  - **Box:** each side gets the picture from its own direction. This is
+    the default.
+  - **Cylinder:** wrapped around once, like a label on a can.
+  - **Sphere:** wrapped around once, like a map on a globe.
+- **Picture scale:** how big the picture is on the object.
+
+Choosing another picture keeps the mapping and scale. Terrain bands (Flats,
+Cliffs and Peaks) can each have their own picture. The picture lands on the
+material whose pill you chose it from, even if you've selected something
+else by then. Pictures are kept in Saf3D's own folder like picture objects,
+scaled down to 2048 pixels, and the preview shows them too.
+
+### Layers
+
+The material pill's **Layers…** button (with the count, such as
+`Layers… (2)`) opens the Layers pill. A material can have up to 4 layers,
+each a pattern laid over it. **Add layer** adds one, and each layer has:
+
+- **Pattern:** Checker, Marble, Wood, Stone, Noise, Clouds, Rust, Stripes or
+  Rings.
+- **Changes:** what the pattern changes where it's strong.
+  - **Color:** blends toward the layer's **Color**. A new layer starts at
+    the material's second color.
+  - **Gloss, Mirror or See-through:** raises that property toward full.
+  - **Bump:** adds bumps in the pattern's shape.
+- **Amount:** how strongly it shows (0 to 1).
+- **Layer scale:** the pattern's size.
+
+Each layer's **Remove** takes it away. Layers apply in order, over the
+picture texture if there is one. For example, Marble with gold veins that
+also raise Mirror makes gold-veined marble that shines along its veins. The
+preview tints by Color layers' average color and doesn't show the others.
+
+### Volumes and clouds
+
+The material pill's **Volume…** button opens the Volume pill, on shapes
+that can hold a volume: Sphere, Cube, Cylinder, Cone, Torus, Pyramid, Text,
+Logo, Terrain (its Flats band), Model, Slab and Clouds. Turn **Volume** on
+and the object has no surface any more; it's filled with smoke or fog that
+light passes into. Its rows are:
+
+- **Density:** how thick it is, 0.01 to 10 per unit.
+- **Volume color:** the color it scatters. It starts as the material's
+  color.
+- **Patchiness:** 0 is even, and 1 is wispy and broken up.
+
+The sun and the moon light a volume and cast its shadows. Draft, Good and
+Best take more steps through it each. The preview draws a volume as a
+see-through shape in its color.
+
+**Clouds** in the Add pill puts an endless layer of cloud 20 units above
+where you look. It's 4 units thick (its Size Y) and its material is a white
+`Cloud` volume. Its Patchiness sets how much sky shows: 0 is overcast and
+higher values break it into puffs. Cloud layers fade out with distance, so
+they don't end in a hard line on the horizon.
+
+The Sky pill's **3D clouds** switch draws the sky's own clouds as a real
+layer of cloud instead of a flat picture. They have white tops and gray
+bases, and they cast shadows on the ground. While it's on, the pill shows:
+
+- **Cloud thickness:** 30 to start, from the cloud height upward.
+- **Cloud density:** 0.15 to start. Higher gives darker bases and deeper
+  shadows.
+
+The **Clouds** (cover), **Cloud height** and **Cloud scale** rows work for
+both kinds of sky cloud. 3D clouds make renders slower.
+
+### Slabs
+
+**Slab** in the Add pill is an endless flat layer, 2 units thick (its Size
+Y), whose top is where you put it. It starts as Water, so it shows the
+ground through its depth and bends light like a real body of water. With
+Glass it's a sheet of glass, and with a volume it's a layer of fog. Like
+Ground and Water, it can't be turned. The preview draws it as a big box.
+
 ### Models
 
 Add, then Model…, opens a 3D model:
@@ -217,9 +303,9 @@ with what shows in it, such as one imported model). Pick glTF binary
 (`.glb`, one file, the default) or OBJ (`.obj`, with its `.mtl` and any
 picture PNGs beside it). The shapes, text, logos, pictures and models go
 out with one flat colour, shine and see-through amount per material; a
-terrain goes out as its mesh with its Flats material. Ground, water,
-lights, hidden objects and patterns stay behind. In a `.glb`, groups stay
-groups.
+terrain goes out as its mesh with its Flats material. Ground, water, slabs,
+clouds, lights, hidden objects, patterns, picture textures, layers and
+volumes stay behind. In a `.glb`, groups stay groups.
 
 ### Shortcuts
 
@@ -260,10 +346,12 @@ and sharpens as it goes.
 - Stage 2: text, logos and picture objects, plus OBJ and glTF export.
 - Stage 3: terrain, with brushes, styles, erosion, heightmaps and height
   and slope materials.
-- Stage 4a (this one): groups, multi-select, Replicate, Randomize and
-  Align; spot, square and area lights with gels; render effects; time of
-  day, moon, stars, rainbow and sun glow; OBJ and glTF model import.
-- Stages 4b and 4c: the rest.
+- Stage 4a: groups, multi-select, Replicate, Randomize and Align; spot,
+  square and area lights with gels; render effects; time of day, moon,
+  stars, rainbow and sun glow; OBJ and glTF model import.
+- Stage 4b (this one): picture textures, layered materials, volumes (smoke
+  and fog), cloud layers, 3D sky clouds and slabs.
+- Stage 4c: the rest.
 
 ## Known limits
 
@@ -280,5 +368,10 @@ and sharpens as it goes.
   Saf3D says so and changes nothing.
 - The moon always sits opposite the sun, so a moon and a rainbow never
   show at the same time.
+- The preview shows no sky clouds, flat or 3D. Render to see them.
+- A camera more than 1000 units above a cloud layer or the sky's 3D clouds
+  doesn't see them.
+- Where volumes overlap, each one's smoke is added on top of the other's
+  in turn, rather than mixed into one.
 
 MIT licensed.

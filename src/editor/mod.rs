@@ -318,9 +318,13 @@ pub enum OpenFor {
     Heightmap,
     /// A picture texture for the material the pill edits: kept as a
     /// picture (see [`text_edit::keep_picture`]), then
-    /// [`Editor::set_texture`].
+    /// [`Editor::set_texture_for`] its [`Editor::texture_target`] at the ask.
     Texture,
 }
+
+/// Where a picked texture goes: the scene, the object and the material
+/// of it (see [`Editor::texture_target`]).
+pub type TextureTarget = (Id, u64, MaterialFor);
 
 /// The scene bead's pill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -653,6 +657,8 @@ pub enum Control {
     /// The sky's 3D clouds: their slab's thickness and density.
     CloudThickness,
     CloudDensity,
+    /// The size of the sky's clouds, flat or 3D (R76).
+    CloudScale,
     Moon,
     Stars,
     Rainbow,

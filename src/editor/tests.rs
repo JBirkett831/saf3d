@@ -3814,6 +3814,9 @@ fn sky_switches_and_numbers_are_undoable() {
         (Control::MoonPhase, 0.25, 0.25),
         (Control::StarDensity, 0.75, 0.75),
         (Control::RainbowStrength, 0.3, 0.3),
+        (Control::CloudScale, 0.0, 0.1),
+        (Control::CloudScale, 20.0, 10.0),
+        (Control::CloudScale, 2.5, 2.5),
         (Control::CloudThickness, 0.0, 1.0),
         (Control::CloudThickness, 900.0, 500.0),
         (Control::CloudThickness, 12.0, 12.0),
@@ -3830,6 +3833,7 @@ fn sky_switches_and_numbers_are_undoable() {
         (0.4, 0.25, 0.75, 0.3)
     );
     assert_eq!((k.cloud_thickness, k.cloud_density), (12.0, 0.125));
+    assert_eq!(k.cloud_scale, 2.5, "R76: the 2D layer's and the deck's");
     // Undo steps back through the typed numbers.
     e.undo();
     assert_eq!(scene(&e).sky.cloud_density, 1.0);
@@ -4270,6 +4274,50 @@ fn texture_picker_set_and_remove() {
         (None, None)
     );
     assert_eq!(obj(&e, ter).material.texture, None);
+}
+
+/// A picked texture lands on the material the pill edited when Choose
+/// picture… was pressed, whatever is selected by then; it's dropped if
+/// that object is gone or another scene is open (like R44).
+#[test]
+fn a_texture_lands_where_it_was_picked_for() {
+    let (mut e, _d) = open();
+    let (sph, gr) = (sphere(&e), ground(&e));
+    assert_eq!(e.texture_target(), None, "nothing selected");
+    click(&mut e, Target::ObjectMenu(sph, ObjectAction::EditMaterial));
+    let at = e.texture_target().expect("the sphere's material");
+    assert_eq!(at, (e.id.clone().unwrap(), sph, MaterialFor::Object));
+    // Another object selected meanwhile: still the sphere.
+    click(&mut e, Target::ObjectMenu(gr, ObjectAction::EditMaterial));
+    let steps = e.undo.len();
+    e.set_texture_for(&at, "Bricks.png", "00000000000000aa-1.png".into());
+    assert_eq!(
+        obj(&e, sph).material.texture.as_ref().unwrap().name,
+        "Bricks"
+    );
+    assert_eq!(obj(&e, gr).material.texture, None);
+    assert_eq!(e.undo.len(), steps + 1);
+    // A terrain band: the one open then, not now.
+    let ter = add_terrain(&mut e);
+    press(&mut e, Control::Look(MaterialFor::Cliffs));
+    let band = e.texture_target().unwrap();
+    press(&mut e, Control::Look(MaterialFor::Peaks));
+    e.set_texture_for(&band, "Rock.jpg", "00000000000000cc-1.png".into());
+    let look = &tspec(&e, ter).look;
+    assert_eq!(look.cliffs.texture.as_ref().unwrap().name, "Rock");
+    assert_eq!(look.peaks.texture, None);
+    // The sphere deleted: dropped, no undo step.
+    e.scene.as_mut().unwrap().objects.retain(|o| o.id != sph);
+    let steps = e.undo.len();
+    e.set_texture_for(&at, "Wood.png", "00000000000000bb-1.png".into());
+    assert_eq!(e.undo.len(), steps);
+    // Another scene with the same object ids: dropped.
+    e.close_scene();
+    e.new_scene_here();
+    let sph2 = sphere(&e);
+    assert_eq!(sph2, sph, "the same id");
+    e.set_texture_for(&at, "Wood.png", "00000000000000bb-1.png".into());
+    assert_eq!(obj(&e, sph2).material.texture, None);
 }
 
 // ---- Layers ---------------------------------------------------------------------

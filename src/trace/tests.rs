@@ -2997,8 +2997,10 @@ fn clouds3d_lit_from_sun_side() {
     let ctx = Ctx::new(0, 0, 0, 4);
     let from =
         |t: &Tracer, o: Vec3, d: Vec3| t.through_volumes(&Ray { o, d }, f32::INFINITY, 0, ctx);
-    // The default deck (thin: at most 1.5 deep), then a dense one.
-    for (density, ratio) in [(0.05, 1.03), (0.2, 1.3)] {
+    // A thin deck (at most 1.5 deep) is lit nearly evenly; the default
+    // (R74) has white tops over grey bases; a dense one more so.
+    assert_eq!(Sky::default().cloud_density, 0.15);
+    for (density, ratio) in [(0.05, 1.03), (0.15, 1.25), (0.2, 1.3)] {
         let mut s = deck_scene(0.6);
         s.sky.cloud_density = density;
         let t = Tracer::new(&s, (64, 48));

@@ -64,8 +64,9 @@ fn rainbow_strength() -> f32 {
 fn cloud_thickness() -> f32 {
     30.0
 }
+/// R74: white tops over grey bases; a thinner deck is lit evenly.
 fn cloud_density() -> f32 {
-    0.05
+    0.15
 }
 
 impl Default for Sky {

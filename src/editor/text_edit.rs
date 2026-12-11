@@ -7,7 +7,9 @@ use std::path::Path;
 
 use glam::Vec3;
 
-use super::{Control, Editor, Key, Mods, NAME_MAX, Side, world_bounds};
+use super::{
+    Control, Editor, Key, Mods, NAME_MAX, Side, TextureTarget, terrain_edit, world_bounds,
+};
 use crate::{
     geom::{
         Geom, Picture, geom_of, missing_assets,
@@ -439,15 +441,48 @@ impl Editor {
         self.add_object(kind, matte, Some(stem(name, "Picture")));
     }
 
-    /// Give the material the pill edits (the selected object's, or the
-    /// terrain band it's open for) picture file `name`, already kept as
-    /// picture asset `asset` (the app kept it after
-    /// `Effect::PickOpen(OpenFor::Texture)`), as one undo step. A first
+    /// Where a picture picked now goes: the open scene, the selected
+    /// object and the material the pill edits (its own, or a terrain
+    /// band). None while there's no such material.
+    pub fn texture_target(&self) -> Option<TextureTarget> {
+        self.edited_material()?;
+        Some((self.id.clone()?, self.selected?, self.material_for))
+    }
+
+    /// Give the material the pill edits picture file `name`, already kept
+    /// as picture asset `asset`; see [`Editor::set_texture_for`].
+    pub fn set_texture(&mut self, name: &str, asset: String) {
+        if let Some(at) = self.texture_target() {
+            self.set_texture_for(&at, name, asset);
+        }
+    }
+
+    /// Give material `at` (its [`Editor::texture_target`] when
+    /// `Effect::PickOpen(OpenFor::Texture)` was asked) picture file `name`,
+    /// already kept as picture asset `asset`, as one undo step. Dropped if
+    /// another scene is open or the object is gone (like R44). A first
     /// picture wraps the object Box-wise at scale 1; a new one keeps the
     /// mapping and scale.
-    pub fn set_texture(&mut self, name: &str, asset: String) {
+    pub fn set_texture_for(&mut self, at: &TextureTarget, name: &str, asset: String) {
+        let (scene, id, which) = at;
+        let here = self.id.as_ref() == Some(scene)
+            && self
+                .scene
+                .as_ref()
+                .and_then(|s| s.get(*id))
+                .and_then(|o| terrain_edit::band(o, *which))
+                .is_some();
+        if !here {
+            return;
+        }
         let name = stem(name, "Picture");
-        self.edit_material(|m| {
+        self.edit(|s| {
+            let Some(m) = s
+                .get_mut(*id)
+                .and_then(|o| terrain_edit::band_mut(o, *which))
+            else {
+                return;
+            };
             let (mapping, scale) = m
                 .texture
                 .as_ref()

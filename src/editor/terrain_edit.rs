@@ -79,7 +79,7 @@ pub fn band(o: &Object, which: MaterialFor) -> Option<&Material> {
     })
 }
 
-pub(super) fn band_mut(o: &mut Object, which: MaterialFor) -> Option<&mut Material> {
+pub fn band_mut(o: &mut Object, which: MaterialFor) -> Option<&mut Material> {
     if !o.kind.is_body() {
         return None;
     }

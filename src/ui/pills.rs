@@ -662,6 +662,7 @@ impl B<'_> {
             num(ed, Control::FogHeight, "Fog height", ""),
             num(ed, Control::CloudCover, "Clouds", "%"),
             num(ed, Control::CloudHeight, "Cloud height", ""),
+            num(ed, Control::CloudScale, "Cloud scale", ""),
             num(ed, Control::Ambient, "Ambient", "%"),
         ];
         // The newer rows in a second column, so it fits in the drop.

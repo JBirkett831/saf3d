@@ -23,10 +23,10 @@ use winit::{
 use crate::{
     editor::{
         AddItem, Button, Control, Editor, Effect, ErodeKind, Input, Key, MaterialFor, Mods,
-        ObjectAction, OpenFor, SceneAction, Target, Tool,
+        ObjectAction, OpenFor, SceneAction, Target, TextureTarget, Tool,
         render_job::RenderThread,
         scene_tools::{MAX_COPIES, Replicate},
-        terrain_edit::{CANT_OPEN_HEIGHTMAP, ERODING, MISSING_TERRAIN},
+        terrain_edit::{CANT_OPEN_HEIGHTMAP, ERODING, MISSING_TERRAIN, band_mut},
         text_edit::{
             CANT_OPEN, CANT_OPEN_MODEL, CANT_OPEN_SVG, FILE_MAX, keep_model, keep_picture,
         },
@@ -41,8 +41,9 @@ use crate::{
     },
     render::{Renderer, gpu::Gpu, preview::Preview},
     scene::{
-        Brush, Material, ObjectKind, Pattern, PictureSpec, Quality, Scene, Shape, Style,
-        TerrainSpec, Transform, presets::builtin_presets,
+        Brush, Drive, MAX_LAYERS, Mapping, Material, ObjectKind, Pattern, PictureSpec, Quality,
+        Rgb, Scene, Shape, Style, TerrainSpec, Transform, material::srgb_hex,
+        presets::builtin_presets,
     },
     terrain::{self, erode},
     trace::Frame,
@@ -98,6 +99,13 @@ pub enum Picked {
     /// A heightmap for scene `scene`'s terrain `id`, already decoded,
     /// resampled to its resolution and kept as `asset`.
     Heightmap { scene: Id, id: u64, asset: String },
+    /// A picture file's name, already decoded and kept as `asset`, for
+    /// the material `at` (the one the pill edited when it was asked).
+    Texture {
+        at: TextureTarget,
+        name: String,
+        asset: String,
+    },
     /// A model file's name, already parsed and kept as `asset`, with each
     /// part's name and material.
     Model {
@@ -292,6 +300,10 @@ fn add_picked(ed: &mut Editor, picked: Picked) -> Result<(), String> {
             ed.add_heightmap(&scene, id, asset);
             Ok(())
         }
+        Picked::Texture { at, name, asset } => {
+            ed.set_texture_for(&at, &name, asset);
+            Ok(())
+        }
         Picked::Model { name, asset, parts } => {
             ed.add_model(&name, asset, &parts);
             Ok(())
@@ -347,6 +359,19 @@ fn prepare_heightmap(
     })
 }
 
+/// On the picker's thread: a read picture for material `at`, decoded and
+/// kept, or the picture note.
+fn prepare_texture(
+    at: TextureTarget,
+    file: Option<Result<(String, Vec<u8>), String>>,
+) -> Option<Result<Picked, String>> {
+    let (name, bytes) = match file? {
+        Ok(f) => f,
+        Err(note) => return Some(Err(note)),
+    };
+    Some(keep_picture(&bytes).map(|(asset, _)| Picked::Texture { at, name, asset }))
+}
+
 /// On the picker's thread: make a read file ready to add. A picture is
 /// decoded, kept as an asset and its geometry cached here, so the window
 /// thread doesn't stall on a big photo.
@@ -362,7 +387,7 @@ fn prepare(
         OpenFor::Logo => Ok(Picked::Logo { name, svg: bytes }),
         OpenFor::Heightmap => unreachable!("a heightmap goes to `prepare_heightmap`"),
         OpenFor::Model => unreachable!("a model goes to `prepare_model`"),
-        OpenFor::Texture => unreachable!("a texture has its own arm"),
+        OpenFor::Texture => unreachable!("a texture goes to `prepare_texture`"),
         OpenFor::Picture => keep_picture(&bytes).map(|(asset, aspect)| {
             let spec = PictureSpec {
                 asset: asset.clone(),
@@ -617,8 +642,19 @@ impl App {
                         let _ = proxy.send_event(Msg::Opened(prepare_model(picked)));
                     });
                 }
-                // Not wired up yet: picking a texture comes later.
-                Effect::PickOpen(OpenFor::Texture) => {}
+                Effect::PickOpen(OpenFor::Texture) => {
+                    // For the material the pill edits now.
+                    let Some(at) = self.ed.texture_target() else {
+                        continue;
+                    };
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let kind = OpenFor::Texture;
+                        let picked = portal::open_file("Add a picture texture", &PICTURE_FILTERS);
+                        let file = prepare_texture(at, read_picked(picked, kind, FILE_MAX));
+                        let _ = proxy.send_event(Msg::Opened(file));
+                    });
+                }
                 Effect::PickOpen(kind) => {
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
@@ -1029,6 +1065,20 @@ enum Step {
     Face(f32, Option<f32>),
     /// `model:PATH`: a model from this file, as if picked.
     Model(PathBuf),
+    /// `texture:PATH:MAPPING`: a picture texture from this file for the
+    /// material the pill edits, as if picked, then that Mapping chip
+    /// (flat, box, cylinder or sphere).
+    Texture(PathBuf, Mapping),
+    /// `layer:PATTERN:CHANGES` or `layer:PATTERN:CHANGES:RRGGBB`: Add layer
+    /// on the material the pill edits, then that Pattern and Changes chip
+    /// (color, gloss, mirror, see-through or bump), and its color if given.
+    Layer(Pattern, Drive, Option<Rgb>),
+    /// `volume:D`: the Volume switch on (if off) for the material the pill
+    /// edits, at Density D (0.01–10).
+    Volume(f32),
+    /// `clouds3d:on` (or off): the sky's 3D clouds. (`slab` and `clouds`
+    /// are [`Step::Add`].)
+    Clouds3d(bool),
 }
 
 /// A sky feature a `sky:` step turns on.
@@ -1053,6 +1103,46 @@ const GELS: [Pattern; 10] = [
     Pattern::Stripes,
     Pattern::Rings,
 ];
+
+/// The mappings a `texture:` step names.
+const MAPPINGS: [Mapping; 4] = [
+    Mapping::Flat,
+    Mapping::Box,
+    Mapping::Cylinder,
+    Mapping::Sphere,
+];
+
+/// `PATTERN:CHANGES[:RRGGBB]` of a `layer:` step.
+fn parse_layer(arg: &str) -> Result<Step, String> {
+    let bad = || format!("layer needs PATTERN:CHANGES or PATTERN:CHANGES:RRGGBB, not {arg:?}");
+    let parts: Vec<&str> = arg.split(':').map(str::trim).collect();
+    let (p, d, c) = match parts[..] {
+        [p, d] => (p, d, None),
+        [p, d, c] => (p, d, Some(c)),
+        _ => return Err(bad()),
+    };
+    let pattern = GELS[1..]
+        .iter()
+        .copied()
+        .find(|x| format!("{x:?}").eq_ignore_ascii_case(p))
+        .ok_or_else(bad)?;
+    let drive = match d.to_ascii_lowercase().as_str() {
+        "color" | "colour" => Drive::Colour,
+        "gloss" => Drive::Gloss,
+        "mirror" => Drive::Mirror,
+        "see-through" | "clear" => Drive::Clear,
+        "bump" => Drive::Bump,
+        _ => return Err(bad()),
+    };
+    let colour = match c.map(|c| c.trim_start_matches('#')) {
+        None => None,
+        Some(hex) if hex.len() == 6 => {
+            Some(srgb_hex(u32::from_str_radix(hex, 16).map_err(|_| bad())?))
+        }
+        Some(_) => return Err(bad()),
+    };
+    Ok(Step::Layer(pattern, drive, colour))
+}
 
 /// A `;`-separated demo script.
 fn parse_demo(script: &str) -> Result<Vec<Step>, String> {
@@ -1174,6 +1264,30 @@ fn parse_demo(script: &str) -> Result<Vec<Step>, String> {
                     _ => return Err(bad()),
                 }
             }
+            "texture" => {
+                let bad = || format!("texture needs PATH:MAPPING, not {arg:?}");
+                let (path, m) = arg.rsplit_once(':').ok_or_else(bad)?;
+                let mapping = MAPPINGS
+                    .into_iter()
+                    .find(|x| format!("{x:?}").eq_ignore_ascii_case(m.trim()))
+                    .ok_or_else(bad)?;
+                if path.trim().is_empty() {
+                    return Err(bad());
+                }
+                Step::Texture(PathBuf::from(path.trim()), mapping)
+            }
+            "layer" => parse_layer(arg)?,
+            "volume" => match arg.parse::<f32>() {
+                Ok(d) if (0.01..=10.0).contains(&d) => Step::Volume(d),
+                _ => return Err(format!("volume needs a density 0.01 to 10, not {arg:?}")),
+            },
+            "slab" => Step::Add(AddItem::Shape(Shape::Slab)),
+            "clouds" => Step::Add(AddItem::Shape(Shape::CloudPlane)),
+            "clouds3d" => Step::Clouds3d(match arg {
+                "on" => true,
+                "off" => false,
+                _ => return Err(format!("clouds3d needs on or off, not {arg:?}")),
+            }),
             "export" => Step::Export(PathBuf::from(arg)),
             "logo" => Step::Logo(PathBuf::from(arg)),
             "picture" => Step::Picture(PathBuf::from(arg)),
@@ -1476,6 +1590,61 @@ fn apply(ed: &mut Editor, step: &Step) -> Result<Vec<Effect>, String> {
                 Some(Err(note)) => return Err(note),
                 None => {}
             }
+            Vec::new()
+        }
+        Step::Texture(path, mapping) => {
+            let at = ed.texture_target().ok_or("texture: no material selected")?;
+            let file = read_picked(Ok(Some(path.clone())), OpenFor::Texture, FILE_MAX);
+            match prepare_texture(at, file) {
+                Some(Ok(picked)) => add_picked(ed, picked)?,
+                Some(Err(note)) => return Err(note),
+                None => {}
+            }
+            click(ed, Target::Control(Control::TextureMapping(*mapping)))
+        }
+        Step::Layer(pattern, drive, colour) => {
+            let n = |ed: &Editor| ed.edited_material().map(|m| m.layers.len());
+            let before = n(ed).ok_or("layer: no material selected")?;
+            let mut fx = click(ed, Target::Control(Control::LayerAdd));
+            if n(ed) != Some(before + 1) {
+                return Err(format!("layer: already {MAX_LAYERS} layers"));
+            }
+            fx.extend(click(
+                ed,
+                Target::Control(Control::LayerPattern(before, *pattern)),
+            ));
+            fx.extend(click(
+                ed,
+                Target::Control(Control::LayerDrive(before, *drive)),
+            ));
+            if let Some(c) = colour {
+                let (id, which) = (ed.selected, ed.material_for);
+                let layer = ed
+                    .scene
+                    .as_mut()
+                    .zip(id)
+                    .and_then(|(s, id)| s.get_mut(id))
+                    .and_then(|o| band_mut(o, which))
+                    .and_then(|m| m.layers.get_mut(before));
+                if let Some(l) = layer {
+                    l.colour = *c;
+                }
+            }
+            fx
+        }
+        Step::Volume(density) => {
+            if !ed.volume_editable() {
+                return Err("volume: nothing selected that can hold one".into());
+            }
+            let mut fx = Vec::new();
+            if ed.edited_material().is_some_and(|m| m.volume.is_none()) {
+                fx = click(ed, Target::Control(Control::Volume));
+            }
+            ed.set_number(Control::VolumeDensity, *density);
+            fx
+        }
+        Step::Clouds3d(on) => {
+            ed.scene.as_mut().ok_or("clouds3d: no scene")?.sky.clouds3d = *on;
             Vec::new()
         }
         Step::WaitRender | Step::Orbit(_) | Step::Wait(_) => Vec::new(),
@@ -2358,6 +2527,150 @@ mod tests {
             apply(&mut e, &Step::Model(gone)),
             Err("Saf3D can't open that model.".into())
         );
+    }
+
+    #[test]
+    fn texture_picker_keeps_the_picture_for_its_target() {
+        crate::io::assets::test_dir();
+        let (mut e, _d) = ed();
+        let file = |name: &str, b: &[u8]| Some(Ok((name.to_string(), b.to_vec())));
+        // The sphere's material pill asks for a picture.
+        apply(&mut e, &Step::Select(1)).unwrap();
+        let sphere = e.selected.unwrap();
+        apply(&mut e, &Step::Material).unwrap();
+        let at = e.texture_target().unwrap();
+        // Decoded and kept on the picker's thread, for that target.
+        let png = crate::io::png::encode_png(3, 2, &[200u8; 3 * 2 * 4]);
+        let ready = prepare_texture(at.clone(), file("Bricks.png", &png));
+        let Some(Ok(Picked::Texture {
+            at: got,
+            name,
+            asset,
+        })) = &ready
+        else {
+            panic!("{ready:?}")
+        };
+        assert_eq!((got, name.as_str()), (&at, "Bricks.png"));
+        assert!(crate::io::assets::path(asset).is_some());
+        // The ground is selected by the time it lands: still the sphere's.
+        apply(&mut e, &Step::Select(0)).unwrap();
+        deliver(&mut e, Msg::Opened(ready));
+        let s = e.scene.as_ref().unwrap();
+        let t = s.get(sphere).unwrap().material.texture.clone().unwrap();
+        assert_eq!(t.name, "Bricks");
+        assert_eq!(s.objects[0].material.texture, None);
+        // A bad picture: the picture note. Cancelled: nothing.
+        let bad = prepare_texture(at.clone(), file("x.png", b"nope"));
+        assert_eq!(bad, Some(Err(CANT_OPEN.into())));
+        deliver(&mut e, Msg::Opened(bad));
+        assert_eq!(e.note.as_ref().unwrap().0, CANT_OPEN);
+        assert_eq!(prepare_texture(at.clone(), None), None);
+        // Another scene open when it lands: dropped.
+        e.close_scene();
+        e.new_scene_here();
+        let late = prepare_texture(at, file("Wood.png", &png));
+        deliver(&mut e, Msg::Opened(late));
+        let s = e.scene.as_ref().unwrap();
+        assert!(s.objects.iter().all(|o| o.material.texture.is_none()));
+        assert_eq!(read_picked(Ok(None), OpenFor::Texture, 1), None);
+    }
+
+    #[test]
+    fn demo_stage4b_steps_parse() {
+        assert_eq!(
+            parse_demo(
+                "texture:/p/a:b.png:sphere; layer:marble:color; layer:stripes:see-through; \
+                 layer:wood:mirror:#ffc850; volume:0.5; slab; clouds; clouds3d:on; clouds3d:off"
+            )
+            .unwrap(),
+            vec![
+                Step::Texture(PathBuf::from("/p/a:b.png"), Mapping::Sphere),
+                Step::Layer(Pattern::Marble, Drive::Colour, None),
+                Step::Layer(Pattern::Stripes, Drive::Clear, None),
+                Step::Layer(Pattern::Wood, Drive::Mirror, Some(srgb_hex(0xffc850))),
+                Step::Volume(0.5),
+                Step::Add(AddItem::Shape(Shape::Slab)),
+                Step::Add(AddItem::Shape(Shape::CloudPlane)),
+                Step::Clouds3d(true),
+                Step::Clouds3d(false),
+            ]
+        );
+        for bad in [
+            "texture:",
+            "texture:/p.png",
+            "texture:/p.png:tube",
+            "layer:marble",
+            "layer:none:color",
+            "layer:marble:shine",
+            "layer:marble:color:zz",
+            "layer:marble:color:ffc850:1",
+            "volume:x",
+            "volume:0",
+            "volume:11",
+            "clouds3d:maybe",
+        ] {
+            assert!(parse_demo(bad).is_err(), "{bad} parsed");
+        }
+    }
+
+    #[test]
+    fn demo_stage4b_steps_drive_the_editor() {
+        crate::io::assets::test_dir();
+        let (mut e, d) = ed();
+        let mat = |e: &Editor| {
+            let s = e.scene.as_ref().unwrap();
+            s.get(e.selected.unwrap()).unwrap().material.clone()
+        };
+        // A picture texture on the chrome sphere, sphere-mapped.
+        apply(&mut e, &Step::Select(1)).unwrap();
+        let png = d.path().join("Bricks.png");
+        std::fs::write(&png, crate::io::png::encode_png(2, 2, &[90u8; 16])).unwrap();
+        apply(&mut e, &Step::Texture(png, Mapping::Sphere)).unwrap();
+        let t = mat(&e).texture.unwrap();
+        assert_eq!((t.name.as_str(), t.mapping), ("Bricks", Mapping::Sphere));
+        let gone = d.path().join("gone.png");
+        assert_eq!(
+            apply(&mut e, &Step::Texture(gone, Mapping::Flat)),
+            Err(CANT_OPEN.into())
+        );
+        // Layers, each added last; the colour if given.
+        apply(&mut e, &Step::Layer(Pattern::Marble, Drive::Colour, None)).unwrap();
+        let gold = srgb_hex(0xffc850);
+        let l = Step::Layer(Pattern::Wood, Drive::Mirror, Some(gold));
+        apply(&mut e, &l).unwrap();
+        let ls = mat(&e).layers;
+        assert_eq!(ls.len(), 2);
+        assert_eq!(
+            (ls[0].pattern, ls[0].drives),
+            (Pattern::Marble, Drive::Colour)
+        );
+        assert_eq!(
+            (ls[1].pattern, ls[1].drives),
+            (Pattern::Wood, Drive::Mirror)
+        );
+        assert_eq!(ls[1].colour, gold);
+        apply(&mut e, &l).unwrap();
+        apply(&mut e, &l).unwrap();
+        assert!(apply(&mut e, &l).is_err(), "a fifth layer");
+        // A volume of that density.
+        apply(&mut e, &Step::Volume(0.4)).unwrap();
+        assert_eq!(mat(&e).volume.unwrap().density, 0.4);
+        apply(&mut e, &Step::Volume(2.0)).unwrap();
+        assert_eq!(mat(&e).volume.unwrap().density, 2.0);
+        apply(&mut e, &Step::Select(0)).unwrap();
+        assert!(apply(&mut e, &Step::Volume(1.0)).is_err(), "the ground");
+        // Slab and clouds, and the sky's 3D clouds.
+        for (step, shape) in [("slab", Shape::Slab), ("clouds", Shape::CloudPlane)] {
+            let st = &parse_demo(step).unwrap()[0];
+            apply(&mut e, st).unwrap();
+            let s = e.scene.as_ref().unwrap();
+            let o = s.get(e.selected.unwrap()).unwrap();
+            assert_eq!(o.kind, ObjectKind::Shape(shape));
+        }
+        apply(&mut e, &Step::Clouds3d(true)).unwrap();
+        assert!(e.scene.as_ref().unwrap().sky.clouds3d);
+        apply(&mut e, &Step::Clouds3d(false)).unwrap();
+        assert!(!e.scene.as_ref().unwrap().sky.clouds3d);
     }
 
     #[test]

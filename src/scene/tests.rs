@@ -724,7 +724,7 @@ fn v4_loads_as_v5() {
     assert_eq!(s.version, 5);
     assert!(s.to_json().contains("\"version\": 5"));
     assert!(!s.sky.clouds3d);
-    assert_eq!((s.sky.cloud_thickness, s.sky.cloud_density), (30.0, 0.05));
+    assert_eq!((s.sky.cloud_thickness, s.sky.cloud_density), (30.0, 0.15));
 }
 
 fn rich_material() -> Material {
