@@ -71,6 +71,8 @@ impl Tracer {
                     colour: l.colour.map(|c| c * l.strength),
                     range: l.range.max(1e-3),
                 }),
+                // Text, logos and pictures join the tracer in a later task.
+                _ => continue,
             }
         }
         let planes = (0..objs.len())

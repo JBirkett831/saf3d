@@ -1,0 +1,158 @@
+{
+  "version": 1,
+  "name": "Untitled scene",
+  "objects": [
+    {
+      "id": 1,
+      "name": "Ground",
+      "kind": {
+        "Shape": "Ground"
+      },
+      "at": {
+        "pos": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "turn": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "size": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "material": {
+        "name": "Sand",
+        "colour": [
+          0.6938719,
+          0.5271152,
+          0.25415218
+        ],
+        "colour2": [
+          0.5520115,
+          0.39157256,
+          0.1620294
+        ],
+        "pattern": "Noise",
+        "pattern_scale": 8.0,
+        "gloss": 0.05,
+        "shine": 10.0,
+        "mirror": 0.0,
+        "clear": 0.0,
+        "bend": 1.5,
+        "bump": 0.2,
+        "metal": false
+      },
+      "visible": true
+    },
+    {
+      "id": 2,
+      "name": "Sphere",
+      "kind": {
+        "Shape": "Sphere"
+      },
+      "at": {
+        "pos": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "turn": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "size": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "material": {
+        "name": "Chrome",
+        "colour": [
+          0.90466136,
+          0.90466136,
+          0.92158204
+        ],
+        "colour2": [
+          0.90466136,
+          0.90466136,
+          0.92158204
+        ],
+        "pattern": "None",
+        "pattern_scale": 1.0,
+        "gloss": 1.0,
+        "shine": 400.0,
+        "mirror": 0.9,
+        "clear": 0.0,
+        "bend": 1.5,
+        "bump": 0.0,
+        "metal": true
+      },
+      "visible": true
+    }
+  ],
+  "camera": {
+    "pos": [
+      0.0,
+      2.2,
+      7.0
+    ],
+    "yaw": 0.0,
+    "pitch": -9.727578,
+    "fov": 45.0
+  },
+  "sky": {
+    "sun_azimuth": 135.0,
+    "sun_elevation": 35.0,
+    "sun_colour": [
+      1.0,
+      0.90466136,
+      0.74540436
+    ],
+    "sun_strength": 1.0,
+    "top": [
+      0.028426038,
+      0.15896086,
+      0.6307572
+    ],
+    "horizon": [
+      0.62396044,
+      0.7681513,
+      0.9130987
+    ],
+    "haze": 0.25,
+    "haze_colour": [
+      0.73791057,
+      0.80695236,
+      0.8879232
+    ],
+    "fog": 0.0,
+    "fog_height": 10.0,
+    "fog_colour": [
+      0.73791057,
+      0.80695236,
+      0.8879232
+    ],
+    "cloud_cover": 0.35,
+    "cloud_height": 60.0,
+    "cloud_scale": 1.0,
+    "cloud_colour": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "ambient": 0.25
+  },
+  "render_size": [
+    1920,
+    1080
+  ],
+  "quality": "Good",
+  "next_id": 3
+}

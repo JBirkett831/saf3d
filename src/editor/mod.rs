@@ -872,7 +872,8 @@ impl Editor {
             Tool::Size => gizmo::Mode::Size,
             _ => return None,
         };
-        let only_moves = !matches!(o.kind, ObjectKind::Shape(s) if !is_plane(s));
+        let only_moves = matches!(o.kind, ObjectKind::Light(_))
+            || matches!(o.kind, ObjectKind::Shape(s) if is_plane(s));
         (mode == gizmo::Mode::Move || !only_moves).then_some(mode)
     }
 
@@ -916,6 +917,9 @@ impl Editor {
                     .to_screen(o.at.pos, self.win)
                     .filter(|p| (p.0 - at.0).hypot(p.1 - at.1) <= LIGHT_PICK)
                     .map(|_| (o.at.pos - ray.o).length()),
+                // Text, logos and pictures are pickable once they have
+                // geometry (later tasks).
+                _ => None,
             };
             if let Some(t) = t
                 && best.is_none_or(|(b, _)| t < b)
@@ -988,7 +992,7 @@ impl Editor {
                 }
             }),
             ObjectAction::EditMaterial => {
-                let shape = matches!(o.kind, ObjectKind::Shape(_));
+                let shape = o.kind.is_body();
                 self.selected = Some(id);
                 if !matches!(self.tool, Some(Tool::Select | Tool::Turn | Tool::Size)) {
                     self.set_tool(Some(Tool::Select));
@@ -1011,7 +1015,7 @@ impl Editor {
         let Some(id) = self.selected else { return };
         self.edit(|s| {
             if let Some(o) = s.get_mut(id)
-                && matches!(o.kind, ObjectKind::Shape(_))
+                && o.kind.is_body()
             {
                 f(&mut o.material);
             }
@@ -1056,7 +1060,7 @@ impl Editor {
         let Some(o) = self.selected_object() else {
             return;
         };
-        if name.is_empty() || !matches!(o.kind, ObjectKind::Shape(_)) {
+        if name.is_empty() || !o.kind.is_body() {
             return;
         }
         let m = Material {
@@ -1103,7 +1107,7 @@ impl Editor {
                 ),
                 None => (o.at.pos, PLANE_FRAME),
             },
-            ObjectKind::Light(_) => (o.at.pos, 1.0),
+            _ => (o.at.pos, 1.0),
         };
         let balls: Vec<_> = match self.selected.and_then(|id| s.get(id)) {
             Some(o) => vec![ball(o)],
@@ -1131,7 +1135,7 @@ impl Editor {
     fn linear_of(&self, which: ColourFor) -> Option<Rgb> {
         let s = self.scene.as_ref()?;
         let o = || self.selected_object();
-        let shape = || o().filter(|o| matches!(o.kind, ObjectKind::Shape(_)));
+        let shape = || o().filter(|o| o.kind.is_body());
         Some(match which {
             ColourFor::Surface => shape()?.material.colour,
             ColourFor::Surface2 => shape()?.material.colour2,
@@ -1143,7 +1147,7 @@ impl Editor {
             ColourFor::Clouds => s.sky.cloud_colour,
             ColourFor::Light => match &o()?.kind {
                 ObjectKind::Light(l) => l.colour,
-                ObjectKind::Shape(_) => return None,
+                _ => return None,
             },
         })
     }
@@ -1181,8 +1185,8 @@ impl Editor {
                 .and_then(|id| s.get_mut(id))
                 .and_then(|o| match (&mut o.kind, which) {
                     (ObjectKind::Light(l), ColourFor::Light) => Some(&mut l.colour),
-                    (ObjectKind::Shape(_), ColourFor::Surface) => Some(&mut o.material.colour),
-                    (ObjectKind::Shape(_), ColourFor::Surface2) => Some(&mut o.material.colour2),
+                    (k, ColourFor::Surface) if k.is_body() => Some(&mut o.material.colour),
+                    (k, ColourFor::Surface2) if k.is_body() => Some(&mut o.material.colour2),
                     _ => None,
                 }),
         };

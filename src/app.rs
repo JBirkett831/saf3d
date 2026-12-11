@@ -1026,9 +1026,9 @@ mod tests {
         let added = &s.objects[n..];
         let kinds: std::collections::HashSet<_> = added
             .iter()
-            .map(|o| match o.kind {
+            .map(|o| match &o.kind {
                 ObjectKind::Shape(sh) => format!("{sh:?}"),
-                ObjectKind::Light(_) => "light".into(),
+                _ => "other".into(),
             })
             .collect();
         assert!(kinds.len() >= 6, "{kinds:?}");

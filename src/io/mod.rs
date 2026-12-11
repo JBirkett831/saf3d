@@ -1,6 +1,7 @@
 //! Getting scenes and pictures in and out: kept scenes, the background
 //! saver, PNG files, and the system's file picker.
 
+pub mod assets;
 pub mod png;
 pub mod portal;
 pub mod saver;

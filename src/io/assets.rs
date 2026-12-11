@@ -1,0 +1,185 @@
+//! Pictures and SVGs a scene uses, kept in one folder beside the scenes.
+//! Files are named by content (`<hash>-<length>.<ext>`), written once and
+//! never changed, so scenes only need to remember the name.
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::{Duration, SystemTime},
+};
+
+static DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Sets the asset folder. The first call wins.
+pub fn init(dir: PathBuf) {
+    let _ = DIR.set(dir);
+}
+
+/// The asset folder (the default data folder's `assets` if `init` wasn't called).
+pub fn dir() -> PathBuf {
+    DIR.get_or_init(|| super::Store::default_root().join("assets"))
+        .clone()
+}
+
+/// FNV-1a, 64 bits. Written out so names stay stable across Rust versions.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Keeps `bytes` in the asset folder and returns the file name.
+pub fn put(bytes: &[u8], ext: &str) -> io::Result<String> {
+    if !matches!(ext, "svg" | "png") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad extension"));
+    }
+    let name = format!("{:016x}-{}.{ext}", fnv1a(bytes), bytes.len());
+    let dir = dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(&name);
+    if !path.exists() {
+        super::png::write_atomic(&path, bytes)?;
+    }
+    Ok(name)
+}
+
+/// `<16 hex>-<digits>.svg|png`: no folders, no `..`.
+fn is_asset_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let Some((hash, len)) = stem.split_once('-') else {
+        return false;
+    };
+    matches!(ext, "svg" | "png")
+        && hash.len() == 16
+        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && !len.is_empty()
+        && len.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The file for asset `name`; `None` if it isn't an asset name or is missing.
+pub fn path(name: &str) -> Option<PathBuf> {
+    if !is_asset_name(name) {
+        return None;
+    }
+    let p = dir().join(name);
+    p.is_file().then_some(p)
+}
+
+/// Removes assets older than `older_than` that no kept scene names.
+/// Returns how many it removed.
+pub fn sweep(store_root: &Path, older_than: Duration) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir()) else {
+        return 0;
+    };
+    let scenes: Vec<String> = std::fs::read_dir(store_root.join("scenes"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("scene.json")).ok())
+        .collect();
+    let now = SystemTime::now();
+    let mut removed = 0;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !is_asset_name(&name) {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > older_than));
+        if old
+            && !scenes.iter().any(|s| s.contains(&name))
+            && std::fs::remove_file(e.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// For tests: the asset folder becomes one temp folder, made once and kept.
+#[cfg(test)]
+pub fn test_dir() {
+    static T: OnceLock<PathBuf> = OnceLock::new();
+    let p = T.get_or_init(|| tempfile::tempdir().expect("tempdir").keep());
+    init(p.clone());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name_ok(n: &str) -> bool {
+        let (h, rest) = n.split_once('-').unwrap();
+        let (len, ext) = rest.split_once('.').unwrap();
+        h.len() == 16
+            && h.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && !len.is_empty()
+            && len.bytes().all(|b| b.is_ascii_digit())
+            && ext == "png"
+    }
+
+    #[test]
+    fn put_is_content_addressed() {
+        test_dir();
+        let a = put(b"hello", "png").unwrap();
+        assert_eq!(a, put(b"hello", "png").unwrap());
+        assert!(name_ok(&a), "{a}");
+        assert!(a.contains("-5."));
+        assert_ne!(a, put(b"hellp", "png").unwrap());
+        assert_eq!(std::fs::read(path(&a).unwrap()).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn path_refuses_odd_names() {
+        test_dir();
+        assert_eq!(path("../x.png"), None);
+        assert_eq!(path("a/b.png"), None);
+        assert_eq!(path("zz.png"), None);
+        assert_eq!(path("0000000000000000-1.png"), None, "missing file");
+    }
+
+    fn age(p: &Path, secs: i64) {
+        use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+        let t = Timespec {
+            tv_sec: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                - secs,
+            tv_nsec: 0,
+        };
+        let ts = Timestamps {
+            last_access: t,
+            last_modification: t,
+        };
+        utimensat(CWD, p, &ts, AtFlags::empty()).unwrap();
+    }
+
+    #[test]
+    fn sweep_keeps_referenced_and_young() {
+        test_dir();
+        let day = 86_400;
+        let kept = put(b"referenced asset", "svg").unwrap();
+        let gone = put(b"old unnamed asset", "svg").unwrap();
+        let young = put(b"young unnamed asset", "svg").unwrap();
+        for n in [&kept, &gone] {
+            age(&path(n).unwrap(), 10 * day);
+        }
+        age(&path(&young).unwrap(), day);
+        let root = tempfile::tempdir().unwrap();
+        let sd = root.path().join("scenes/1abc");
+        std::fs::create_dir_all(&sd).unwrap();
+        std::fs::write(sd.join("scene.json"), format!("{{\"asset\": \"{kept}\"}}")).unwrap();
+        let n = sweep(root.path(), Duration::from_secs(7 * 86_400));
+        assert!(n >= 1);
+        assert!(path(&kept).is_some());
+        assert!(path(&young).is_some());
+        assert!(path(&gone).is_none());
+    }
+}

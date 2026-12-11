@@ -14,10 +14,10 @@ fn json_round_trip() {
 #[test]
 fn newer_version_refused() {
     let mut s = new_scene();
-    s.version = 2;
+    s.version = 3;
     assert!(matches!(
         Scene::from_json(&s.to_json()),
-        Err(SceneError::NewerVersion(2))
+        Err(SceneError::NewerVersion(3))
     ));
 }
 
@@ -173,4 +173,120 @@ fn presets_all_named_in_order() {
     assert!(presets::preset("Chrome").unwrap().metal);
     assert!(!presets::preset("Glass").unwrap().metal);
     assert!(presets::preset("nope").is_none());
+}
+
+#[test]
+fn v1_scene_still_loads() {
+    let s = Scene::from_json(include_str!("../../tests/data/v1.json")).unwrap();
+    assert_eq!(s.version, 1);
+    assert_eq!(s.objects.len(), 2);
+    let again = Scene::from_json(&new_scene().to_json()).unwrap();
+    assert_eq!(again.version, 2);
+}
+
+#[test]
+fn v1_scene_is_written_back_as_v2() {
+    let mut s = Scene::from_json(include_str!("../../tests/data/v1.json")).unwrap();
+    s.version = 2;
+    assert!(s.to_json().contains("\"version\": 2"));
+}
+
+#[test]
+fn v3_scene_is_newer() {
+    let json = new_scene()
+        .to_json()
+        .replace("\"version\": 2", "\"version\": 3");
+    assert_eq!(Scene::from_json(&json), Err(SceneError::NewerVersion(3)));
+}
+
+#[test]
+fn text_logo_picture_round_trip() {
+    let mut s = new_scene();
+    let m = presets::preset("Gold").unwrap();
+    let t = TextSpec {
+        text: "Hi\nthere".into(),
+        font: "Inter".into(),
+        italic: true,
+        align: Align::Right,
+        ..TextSpec::default()
+    };
+    let logo = LogoSpec {
+        asset: "0123456789abcdef-10.svg".into(),
+        depth: 0.5,
+        front: Bevel {
+            style: BevelStyle::Chisel,
+            size: 0.1,
+        },
+        back: Bevel {
+            style: BevelStyle::Step,
+            size: 0.02,
+        },
+    };
+    let pic = PictureSpec {
+        asset: "0123456789abcdef-11.png".into(),
+        aspect: 1.5,
+    };
+    for k in [
+        ObjectKind::Text(t),
+        ObjectKind::Logo(logo),
+        ObjectKind::Picture(pic),
+    ] {
+        s.add(k, Transform::default(), m.clone());
+    }
+    assert_eq!(Scene::from_json(&s.to_json()).unwrap(), s);
+    let names: Vec<_> = s.objects.iter().skip(2).map(|o| o.name.as_str()).collect();
+    assert_eq!(names, ["Text", "Logo", "Picture"]);
+}
+
+#[test]
+fn text_defaults() {
+    let t = TextSpec::default();
+    assert_eq!(t.text, "Text");
+    assert_eq!(t.font, "");
+    assert!(t.bold && !t.italic);
+    assert_eq!(t.depth, 0.3);
+    assert_eq!(
+        t.front,
+        Bevel {
+            style: BevelStyle::Round,
+            size: 0.04
+        }
+    );
+    assert_eq!(
+        t.back,
+        Bevel {
+            style: BevelStyle::Flat,
+            size: 0.0
+        }
+    );
+    assert_eq!((t.spacing, t.line_spacing), (0.0, 1.0));
+    assert_eq!(t.align, Align::Center);
+    assert_eq!(
+        BEVEL_STYLES,
+        [
+            BevelStyle::Flat,
+            BevelStyle::Round,
+            BevelStyle::Chisel,
+            BevelStyle::Step
+        ]
+    );
+}
+
+#[test]
+fn is_body_excludes_lights_only() {
+    let light = ObjectKind::Light(PointLight {
+        colour: [1.0; 3],
+        strength: 1.0,
+        range: 1.0,
+    });
+    assert!(!light.is_body());
+    assert!(ObjectKind::Shape(Shape::Ground).is_body());
+    assert!(ObjectKind::Text(TextSpec::default()).is_body());
+    assert!(
+        ObjectKind::Picture(PictureSpec {
+            asset: String::new(),
+            aspect: 1.0
+        })
+        .is_body()
+    );
 }

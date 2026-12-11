@@ -7,7 +7,6 @@ use crate::{
         ColourFor, Control, Editor, NOTE_FOR, ObjectAction, RenameOf, SceneAction, StartAction,
         Target, Tool, numbers,
     },
-    scene::ObjectKind,
     ui::{
         balls::ball_key,
         layout::{BEAD_R, bottom_pill, object_beads, pill_at, scene_bead, tool_beads},
@@ -505,7 +504,7 @@ fn editing(b: &mut B, win: (f32, f32)) {
             alpha: a,
         });
         match &o.kind {
-            ObjectKind::Shape(_) => b.s.items.push(Item::Image {
+            k if k.is_body() => b.s.items.push(Item::Image {
                 x: p.0,
                 y: p.1,
                 w: BEAD_R * 1.7,
@@ -514,7 +513,7 @@ fn editing(b: &mut B, win: (f32, f32)) {
                 round: true,
                 alpha: a,
             }),
-            ObjectKind::Light(_) => b.s.items.push(Item::Icon {
+            _ => b.s.items.push(Item::Icon {
                 x: p.0,
                 y: p.1,
                 size: BEAD_R * 1.15,

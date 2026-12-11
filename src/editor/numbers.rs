@@ -64,13 +64,10 @@ impl Editor {
         let n = spec(c)?;
         let s = self.scene.as_ref()?;
         let o = || self.selected.and_then(|id| s.get(id));
-        let m = || {
-            o().filter(|o| matches!(o.kind, ObjectKind::Shape(_)))
-                .map(|o| &o.material)
-        };
+        let m = || o().filter(|o| o.kind.is_body()).map(|o| &o.material);
         let l = || match &o()?.kind {
             ObjectKind::Light(l) => Some(l),
-            ObjectKind::Shape(_) => None,
+            _ => None,
         };
         let v = match c {
             PosX => o()?.at.pos.x,
@@ -179,7 +176,7 @@ impl Editor {
                             *minor = v;
                         }
                     }
-                    _ if matches!(o.kind, ObjectKind::Shape(_)) => {
+                    _ if o.kind.is_body() => {
                         let m = &mut o.material;
                         match c {
                             Gloss => m.gloss = v,

@@ -20,7 +20,7 @@
 
 use crate::{
     editor::Editor,
-    scene::{Material, ObjectKind, presets},
+    scene::{Material, presets},
     trace::material_ball,
 };
 use std::{
@@ -87,7 +87,7 @@ fn wanted(ed: &Editor) -> Vec<(Option<u64>, Material)> {
     let mut v: Vec<_> = s
         .objects
         .iter()
-        .filter(|o| matches!(o.kind, ObjectKind::Shape(_)))
+        .filter(|o| o.kind.is_body())
         .map(|o| (Some(o.id), o.material.clone()))
         .collect();
     if ed.material_open && ed.tool_open {
@@ -107,7 +107,7 @@ fn previewed(ed: &Editor) -> Option<(u64, &Material)> {
         return None;
     }
     let o = ed.scene.as_ref()?.get(ed.selected?)?;
-    matches!(o.kind, ObjectKind::Shape(_)).then_some((o.id, &o.material))
+    o.kind.is_body().then_some((o.id, &o.material))
 }
 
 enum Done {

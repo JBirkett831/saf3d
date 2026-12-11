@@ -46,7 +46,7 @@ impl B<'_> {
                     .ed
                     .selected
                     .and_then(|id| self.ed.scene.as_ref()?.get(id))
-                    .is_some_and(|o| matches!(o.kind, ObjectKind::Shape(_)));
+                    .is_some_and(|o| o.kind.is_body());
                 if self.ed.material_open && shape {
                     self.material_pill(at);
                 } else {
@@ -79,8 +79,8 @@ impl B<'_> {
             );
             return;
         };
-        let moves_only =
-            !matches!(o.kind, ObjectKind::Shape(s) if !matches!(s, Shape::Ground | Shape::Water));
+        let moves_only = matches!(o.kind, ObjectKind::Light(_))
+            || matches!(o.kind, ObjectKind::Shape(Shape::Ground | Shape::Water));
         let mut rows = vec![
             Row::Line(o.name.clone(), Target::Backing, false),
             Row::Triple(
@@ -102,8 +102,13 @@ impl B<'_> {
             ));
         }
         match &o.kind {
-            ObjectKind::Shape(shape) => {
-                if matches!(shape, Shape::Torus { .. }) {
+            ObjectKind::Light(_) => {
+                rows.push(num(ed, Control::LightStrength, "Strength", ""));
+                rows.push(num(ed, Control::LightRange, "Range", ""));
+                rows.push(Row::Chip("Color".into(), ColourFor::Light));
+            }
+            kind => {
+                if matches!(kind, ObjectKind::Shape(Shape::Torus { .. })) {
                     rows.push(num(ed, Control::TorusMinor, "Thickness", ""));
                 }
                 rows.push(Row::Swatch(
@@ -111,11 +116,6 @@ impl B<'_> {
                     ed.colour_of(ColourFor::Surface).unwrap_or([128; 3]),
                     Target::ObjectMenu(o.id, ObjectAction::EditMaterial),
                 ));
-            }
-            ObjectKind::Light(_) => {
-                rows.push(num(ed, Control::LightStrength, "Strength", ""));
-                rows.push(num(ed, Control::LightRange, "Range", ""));
-                rows.push(Row::Chip("Color".into(), ColourFor::Light));
             }
         }
         let st = self.stack(Place::Beside(at), 270.0, rows);

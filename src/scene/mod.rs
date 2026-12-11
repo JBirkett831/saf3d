@@ -3,12 +3,14 @@
 pub mod material;
 pub mod presets;
 pub mod sky;
+pub mod text;
 
 use glam::{Mat3, Mat4, Vec3};
 pub use material::{Material, Pattern, Rgb};
 use serde::{Deserialize, Serialize};
 pub use sky::Sky;
 use std::fmt;
+pub use text::{Align, BEVEL_STYLES, Bevel, BevelStyle, LogoSpec, PictureSpec, TextSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Shape {
@@ -35,6 +37,16 @@ pub struct PointLight {
 pub enum ObjectKind {
     Shape(Shape),
     Light(PointLight),
+    Text(TextSpec),
+    Logo(LogoSpec),
+    Picture(PictureSpec),
+}
+
+impl ObjectKind {
+    /// Everything but a light has a surface and a material.
+    pub fn is_body(&self) -> bool {
+        !matches!(self, ObjectKind::Light(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -185,6 +197,9 @@ impl Scene {
             ObjectKind::Shape(Shape::Torus { .. }) => "Torus".to_string(),
             ObjectKind::Shape(s) => format!("{s:?}"),
             ObjectKind::Light(_) => "Light".to_string(),
+            ObjectKind::Text(_) => "Text".to_string(),
+            ObjectKind::Logo(_) => "Logo".to_string(),
+            ObjectKind::Picture(_) => "Picture".to_string(),
         };
         self.objects.push(Object {
             id,
@@ -228,7 +243,7 @@ impl Scene {
         let v: serde_json::Value =
             serde_json::from_str(s).map_err(|e| SceneError::Damaged(e.to_string()))?;
         if let Some(ver) = v.get("version").and_then(|x| x.as_u64())
-            && ver > 1
+            && ver > 2
         {
             return Err(SceneError::NewerVersion(ver.min(u64::from(u32::MAX)) as u32));
         }
@@ -242,7 +257,7 @@ impl Scene {
 
 pub fn new_scene() -> Scene {
     let mut s = Scene {
-        version: 1,
+        version: 2,
         name: "Untitled scene".to_string(),
         objects: Vec::new(),
         camera: Camera::look_at(Vec3::new(0.0, 2.2, 7.0), Vec3::new(0.0, 1.0, 0.0), 45.0),
