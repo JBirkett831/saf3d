@@ -37,6 +37,21 @@ pub fn density_at(v: &Volume, p: Vec3) -> f32 {
     d * (1.0 + (f - 1.0) * patch)
 }
 
+/// Clouds scatter light many times over (R70): they add [`CLOUD_OCTAVES`]
+/// sun and moon in-scatter terms, octave k with its shadow's extinction
+/// scaled by `CLOUD_A^k` and its share by `CLOUD_B^k` (each at [`PHASE`]).
+/// Other volumes take 1 octave: single scattering.
+///
+/// R70: the cloud octaves trade strict energy for the classic white-topped
+/// look (sunlit tops near white, bases softly grey). The shares sum to
+/// about 3.7, so thin wisps may scatter more light than they stop; smoke
+/// and fog keep R68's single octave, which never does.
+pub const CLOUD_OCTAVES: u32 = 6;
+/// See [`CLOUD_OCTAVES`].
+pub const CLOUD_A: f32 = 0.5;
+/// See [`CLOUD_OCTAVES`].
+pub const CLOUD_B: f32 = 0.8;
+
 /// A cloud plane's puffs are about this big, in world units.
 pub const CLOUD_PUFF: f32 = 8.0;
 
@@ -95,7 +110,9 @@ pub fn steps(ctx: Ctx) -> u32 {
 /// origin. `density` is per world unit at a world point; `colour` is the
 /// share of the light each bit of it scatters (black only absorbs). The
 /// steps are jittered by one draw from `stream`; each casts a shadow ray to
-/// the sun and the moon.
+/// the sun and the moon. `octaves` above 1 adds multiple scattering, as
+/// clouds do (see [`CLOUD_OCTAVES`]); the transmittance along `ray` is the
+/// same either way.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn march(
     tr: &Tracer,
@@ -107,6 +124,7 @@ pub(super) fn march(
     depth: u32,
     ctx: Ctx,
     stream: u32,
+    octaves: u32,
 ) -> (Rgb, Rgb) {
     let n = steps(ctx);
     let dt = (t1 - t0) / n as f32;
@@ -128,8 +146,20 @@ pub(super) fn march(
         let mut light = amb;
         for (l, c) in sun.into_iter().chain(tr.moon) {
             let t = tr.transmit(&Ray { o: x, d: l }, f32::INFINITY);
-            for k in 0..3 {
-                light[k] += c[k] * t[k] * PHASE;
+            if octaves <= 1 {
+                for k in 0..3 {
+                    light[k] += c[k] * t[k] * PHASE;
+                }
+            } else {
+                // exp(−a^o·τ) is the shadow's transmittance to the a^o.
+                let (mut a, mut b) = (1.0f32, 1.0f32);
+                for _ in 0..octaves {
+                    for k in 0..3 {
+                        light[k] += c[k] * b * t[k].powf(a) * PHASE;
+                    }
+                    a *= CLOUD_A;
+                    b *= CLOUD_B;
+                }
             }
         }
         // Scattered share of what this step stops: colour × (1 − step).
@@ -219,7 +249,13 @@ impl Tracer {
             let Some(v) = &o.vol else { continue };
             let field = |x: Vec3| o.density(v, x);
             let stream = sample::VOLUME.wrapping_add(k as u32);
-            let (t, sc) = march(self, ray, a, b, &field, v.colour, depth, ctx, stream);
+            let octaves = match o.geom {
+                Geom::Prim(Shape::CloudPlane) => CLOUD_OCTAVES,
+                _ => 1,
+            };
+            let (t, sc) = march(
+                self, ray, a, b, &field, v.colour, depth, ctx, stream, octaves,
+            );
             for c in 0..3 {
                 s[c] += through[c] * sc[c];
                 through[c] *= t[c];

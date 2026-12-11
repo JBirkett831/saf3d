@@ -2836,3 +2836,34 @@ fn cloud_plane_scene_speed() {
     eprintln!("reference + cloud plane, 1920x1080 Good: {took:?}");
     assert!(took <= Duration::from_secs(90), "took {took:?}");
 }
+
+/// R70: clouds scatter many times, so a sunlit top reads near white and
+/// the base stays softly grey.
+#[test]
+fn cloud_tops_bright_bases_grey() {
+    let s = cloud_scene(0.0);
+    let t = Tracer::new(&s, (64, 48));
+    let mean = |c: Rgb| sum(c) / 3.0;
+    let (mut top, mut base) = (0.0, 0.0);
+    let n = 100;
+    for i in 0..n {
+        let (x, z) = (2.3 * (i % 10) as f32, 1.7 * (i / 10) as f32);
+        top += mean(t.shade(
+            &Ray {
+                o: Vec3::new(x, 40.0, z),
+                d: Vec3::NEG_Y,
+            },
+            0,
+        ));
+        base += mean(t.shade(
+            &Ray {
+                o: Vec3::new(x, 0.0, z),
+                d: Vec3::Y,
+            },
+            0,
+        ));
+    }
+    let (top, base) = (top / n as f32, base / n as f32);
+    assert!(top >= 0.6, "sunlit top {top}");
+    assert!(base < top, "base {base} vs top {top}");
+}
