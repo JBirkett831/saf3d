@@ -2907,6 +2907,55 @@ fn cloud_deck_fades_to_the_horizon() {
     assert!(step < 0.3 * clear, "step {step} against sky {clear}");
 }
 
+/// Object volumes sit in the sky's haze and fog as surfaces do: a cloud
+/// plane about 400 units off fades toward the haze colour, as the deck
+/// does, and a cloud inside ground fog toward the fog's. Neither changes
+/// what the cloud lets through.
+#[test]
+fn object_volumes_hazed_and_fogged() {
+    let ctx = Ctx::new(0, 0, 0, 4);
+    // Low over the ground, up into the layer (20..24) from about 380 on.
+    let ray = Ray {
+        o: Vec3::new(0.0, 1.0, 0.0),
+        d: Vec3::new(400.0, 20.0, 0.0).normalize(),
+    };
+    let look = |f: &dyn Fn(&mut Scene)| {
+        let mut s = cloud_scene(0.0);
+        f(&mut s);
+        let t = Tracer::new(&s, (64, 48));
+        let (through, sc) = t.through_volumes(&ray, f32::INFINITY, 0, ctx);
+        (through, sc, t.sky.haze_colour())
+    };
+    let (through, plain, _) = look(&|_| {});
+    assert!(through[0] < 0.5, "the ray meets the cloud: {through:?}");
+    assert!(sum(plain) > 0.1, "{plain:?}");
+    // Haze: the cloud's light tends to the haze colour times what it stops.
+    let (t_h, hazed, hc) = look(&|s| s.sky.haze = 0.5);
+    assert_eq!(t_h, through);
+    assert!(hazed != plain);
+    let off = |c: Rgb| {
+        (0..3)
+            .map(|k| (c[k] - hc[k] * (1.0 - through[k])).abs())
+            .sum::<f32>()
+    };
+    assert!(
+        off(hazed) < 0.5 * off(plain),
+        "hazed {hazed:?} vs plain {plain:?} (haze {hc:?})"
+    );
+    // Fog: a red fog over everything reddens the cloud.
+    let (t_f, fogged, _) = look(&|s| {
+        s.sky.fog = 0.5;
+        s.sky.fog_height = 40.0;
+        s.sky.fog_colour = [0.9, 0.1, 0.1];
+    });
+    assert_eq!(t_f, through);
+    let red = |c: Rgb| c[0] / sum(c);
+    assert!(
+        red(fogged) > red(plain) + 0.1,
+        "fogged {fogged:?} vs plain {plain:?}"
+    );
+}
+
 // ---- Sky 3D clouds ---------------------------------------------------------------
 
 /// An empty scene with the sky's 3D clouds on at `cover`: the sun at 60°,

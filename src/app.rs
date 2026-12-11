@@ -369,7 +369,11 @@ fn prepare_texture(
         Ok(f) => f,
         Err(note) => return Some(Err(note)),
     };
-    Some(keep_picture(&bytes).map(|(asset, _)| Picked::Texture { at, name, asset }))
+    Some(keep_picture(&bytes).map(|(asset, _)| {
+        // Decoded into the cache here, not on the window thread's first frame.
+        let _ = crate::geom::texture_of(&asset);
+        Picked::Texture { at, name, asset }
+    }))
 }
 
 /// On the picker's thread: make a read file ready to add. A picture is
@@ -2527,6 +2531,28 @@ mod tests {
             apply(&mut e, &Step::Model(gone)),
             Err("Saf3D can't open that model.".into())
         );
+    }
+
+    /// M1: the picker's thread decodes the texture into the cache, so the
+    /// preview's first frame doesn't decode it on the window thread.
+    #[test]
+    fn texture_picker_warms_the_texture_cache() {
+        crate::io::assets::test_dir();
+        let (mut e, _d) = ed();
+        apply(&mut e, &Step::Select(1)).unwrap();
+        apply(&mut e, &Step::Material).unwrap();
+        let at = e.texture_target().unwrap();
+        // Its own pixels, so its own asset.
+        let px: Vec<u8> = (0..5 * 3 * 4).map(|i| (i * 7 + 13) as u8).collect();
+        let png = crate::io::png::encode_png(5, 3, &px);
+        let ready = prepare_texture(at, Some(Ok(("Warm.png".into(), png))));
+        let Some(Ok(Picked::Texture { asset, .. })) = &ready else {
+            panic!("{ready:?}")
+        };
+        // Gone from disk, it is still there: decoded already.
+        std::fs::remove_file(crate::io::assets::path(asset).unwrap()).unwrap();
+        let pic = crate::geom::texture_of(asset).expect("decoded on the picker's thread");
+        assert_eq!((pic.w, pic.h), (5, 3));
     }
 
     #[test]

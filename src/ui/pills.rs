@@ -794,11 +794,11 @@ impl B<'_> {
         };
         let m: &Material = m;
         match ed.material_sub {
-            Some(MaterialSub::Picture) => {
+            Some(MaterialSub::Picture) if ed.picture_editable() => {
                 self.stack(Place::Beside(at), 260.0, picture_rows(ed, m));
                 return;
             }
-            Some(MaterialSub::Layers) => {
+            Some(MaterialSub::Layers) if ed.layers_editable() => {
                 // Two layers a column, so four stay inside the drop.
                 let mut first = layer_rows(m);
                 let second = first.split_off(first.len().min(2));
@@ -827,8 +827,8 @@ impl B<'_> {
                 self.wheel_for(&st);
                 return;
             }
-            // (A Volume pill left open for something that can't hold
-            // one shows the material pill.)
+            // (A Picture, Layers or Volume pill left open where it's
+            // hidden shows the material pill.)
             _ => {}
         }
         let mut all = presets::builtin_presets();
@@ -973,15 +973,20 @@ impl B<'_> {
             if let Control::Sub(_) = control {
                 // Shares of the row by text width (Inter at 11.5 px:
                 // 51, 68 and 54 px), so each keeps about 4 px a side.
-                // Volume… only for what can hold a volume (R67).
-                let mut subs = vec![
-                    (MaterialSub::Picture, label.to_string(), 30.0),
-                    (
+                // Volume… only for what can hold a volume (R67); Picture…
+                // and Layers… only where there's a surface for them, and
+                // Picture… not on a Picture object (M2).
+                let mut subs = Vec::new();
+                if ed.picture_editable() {
+                    subs.push((MaterialSub::Picture, label.to_string(), 30.0));
+                }
+                if ed.layers_editable() {
+                    subs.push((
                         MaterialSub::Layers,
                         format!("Layers… ({})", m.layers.len()),
                         38.0,
-                    ),
-                ];
+                    ));
+                }
                 if ed.volume_editable() {
                     subs.push((MaterialSub::Volume, "Volume…".to_string(), 32.0));
                 }

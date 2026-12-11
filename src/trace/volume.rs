@@ -334,9 +334,11 @@ impl Tracer {
                         Geom::Prim(Shape::CloudPlane) => CLOUD_OCTAVES,
                         _ => 1,
                     };
-                    march(
+                    let (t, sc) = march(
                         self, ray, a, b, &field, v.colour, depth, ctx, stream, octaves,
-                    )
+                    );
+                    // In the haze and fog out to where the ray enters it.
+                    (t, self.hazed(sc, t[0], ray, a))
                 }
                 (None, Some(d)) => {
                     let field = |x: Vec3| d.density(ray, x);
@@ -352,7 +354,10 @@ impl Tracer {
                         sample::DECK,
                         CLOUD_OCTAVES,
                     );
-                    (t, self.hazed(sc, t[0], ray, a, t_end))
+                    // Against the sky, the sky's own haze (as the flat
+                    // layer); in front of a surface, that out to `a`.
+                    let at = if t_end.is_finite() { a } else { f32::INFINITY };
+                    (t, self.hazed(sc, t[0], ray, at))
                 }
                 (None, None) => continue,
             };
@@ -367,14 +372,12 @@ impl Tracer {
         (through, s)
     }
 
-    /// The deck's scattered light `sc` (letting `through` of what's behind
-    /// pass) seen through the haze and fog in front of it, as the flat
-    /// layer was: composited before the atmosphere, so that with what's
-    /// behind (already hazed) it comes to `atmosphere(through × behind +
-    /// sc)`. Seen against the sky (`t_end` infinite) the sky's haze is used;
-    /// in front of a surface, that out to where the ray enters it (`a`).
-    fn hazed(&self, sc: Rgb, through: f32, ray: &Ray, a: f32, t_end: f32) -> Rgb {
-        let at = if t_end.is_finite() { a } else { f32::INFINITY };
+    /// A volume's scattered light `sc` (letting `through` of what's behind
+    /// pass) seen through the haze and fog out to `at` along `ray`, as the
+    /// flat cloud layer was: composited before the atmosphere, so that with
+    /// what's behind (already hazed) it comes to `atmosphere(through ×
+    /// behind + sc)`. With no haze or fog it is `sc` exactly.
+    fn hazed(&self, sc: Rgb, through: f32, ray: &Ray, at: f32) -> Rgb {
         // The atmosphere is c ↦ A·c + B: B lights the cloud's share.
         let b = self.sky.atmosphere([0.0; 3], ray, at);
         let one = self.sky.atmosphere([1.0; 3], ray, at);

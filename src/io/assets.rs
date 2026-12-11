@@ -93,27 +93,34 @@ pub fn path(name: &str) -> Option<PathBuf> {
 }
 
 /// The text of every scene folder's scene.json, including `.old` and
-/// `.tmp.*` folders mid-save. `None` if any can't be read (or isn't there
-/// yet): that scene might name any asset.
+/// `.tmp.*` folders mid-save, plus `presets.json`. `None` if any can't be
+/// read (or a scene's isn't there yet): it might name any asset.
 fn scene_texts(store_root: &Path) -> Option<Vec<String>> {
-    let rd = match std::fs::read_dir(store_root.join("scenes")) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
-        Err(_) => return None,
-    };
     let mut texts = Vec::new();
-    for e in rd {
-        let e = e.ok()?;
-        if e.file_type().ok()?.is_dir() {
-            texts.push(std::fs::read_to_string(e.path().join("scene.json")).ok()?);
+    match std::fs::read_dir(store_root.join("scenes")) {
+        Ok(rd) => {
+            for e in rd {
+                let e = e.ok()?;
+                if e.file_type().ok()?.is_dir() {
+                    texts.push(std::fs::read_to_string(e.path().join("scene.json")).ok()?);
+                }
+            }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    // User presets keep whole materials, textures included (R78).
+    match std::fs::read_to_string(store_root.join("presets.json")) {
+        Ok(t) => texts.push(t),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return None,
     }
     Some(texts)
 }
 
-/// Removes assets older than `older_than` that no kept scene names.
-/// Returns how many it removed. If any scene can't be read, it removes
-/// nothing.
+/// Removes assets older than `older_than` that no kept scene or user
+/// preset names. Returns how many it removed. If any scene or the presets
+/// can't be read, it removes nothing.
 pub fn sweep(store_root: &Path, older_than: Duration) -> usize {
     let Ok(rd) = std::fs::read_dir(dir()) else {
         return 0;
@@ -292,6 +299,33 @@ mod tests {
             assert_eq!(sweep(root.path(), week), 0, "{sub}");
             assert!(path(&a).is_some(), "{sub}: kept");
         }
+    }
+
+    /// A texture kept only in a user preset (R78) survives the sweep, and
+    /// a presets.json that can't be read keeps everything.
+    #[test]
+    fn sweep_keeps_preset_textures() {
+        test_dir();
+        let _one = SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
+        let week = Duration::from_secs(7 * 86_400);
+        let a = put(b"texture kept in a preset", "png").unwrap();
+        age(&path(&a).unwrap(), 10 * 86_400);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("presets.json"),
+            format!("[{{\"texture\": {{\"asset\": \"{a}\"}}}}]"),
+        )
+        .unwrap();
+        sweep(root.path(), week);
+        assert!(path(&a).is_some(), "named by a preset: kept");
+
+        let b = put(b"texture beside an unreadable preset file", "png").unwrap();
+        age(&path(&b).unwrap(), 10 * 86_400);
+        let root = tempfile::tempdir().unwrap();
+        // A folder where presets.json should be: reading it fails.
+        std::fs::create_dir_all(root.path().join("presets.json")).unwrap();
+        assert_eq!(sweep(root.path(), week), 0);
+        assert!(path(&b).is_some(), "presets unreadable: kept");
     }
 
     /// Tests never see the real data folder, even without `test_dir`.

@@ -4549,6 +4549,100 @@ fn volume_controls_need_a_closed_shape() {
     assert_eq!(e.material_sub, Some(MaterialSub::Volume));
 }
 
+/// Where Picture… and Layers… aren't shown (M2), their controls do
+/// nothing: a Picture object shows its own picture, and a volume-filled
+/// shape or a cloud plane has no surface.
+#[test]
+fn picture_and_layers_need_a_surface() {
+    let (mut e, _d) = open();
+    let add = |e: &mut Editor, kind, m: Material| {
+        e.scene.as_mut().unwrap().add(kind, Default::default(), m)
+    };
+    let pic = add(
+        &mut e,
+        ObjectKind::Picture(PictureSpec {
+            asset: "0000000000000000-1.png".into(),
+            aspect: 1.0,
+        }),
+        Material::default(),
+    );
+    let smoke = Material {
+        volume: Some(Volume {
+            density: 1.0,
+            colour: [0.5; 3],
+            patchiness: 0.5,
+        }),
+        texture: Some(crate::scene::material::Texture {
+            asset: "00000000000000aa-1.png".into(),
+            name: "Bricks".into(),
+            mapping: Mapping::Box,
+            scale: 1.0,
+        }),
+        layers: vec![Layer {
+            pattern: Pattern::Noise,
+            drives: Drive::Colour,
+            amount: 1.0,
+            scale: 1.0,
+            colour: [1.0; 3],
+        }],
+        ..Material::default()
+    };
+    let ball = add(&mut e, ObjectKind::Shape(Shape::Sphere), smoke.clone());
+    let clouds = add(&mut e, ObjectKind::Shape(Shape::CloudPlane), smoke);
+    let try_all = |e: &mut Editor, id| {
+        e.selected = Some(id);
+        e.material_open = true;
+        e.material_sub = None;
+        let steps = e.undo.len();
+        let before = obj(e, id).material.clone();
+        press(e, Control::Sub(MaterialSub::Picture));
+        let picture = e.material_sub == Some(MaterialSub::Picture);
+        e.material_sub = None;
+        let asked = !press(e, Control::TexturePick).is_empty();
+        press(e, Control::Sub(MaterialSub::Layers));
+        let layers = e.material_sub == Some(MaterialSub::Layers);
+        e.material_sub = None;
+        (picture, asked, layers, steps, before)
+    };
+    // A Picture object: Layers… only.
+    let (picture, asked, layers, ..) = try_all(&mut e, pic);
+    assert!(!picture && !asked && layers);
+    // A smoke ball and a cloud plane: neither, and their texture and
+    // layer controls change nothing.
+    for id in [ball, clouds] {
+        let (picture, asked, layers, steps, before) = try_all(&mut e, id);
+        assert!(!picture && !asked && !layers, "{id}");
+        for c in [
+            Control::TextureRemove,
+            Control::TextureMapping(Mapping::Sphere),
+            Control::LayerAdd,
+            Control::LayerRemove(0),
+            Control::LayerPattern(0, Pattern::Checker),
+            Control::LayerDrive(0, Drive::Bump),
+        ] {
+            press(&mut e, c);
+        }
+        for c in [
+            Control::TextureScale,
+            Control::LayerAmount(0),
+            Control::LayerScale(0),
+        ] {
+            assert_eq!(e.number(c), None, "{c:?}");
+            e.set_number(c, 0.5);
+        }
+        assert_eq!(e.colour_of(ColourFor::Layer(0)), None);
+        assert_eq!(obj(&e, id).material, before, "{id}");
+        assert_eq!(e.undo.len(), steps, "{id}");
+    }
+    // The ball without its volume has a surface again.
+    e.selected = Some(ball);
+    press(&mut e, Control::Sub(MaterialSub::Volume));
+    press(&mut e, Control::Volume);
+    assert!(obj(&e, ball).material.volume.is_none());
+    let (picture, asked, layers, ..) = try_all(&mut e, ball);
+    assert!(picture && asked && layers);
+}
+
 #[test]
 fn slab_and_clouds_add_and_move_only() {
     let (mut e, _d) = open();

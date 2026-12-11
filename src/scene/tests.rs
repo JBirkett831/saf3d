@@ -778,12 +778,10 @@ fn material_new_fields_round_trip() {
     s.sky.cloud_density = 0.2;
     assert_eq!(Scene::from_json(&s.to_json()).unwrap(), s);
     // An old material has none of the new fields.
-    let m: Material = serde_json::from_str(
-        &serde_json::to_string(&Material::default())
-            .unwrap()
-            .replace(",\"texture\":null,\"layers\":[],\"volume\":null", ""),
-    )
-    .unwrap();
+    let new = serde_json::to_string(&Material::default()).unwrap();
+    let old = new.replace(",\"texture\":null,\"layers\":[],\"volume\":null", "");
+    assert_ne!(old, new, "the new fields were stripped");
+    let m: Material = serde_json::from_str(&old).unwrap();
     assert_eq!(m, Material::default());
 }
 

@@ -41,8 +41,8 @@ fn main() {
             None => fail("unknown option"),
         }
     }
-    // Pictures and SVGs live beside the scenes. Old ones no kept scene
-    // names are cleared out in the background.
+    // Pictures and SVGs live beside the scenes. Old ones no kept scene or
+    // user preset names are cleared out in the background.
     let root = Store::default_root();
     assets::init(root.join("assets"));
     std::thread::spawn(move || {

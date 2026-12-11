@@ -1663,6 +1663,32 @@ impl Editor {
         }
     }
 
+    /// The selected object is all volume, with no surface for a picture
+    /// or layers: a cloud plane, or what its material's volume fills.
+    fn surfaceless(&self) -> bool {
+        let Some(o) = self.selected_object() else {
+            return false;
+        };
+        matches!(o.kind, ObjectKind::Shape(Shape::CloudPlane))
+            || (self.volume_editable()
+                && self.edited_material().is_some_and(|m| m.volume.is_some()))
+    }
+
+    /// Picture… is offered (M2): the material has a surface to show it on,
+    /// and isn't a Picture object's (that shows its own picture).
+    pub fn picture_editable(&self) -> bool {
+        self.layers_editable()
+            && !matches!(
+                self.selected_object().map(|o| &o.kind),
+                Some(ObjectKind::Picture(_))
+            )
+    }
+
+    /// Layers… is offered (M2): the material has a surface to layer.
+    pub fn layers_editable(&self) -> bool {
+        self.edited_material().is_some() && !self.surfaceless()
+    }
+
     /// Built-in presets, then the owner's.
     fn preset_at(&self, i: usize) -> Option<Material> {
         let built = presets::builtin_presets();
@@ -1810,7 +1836,10 @@ impl Editor {
                 ObjectKind::Light(l) => l.colour,
                 _ => return None,
             },
-            ColourFor::Layer(i) => self.edited_material()?.layers.get(i)?.colour,
+            ColourFor::Layer(i) if self.layers_editable() => {
+                self.edited_material()?.layers.get(i)?.colour
+            }
+            ColourFor::Layer(_) => return None,
             ColourFor::Volume => self.edited_material()?.volume.as_ref()?.colour,
         })
     }
@@ -1974,19 +2003,24 @@ impl Editor {
             }
             Control::Pattern(p) => self.edit_material(|m| m.pattern = p),
             Control::Sub(sub) => {
-                if self.edited_material().is_some()
-                    && (sub != MaterialSub::Volume || self.volume_editable())
-                {
+                let shown = match sub {
+                    MaterialSub::Picture => self.picture_editable(),
+                    MaterialSub::Layers => self.layers_editable(),
+                    MaterialSub::Volume => self.volume_editable(),
+                };
+                if self.edited_material().is_some() && shown {
                     self.material_sub = Some(sub);
                     self.picker = None;
                 }
             }
             Control::TexturePick => {
-                if self.edited_material().is_some() {
+                if self.picture_editable() {
                     self.out.push(Effect::PickOpen(OpenFor::Texture));
                 }
             }
-            Control::TextureRemove => self.edit_material(|m| m.texture = None),
+            Control::TextureRemove if self.picture_editable() => {
+                self.edit_material(|m| m.texture = None)
+            }
             Control::Volume if self.volume_editable() => {
                 // Off takes the volume, and its wheel, away; on starts a
                 // smoke of the material's colour.
@@ -2007,12 +2041,18 @@ impl Editor {
             Control::LayerAdd
             | Control::LayerRemove(_)
             | Control::LayerPattern(..)
-            | Control::LayerDrive(..) => self.layer_control(c),
-            Control::TextureMapping(mapping) => self.edit_material(|m| {
-                if let Some(t) = &mut m.texture {
-                    t.mapping = mapping;
-                }
-            }),
+            | Control::LayerDrive(..)
+                if self.layers_editable() =>
+            {
+                self.layer_control(c)
+            }
+            Control::TextureMapping(mapping) if self.picture_editable() => {
+                self.edit_material(|m| {
+                    if let Some(t) = &mut m.texture {
+                        t.mapping = mapping;
+                    }
+                })
+            }
             Control::Gel(p) => self.edit_lamp(|l| {
                 l.gel = (p != Pattern::None).then(|| Gel {
                     pattern: p,

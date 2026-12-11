@@ -185,9 +185,10 @@ impl Editor {
             },
             GelScale => l()?.gel.as_ref()?.scale,
             ReflectionBlur => m()?.blur,
-            TextureScale => m()?.texture.as_ref()?.scale,
-            LayerAmount(i) => m()?.layers.get(i)?.amount,
-            LayerScale(i) => m()?.layers.get(i)?.scale,
+            // Not where Picture… and Layers… are hidden (M2).
+            TextureScale if self.picture_editable() => m()?.texture.as_ref()?.scale,
+            LayerAmount(i) if self.layers_editable() => m()?.layers.get(i)?.amount,
+            LayerScale(i) if self.layers_editable() => m()?.layers.get(i)?.scale,
             VolumeDensity => m()?.volume.as_ref()?.density,
             Patchiness => m()?.volume.as_ref()?.patchiness,
             SunSize => s.effects.sun_size,

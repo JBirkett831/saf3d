@@ -2493,10 +2493,6 @@ fn volume_cell_only_for_closed_shapes() {
         ObjectKind::Shape(Shape::Disc),
         ObjectKind::Shape(Shape::Ground),
         ObjectKind::Shape(Shape::Water),
-        ObjectKind::Picture(PictureSpec {
-            asset: "0000000000000000-1.png".into(),
-            aspect: 1.0,
-        }),
     ] {
         ids.push(
             e.scene
@@ -2550,6 +2546,75 @@ fn volume_cell_only_for_closed_shapes() {
     assert!(shown && cells.len() == 3);
     let id = sphere(&e);
     assert!(show(&mut e, id, Tool::Select, MaterialFor::Object).0);
+}
+
+/// Picture… shows only where a picture can show: not on a Picture object
+/// (its own picture) nor on what has no surface, a volume-filled shape or
+/// a cloud plane, where Layers… goes too (M2). What's left shares the row.
+#[test]
+fn picture_and_layers_cells_only_with_a_surface() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Select));
+    let smoke = Material {
+        volume: Some(crate::scene::Volume {
+            density: 1.0,
+            colour: [0.5; 3],
+            patchiness: 0.5,
+        }),
+        ..Material::default()
+    };
+    let mut add = |kind, m: Material| e.scene.as_mut().unwrap().add(kind, Default::default(), m);
+    let pic = add(
+        ObjectKind::Picture(PictureSpec {
+            asset: "0000000000000000-1.png".into(),
+            aspect: 1.0,
+        }),
+        Material::default(),
+    );
+    let ball = add(ObjectKind::Shape(Shape::Sphere), smoke.clone());
+    let clouds = add(ObjectKind::Shape(Shape::CloudPlane), smoke);
+    let bare_clouds = add(ObjectKind::Shape(Shape::CloudPlane), Material::default());
+    let plain = add(ObjectKind::Shape(Shape::Sphere), Material::default());
+    let cells = |e: &mut Editor, id| {
+        e.selected = Some(id);
+        e.material_open = true;
+        e.material_sub = None;
+        let s = build(e, WIN);
+        s.targets
+            .iter()
+            .filter_map(|(a, t)| match (a, t) {
+                (Area::Rect { w, .. }, Target::Control(Control::Sub(sub))) => Some((*sub, *w)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let subs = |c: &[(MaterialSub, f32)]| c.iter().map(|c| c.0).collect::<Vec<_>>();
+    let full = |c: &[(MaterialSub, f32)]| (c.iter().map(|c| c.1).sum::<f32>() - 200.0).abs() < 1e-3;
+    let c = cells(&mut e, pic);
+    assert_eq!(subs(&c), [MaterialSub::Layers]);
+    assert!(full(&c), "{c:?}");
+    for id in [ball, clouds, bare_clouds] {
+        let c = cells(&mut e, id);
+        assert_eq!(subs(&c), [MaterialSub::Volume], "{id}");
+        assert!(full(&c), "{c:?}");
+    }
+    let c = cells(&mut e, plain);
+    assert_eq!(
+        subs(&c),
+        [
+            MaterialSub::Picture,
+            MaterialSub::Layers,
+            MaterialSub::Volume
+        ]
+    );
+    // A Picture or Layers pill left open where it's hidden shows the
+    // material pill.
+    for sub in [MaterialSub::Picture, MaterialSub::Layers] {
+        e.selected = Some(ball);
+        e.material_sub = Some(sub);
+        let s = build(&e, WIN);
+        assert!(texts(&s).iter().any(|t| t == "Volume…"), "{sub:?}");
+    }
 }
 
 #[test]

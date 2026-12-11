@@ -371,6 +371,7 @@ and sharpens as it goes.
 - The preview shows no sky clouds, flat or 3D. Render to see them.
 - A camera more than 1000 units above a cloud layer or the sky's 3D clouds
   doesn't see them.
+- Volumes and clouds more than 1000 units from the camera aren't drawn.
 - Where volumes overlap, each one's smoke is added on top of the other's
   in turn, rather than mixed into one.
 
