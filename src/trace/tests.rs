@@ -4328,3 +4328,81 @@ fn tree_pictures() {
         save(&s, &format!("{kind:?}.png"), (480, 480));
     }
 }
+
+/// A tree joined in a group with a cube cutting its foot away: leaf hits
+/// through the solid still read the leaves material, bark the bark's, and
+/// the cut trunk is gone. A leaves recolour reaches the next trace while
+/// the mesh stays the cached one.
+#[test]
+fn tree_in_csg_keeps_leaves_material() {
+    use crate::scene::Combine::{Cuts, Joins};
+    use crate::scene::TreeSpec;
+    let blue = [0.03, 0.03, 0.8];
+    let green = [0.03, 0.8, 0.03];
+    let build = |leaves: Rgb| {
+        let mut s = empty(Camera::look_at(
+            Vec3::new(0.0, 3.0, 20.0),
+            Vec3::new(0.0, 3.0, 0.0),
+            40.0,
+        ));
+        let spec = TreeSpec {
+            leaves: matte(leaves),
+            ..TreeSpec::default()
+        };
+        let tree = s.add(ObjectKind::Tree(spec), Transform::default(), matte(blue));
+        let cube = add(
+            &mut s,
+            Shape::Cube,
+            place(Vec3::new(0.0, 0.5, 0.0), 1.0),
+            matte(GREY),
+        );
+        group_of(&mut s, Transform::default(), &[(tree, Joins), (cube, Cuts)]);
+        s
+    };
+    let near = |a: Rgb, b: Rgb| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+    let down = |x: f32, z: f32| Ray {
+        o: Vec3::new(x, 20.0, z),
+        d: Vec3::NEG_Y,
+    };
+    let side = |y: f32| Ray {
+        o: Vec3::new(0.0, y, 10.0),
+        d: Vec3::NEG_Z,
+    };
+    let s = build(RED);
+    let t = Tracer::new(&s, (8, 8));
+    let mut leaf = 0;
+    for i in 0..21 {
+        for j in 0..21 {
+            let r = down(i as f32 * 0.3 - 3.0, j as f32 * 0.3 - 3.0);
+            let Some((_, h, _)) = t.nearest_detail(&r) else {
+                continue;
+            };
+            if h.tag == 1 {
+                leaf += 1;
+                assert!(near(t.hit_colour(&r).unwrap(), RED));
+            }
+        }
+    }
+    assert!(leaf > 50, "{leaf} leaf hits through the solid");
+    // The foot (y < 1.5) is cut away; above it the trunk is bark.
+    assert!(t.nearest_detail(&side(0.5)).is_none(), "the foot is cut");
+    let (_, h, _) = t.nearest_detail(&side(2.0)).unwrap();
+    assert_eq!(h.tag, 0);
+    assert!(near(t.hit_colour(&side(2.0)).unwrap(), blue));
+    // Recoloured leaves: the same cached mesh, the new colour.
+    let s2 = build(green);
+    let (Some(crate::geom::Geom::Mesh(a)), Some(crate::geom::Geom::Mesh(b))) = (
+        crate::geom::geom_of(&s.objects[0].kind),
+        crate::geom::geom_of(&s2.objects[0].kind),
+    ) else {
+        panic!("a tree is a mesh")
+    };
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+    let t2 = Tracer::new(&s2, (8, 8));
+    let r = (0..21)
+        .flat_map(|i| (0..21).map(move |j| (i, j)))
+        .map(|(i, j)| down(i as f32 * 0.3 - 3.0, j as f32 * 0.3 - 3.0))
+        .find(|r| t2.nearest_detail(r).is_some_and(|(_, h, _)| h.tag == 1))
+        .expect("a leaf hit");
+    assert!(near(t2.hit_colour(&r).unwrap(), green));
+}

@@ -208,11 +208,25 @@ pub fn is_cached(kind: &ObjectKind) -> bool {
 
 /// The key `geom_of` caches `kind`'s geometry under: FNV-1a of its JSON,
 /// or for a terrain of just its heights asset and resolution (its brush
-/// and look don't change the mesh). Cheap next to building it; the preview
-/// keys its GPU meshes by it.
+/// and look don't change the mesh), and for a tree of its shape alone (its
+/// leaves' material doesn't). Cheap next to building it; the preview keys
+/// its GPU meshes by it.
 pub fn geom_key(kind: &ObjectKind) -> Option<u64> {
     if let ObjectKind::Terrain(t) = kind {
         let id = format!("terrain\0{}\0{}", t.heights, t.res);
+        return Some(assets::fnv1a(id.as_bytes()));
+    }
+    if let ObjectKind::Tree(t) = kind {
+        let id = format!(
+            "tree\0{:?}\0{}\0{:08x}\0{:08x}\0{}\0{:08x}\0{:08x}",
+            t.kind,
+            t.seed,
+            t.height.to_bits(),
+            t.trunk.to_bits(),
+            t.branches,
+            t.leaf_size.to_bits(),
+            t.leaf_density.to_bits()
+        );
         return Some(assets::fnv1a(id.as_bytes()));
     }
     Some(assets::fnv1a(serde_json::to_string(kind).ok()?.as_bytes()))
@@ -530,6 +544,35 @@ mod tests {
         let (lo, hi) = a.bounds();
         assert!(lo.distance(Vec3::new(-1.0, 0.0, -1.0)) < 1e-3, "{lo}");
         assert!(hi.distance(Vec3::new(1.0, 0.25, 1.0)) < 1e-3, "{hi}");
+    }
+
+    /// A tree's mesh follows its shape only: a leaves material change
+    /// keeps the cached mesh; a shape change makes a new one.
+    #[test]
+    fn tree_keyed_by_shape_not_leaves() {
+        let spec = crate::scene::TreeSpec::default();
+        let mut green = spec.clone();
+        green.leaves.colour = [0.0, 1.0, 0.0];
+        green.leaves.gloss = 0.9;
+        let (a, b) = (ObjectKind::Tree(spec.clone()), ObjectKind::Tree(green));
+        assert_eq!(geom_key(&a), geom_key(&b));
+        let (Some(Geom::Mesh(ma)), Some(Geom::Mesh(mb))) = (geom_of(&a), geom_of(&b)) else {
+            panic!("a tree is a mesh");
+        };
+        assert!(Arc::ptr_eq(&ma, &mb));
+        for change in [
+            |t: &mut crate::scene::TreeSpec| t.seed += 1,
+            |t: &mut crate::scene::TreeSpec| t.height += 0.5,
+            |t: &mut crate::scene::TreeSpec| t.trunk += 0.1,
+            |t: &mut crate::scene::TreeSpec| t.branches -= 1,
+            |t: &mut crate::scene::TreeSpec| t.leaf_size += 0.1,
+            |t: &mut crate::scene::TreeSpec| t.leaf_density -= 0.1,
+            |t: &mut crate::scene::TreeSpec| t.kind = crate::scene::TreeKind::Palm,
+        ] {
+            let mut other = spec.clone();
+            change(&mut other);
+            assert_ne!(geom_key(&a), geom_key(&ObjectKind::Tree(other)));
+        }
     }
 
     /// A model's file is read once for all its parts; each part is its
