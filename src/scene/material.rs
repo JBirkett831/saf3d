@@ -32,6 +32,9 @@ pub struct Texture {
     pub asset: String,
     pub mapping: Mapping,
     pub scale: f32,
+    /// The picked file's name without its extension, for the pill.
+    #[serde(default)]
+    pub name: String,
 }
 
 /// What a layer changes.

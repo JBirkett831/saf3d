@@ -285,16 +285,46 @@ pub fn remember_model(name: &str, meshes: impl IntoIterator<Item = Mesh>) -> Par
     parts
 }
 
-/// Whether a logo, picture or terrain in `scene` (shown or hidden) names an
-/// asset that isn't in the asset folder.
+/// Picture textures decoded so far, by asset name, the most recently used
+/// last.
+static TEXTURES: Mutex<Vec<(String, Arc<Picture>)>> = Mutex::new(Vec::new());
+/// The most textures kept, and the most texels between them (the newest
+/// one is always kept).
+const TEXTURES_MAX: usize = 16;
+const TEXTURE_TEXELS: usize = 64 << 20;
+
+/// Picture texture asset `name`, decoded: read once, then kept with the
+/// most recently used 16 (up to 64M texels). `None` if it's missing or
+/// can't be read (and then tried afresh next time).
+pub fn texture_of(name: &str) -> Option<Arc<Picture>> {
+    {
+        let mut kept = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = kept.iter().position(|(n, _)| n == name) {
+            let e = kept.remove(i);
+            let pic = e.1.clone();
+            kept.push(e);
+            return Some(pic);
+        }
+    }
+    // Read outside the lock: a big picture mustn't hold up the others.
+    let pic = Arc::new(Picture::decode(&std::fs::read(assets::path(name)?).ok()?)?);
+    let texels = |p: &Picture| p.w as usize * p.h as usize;
+    let mut kept = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(n, _)| n != name);
+    kept.push((name.to_string(), pic.clone()));
+    while kept.len() > 1
+        && (kept.len() > TEXTURES_MAX
+            || kept.iter().map(|(_, p)| texels(p)).sum::<usize>() > TEXTURE_TEXELS)
+    {
+        kept.remove(0);
+    }
+    Some(pic)
+}
+
+/// Whether a logo, picture, terrain, model or picture texture in `scene`
+/// (shown or hidden) names an asset that isn't in the asset folder.
 pub fn missing_assets(scene: &Scene) -> bool {
-    scene.objects.iter().any(|o| match &o.kind {
-        ObjectKind::Logo(l) => assets::path(&l.asset).is_none(),
-        ObjectKind::Picture(p) => assets::path(&p.asset).is_none(),
-        ObjectKind::Terrain(t) => assets::path(&t.heights).is_none(),
-        ObjectKind::Model(m) => assets::path(&m.asset).is_none(),
-        _ => false,
-    })
+    scene.asset_names().any(|n| assets::path(n).is_none())
 }
 
 /// Whether a terrain in `scene` (shown or hidden) names heights that

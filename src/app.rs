@@ -362,6 +362,7 @@ fn prepare(
         OpenFor::Logo => Ok(Picked::Logo { name, svg: bytes }),
         OpenFor::Heightmap => unreachable!("a heightmap goes to `prepare_heightmap`"),
         OpenFor::Model => unreachable!("a model goes to `prepare_model`"),
+        OpenFor::Texture => unreachable!("a texture has its own arm"),
         OpenFor::Picture => keep_picture(&bytes).map(|(asset, aspect)| {
             let spec = PictureSpec {
                 asset: asset.clone(),
@@ -424,7 +425,7 @@ fn read_picked(
         Err(e) => {
             let what = match kind {
                 OpenFor::Logo => "logo",
-                OpenFor::Picture => "picture",
+                OpenFor::Picture | OpenFor::Texture => "picture",
                 OpenFor::Heightmap => "heightmap",
                 OpenFor::Model => "model",
             };
@@ -433,7 +434,7 @@ fn read_picked(
     };
     let cant = match kind {
         OpenFor::Logo => CANT_OPEN_SVG,
-        OpenFor::Picture => CANT_OPEN,
+        OpenFor::Picture | OpenFor::Texture => CANT_OPEN,
         OpenFor::Heightmap => CANT_OPEN_HEIGHTMAP,
         OpenFor::Model => CANT_OPEN_MODEL,
     };
@@ -616,6 +617,8 @@ impl App {
                         let _ = proxy.send_event(Msg::Opened(prepare_model(picked)));
                     });
                 }
+                // Not wired up yet: picking a texture comes later.
+                Effect::PickOpen(OpenFor::Texture) => {}
                 Effect::PickOpen(kind) => {
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
@@ -624,8 +627,8 @@ impl App {
                             OpenFor::Picture => {
                                 portal::open_file("Add a picture", &PICTURE_FILTERS)
                             }
-                            OpenFor::Heightmap | OpenFor::Model => {
-                                unreachable!("a heightmap or model has its own picker")
+                            OpenFor::Heightmap | OpenFor::Model | OpenFor::Texture => {
+                                unreachable!("a heightmap, model or texture has its own picker")
                             }
                         };
                         let file = prepare(kind, read_picked(picked, kind, FILE_MAX));

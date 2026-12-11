@@ -74,6 +74,12 @@ pub fn material_key(m: &Material) -> u64 {
     }
     (m.pattern as u8).hash(&mut h);
     m.metal.hash(&mut h);
+    // Only with one, so untextured keys stay as they were.
+    if let Some(t) = &m.texture {
+        t.asset.hash(&mut h);
+        (t.mapping as u8).hash(&mut h);
+        t.scale.to_bits().hash(&mut h);
+    }
     h.finish()
 }
 

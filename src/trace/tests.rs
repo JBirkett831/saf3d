@@ -292,7 +292,7 @@ fn water_and_glass_reflect_objects() {
         reddish as f32 / px.len() as f32
     };
 
-    let mut s = empty(cam.clone());
+    let mut s = empty(cam);
     add(
         &mut s,
         Shape::Water,
@@ -1879,4 +1879,146 @@ fn moon_lights_the_night() {
         let shade = sum(ground_light(&t, 0.0, 0.0, 16));
         assert!(shade < 0.2 * sum(open), "soft {soft}: {shade} vs {open:?}");
     }
+}
+
+// ---- Picture textures --------------------------------------------------------
+
+/// A 2×1 picture, red | blue, kept as an asset.
+fn red_blue_asset() -> String {
+    crate::io::assets::test_dir();
+    let png = crate::io::png::encode_png(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]);
+    crate::io::assets::put(&png, "png").unwrap()
+}
+
+fn textured(asset: &str, mapping: crate::scene::Mapping) -> Material {
+    Material {
+        texture: Some(crate::scene::Texture {
+            asset: asset.into(),
+            mapping,
+            scale: 1.0,
+            name: "Red blue".into(),
+        }),
+        ..matte(GREY)
+    }
+}
+
+fn near(a: Rgb, b: Rgb) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3)
+}
+
+const PURE_RED: Rgb = [1.0, 0.0, 0.0];
+const PURE_BLUE: Rgb = [0.0, 0.0, 1.0];
+
+/// A ray straight down -z at (x, y).
+fn down_z(x: f32, y: f32) -> Ray {
+    Ray {
+        o: Vec3::new(x, y, 6.0),
+        d: Vec3::NEG_Z,
+    }
+}
+
+#[test]
+fn texture_replaces_colour() {
+    let asset = red_blue_asset();
+    let cam = Camera::look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, 40.0);
+    let mut s = empty(cam.clone());
+    add(
+        &mut s,
+        Shape::Cube,
+        place(Vec3::ZERO, 1.0),
+        textured(&asset, crate::scene::Mapping::Flat),
+    );
+    let t = Tracer::new(&s, (32, 32));
+    // Flat: u = (x + 1)/2, so the left half is the red pixel's, the right
+    // the blue one's.
+    assert!(near(t.hit_colour(&down_z(-0.5, 0.2)).unwrap(), PURE_RED));
+    assert!(near(t.hit_colour(&down_z(0.5, 0.2)).unwrap(), PURE_BLUE));
+    assert!(is_red(t.shade(&down_z(-0.5, 0.2), 0)));
+    // Tiled: on a cube twice the size, local x = 0.75 is u = 0.875, a
+    // quarter of the way from the blue pixel's centre to the red one's,
+    // wrapped round.
+    let mut big = empty(cam.clone());
+    add(
+        &mut big,
+        Shape::Cube,
+        place(Vec3::ZERO, 2.0),
+        textured(&asset, crate::scene::Mapping::Flat),
+    );
+    let t = Tracer::new(&big, (32, 32));
+    let c = t.hit_colour(&down_z(1.5, 0.2)).unwrap();
+    assert!(near(c, [0.25, 0.0, 0.75]), "wrapped bilinear {c:?}");
+    // Without the texture, the material colour.
+    let mut plain = empty(cam);
+    add(&mut plain, Shape::Cube, place(Vec3::ZERO, 1.0), matte(GREY));
+    let t = Tracer::new(&plain, (32, 32));
+    assert!(near(t.hit_colour(&down_z(-0.5, 0.2)).unwrap(), GREY));
+}
+
+#[test]
+fn texture_follows_object_in_group() {
+    let asset = red_blue_asset();
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, 40.0));
+    let g = s.add(
+        ObjectKind::Group,
+        Transform {
+            pos: Vec3::new(10.0, 1.0, -3.0),
+            turn: Vec3::new(0.0, 90.0, 0.0),
+            size: Vec3::splat(2.0),
+        },
+        Material::default(),
+    );
+    let c = add(
+        &mut s,
+        Shape::Cube,
+        place(Vec3::new(0.0, 0.5, 0.0), 1.0),
+        textured(&asset, crate::scene::Mapping::Box),
+    );
+    s.objects.last_mut().unwrap().parent = Some(g);
+    let lay = s.layout();
+    let world = lay.world[s.objects.iter().position(|o| o.id == c).unwrap()];
+    let t = Tracer::new(&s, (32, 32));
+    // The front (+z) face, at its own left and right: red and blue
+    // wherever the group puts it.
+    let n = world.transform_vector3(Vec3::Z).normalize();
+    for (x, want) in [(-0.5, PURE_RED), (0.5, PURE_BLUE)] {
+        let p = world.transform_point3(Vec3::new(x, 0.2, 1.0));
+        let got = t
+            .hit_colour(&Ray {
+                o: p + n * 5.0,
+                d: -n,
+            })
+            .unwrap();
+        assert!(near(got, want), "x {x}: {got:?}");
+    }
+}
+
+#[test]
+fn missing_texture_renders_material_colour_and_notes() {
+    crate::io::assets::test_dir();
+    let mut with = reference_scene();
+    let i = with
+        .objects
+        .iter()
+        .position(|o| matches!(o.kind, ObjectKind::Shape(Shape::Sphere)))
+        .unwrap();
+    with.objects[i].material.texture = Some(crate::scene::Texture {
+        asset: "00000000deadbeef-0.png".into(),
+        mapping: crate::scene::Mapping::Sphere,
+        scale: 1.0,
+        name: "Gone".into(),
+    });
+    let a = quick(&with, (32, 18), Quality::Draft);
+    let b = quick(&reference_scene(), (32, 18), Quality::Draft);
+    assert!(a.rgba == b.rgba, "a missing texture renders as none");
+    assert!(crate::geom::missing_assets(&with));
+    assert!(!crate::geom::missing_assets(&reference_scene()));
+    // Opening it says so (R63's note).
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::io::store::Store::new(dir.path().to_path_buf());
+    let id = store.create();
+    store.save(&id, &with, None).unwrap();
+    let mut e = crate::editor::Editor::new(crate::io::store::Store::new(dir.path().to_path_buf()));
+    e.open_kept(id).unwrap();
+    let note = e.note.as_ref().map(|n| n.0.clone()).unwrap_or_default();
+    assert!(note.contains(crate::editor::text_edit::MISSING), "{note:?}");
 }

@@ -733,6 +733,7 @@ fn rich_material() -> Material {
             asset: "tex.png".into(),
             mapping: Mapping::Sphere,
             scale: 2.0,
+            name: "Tex".into(),
         }),
         layers: vec![
             Layer {
@@ -816,6 +817,7 @@ fn asset_names_include_textures() {
             asset: n.into(),
             mapping: Mapping::Flat,
             scale: 1.0,
+            name: String::new(),
         }),
         ..Material::default()
     };

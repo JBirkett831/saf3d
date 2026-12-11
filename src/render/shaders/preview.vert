@@ -35,6 +35,9 @@ out vec2 v_reach;
 out float v_top;
 // A terrain's object-space height.
 out float v_height;
+// The object-space point and normal, for a picture texture's mapping.
+out vec3 v_obj;
+out vec3 v_obj_n;
 
 float height_at(ivec2 c) {
     return texelFetch(heights, c, 0).r;
@@ -66,6 +69,8 @@ void main() {
             v_top = 1.0;
         }
     }
+    v_obj = p;
+    v_obj_n = on;
     vec4 w = model * vec4(p, 1.0);
     vec3 n = normal_mat * on;
     v_normal = n;

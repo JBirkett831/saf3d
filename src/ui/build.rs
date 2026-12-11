@@ -62,7 +62,7 @@ pub(super) enum Row {
 }
 
 impl Row {
-    fn height(&self) -> f32 {
+    pub(super) fn height(&self) -> f32 {
         match self {
             Row::Dome => 2.0 * crate::ui::wheel::DOME_R + 14.0,
             Row::ChipLines(_, cells, per) => ROW * cells.len().div_ceil((*per).max(1)) as f32,
@@ -284,7 +284,7 @@ impl B<'_> {
 
     /// `rows` down from (`c.0` the middle, `c.1` the top), `w` wide; their
     /// colour chips and middles go on `chips` and `ys`.
-    fn rows(
+    pub(super) fn rows(
         &mut self,
         c: (f32, f32),
         w: f32,

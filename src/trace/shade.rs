@@ -2,7 +2,7 @@
 //! refraction with a Schlick Fresnel term; and the render effects (soft sun,
 //! blurred mirrors, sky light) that soften them.
 
-use super::pattern::{bumped_normal, surface_colour};
+use super::pattern::bumped_normal;
 use super::sample::{self, rand2, square_grid};
 use super::sky::MOON_RADIUS_DEG;
 use super::{Beam, Ctx, Hit, Lamp, MAX_DEPTH, Ray, Tracer, first_hit};
@@ -172,7 +172,12 @@ impl Tracer {
                 if let Some((l, moon)) = self.moon {
                     add(&mut light, scale(moon, 0.25 * l.y.max(0.0)));
                 }
-                return mul(surface_colour(&o.m, local), light);
+                let hit = Hit {
+                    t: 0.0,
+                    n: Vec3::Y,
+                    local,
+                };
+                return mul(o.colour(&o.m, &hit), light);
             }
         }
         let c = self.sky.background(ray.o, ray.d);
@@ -190,7 +195,7 @@ impl Tracer {
                 if clear <= 0.0 {
                     return [0.0; 3];
                 }
-                tr = mul(tr, scale(o.colour(&m, h.local), clear));
+                tr = mul(tr, scale(o.colour(&m, &h), clear));
                 if tr.iter().all(|c| *c < 1e-4) {
                     return [0.0; 3];
                 }
@@ -235,7 +240,7 @@ impl Tracer {
         let o = &self.objs[i];
         let m = &*o.material(&hit);
         let p = ray.at(hit.t);
-        let surf = o.colour(m, hit.local);
+        let surf = o.colour(m, &hit);
         let amb = self.sky.ambient();
         if depth >= MAX_DEPTH {
             return self.sky.atmosphere(mul(amb, surf), ray, hit.t);

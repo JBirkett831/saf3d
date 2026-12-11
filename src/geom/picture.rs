@@ -83,6 +83,39 @@ impl Picture {
         }
         out
     }
+
+    /// Linear-light RGB at (`u`, `v`), each wrapping round 0..1 with `v`
+    /// running down, so the picture tiles without a seam; bilinear
+    /// between pixel centres. Alpha is ignored (a texture's colour).
+    pub fn texel_tiled(&self, u: f32, v: f32) -> [f32; 3] {
+        let lut = srgb_lut();
+        let finite = |t: f32| {
+            if t.is_finite() {
+                t.rem_euclid(1.0)
+            } else {
+                0.0
+            }
+        };
+        let x = finite(u) * self.w as f32 - 0.5;
+        let y = finite(v) * self.h as f32 - 0.5;
+        let (fx, fy) = (x - x.floor(), y - y.floor());
+        let wrap = |i: f32, n: u32| (i as i64).rem_euclid(i64::from(n)) as usize;
+        let (x0, x1) = (wrap(x.floor(), self.w), wrap(x.floor() + 1.0, self.w));
+        let (y0, y1) = (wrap(y.floor(), self.h), wrap(y.floor() + 1.0, self.h));
+        let mut out = [0.0f32; 3];
+        for (px, py, wt) in [
+            (x0, y0, (1.0 - fx) * (1.0 - fy)),
+            (x1, y0, fx * (1.0 - fy)),
+            (x0, y1, (1.0 - fx) * fy),
+            (x1, y1, fx * fy),
+        ] {
+            let i = (py * self.w as usize + px) * 4;
+            for k in 0..3 {
+                out[k] += lut[self.rgba[i + k] as usize] * wt;
+            }
+        }
+        out
+    }
 }
 
 fn srgb_lut() -> &'static [f32; 256] {

@@ -4189,3 +4189,58 @@ fn missing_model_note() {
         Some("A picture, logo or model this scene uses is missing.")
     );
 }
+
+#[test]
+fn texture_picker_set_and_remove() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    click(&mut e, Target::ObjectMenu(id, ObjectAction::EditMaterial));
+    // Picture… asks the app for a picture.
+    assert_eq!(
+        press(&mut e, Control::TexturePick),
+        vec![Effect::PickOpen(OpenFor::Texture)]
+    );
+    // Setting it is one undo step: the file's stem, Box, scale 1.
+    let before = obj(&e, id).material.clone();
+    let steps = e.undo.len();
+    e.set_texture("Bricks.png", "00000000000000aa-1.png".into());
+    let t = obj(&e, id).material.texture.clone().expect("set");
+    assert_eq!(
+        (t.asset.as_str(), t.name.as_str(), t.mapping, t.scale),
+        ("00000000000000aa-1.png", "Bricks", Mapping::Box, 1.0)
+    );
+    assert_eq!(e.undo.len(), steps + 1);
+    press(&mut e, Control::TextureMapping(Mapping::Sphere));
+    e.set_number(Control::TextureScale, 2.5);
+    e.set_number(Control::TextureScale, 500.0);
+    let t = obj(&e, id).material.texture.clone().unwrap();
+    assert_eq!((t.mapping, t.scale), (Mapping::Sphere, 100.0));
+    // Another picture keeps the mapping and scale.
+    e.set_texture("Wood", "00000000000000bb-1.png".into());
+    let t = obj(&e, id).material.texture.clone().unwrap();
+    assert_eq!(
+        (t.name.as_str(), t.mapping, t.scale),
+        ("Wood", Mapping::Sphere, 100.0)
+    );
+    // Remove takes it away; undo brings it back.
+    press(&mut e, Control::TextureRemove);
+    assert_eq!(obj(&e, id).material.texture, None);
+    assert_eq!(e.number(Control::TextureScale), None);
+    e.undo();
+    assert!(obj(&e, id).material.texture.is_some());
+    for _ in 0..5 {
+        e.undo();
+    }
+    assert_eq!(obj(&e, id).material, before);
+    // On a terrain, the band the pill edits.
+    let ter = add_terrain(&mut e);
+    press(&mut e, Control::Look(MaterialFor::Cliffs));
+    e.set_texture("Rock.jpg", "00000000000000cc-1.png".into());
+    let look = &tspec(&e, ter).look;
+    assert_eq!(look.cliffs.texture.as_ref().unwrap().name, "Rock");
+    assert_eq!(
+        (look.flats.texture.clone(), look.peaks.texture.clone()),
+        (None, None)
+    );
+    assert_eq!(obj(&e, ter).material.texture, None);
+}

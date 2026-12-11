@@ -11,10 +11,10 @@ use glow::HasContext;
 
 use crate::editor::gizmo::Handle;
 use crate::geom::terrain_mesh::terrain_mesh;
-use crate::geom::{Geom, Picture, geom_key, geom_of};
+use crate::geom::{Geom, Picture, geom_key, geom_of, texture_of};
 use crate::mesh::{Mesh, mesh_for};
 use crate::scene::{
-    LampShape, Layout, Material, Object, ObjectKind, Pattern, Scene, Shape, TerrainLook,
+    LampShape, Layout, Mapping, Material, Object, ObjectKind, Pattern, Scene, Shape, TerrainLook,
 };
 use crate::terrain::{self, Heights};
 use crate::trace::Frame;
@@ -57,7 +57,7 @@ const SKY_SHARED: [&str; 11] = [
     "rainbow",
 ];
 const SKY_ONLY: [&str; 4] = ["viewport", "cam_right", "cam_up", "cam_fwd"];
-const MESH_ONLY: [&str; 26] = [
+const MESH_ONLY: [&str; 29] = [
     "kind",
     "albedo",
     "gloss",
@@ -84,6 +84,9 @@ const MESH_ONLY: [&str; 26] = [
     "band_shine",
     "cliff_slope",
     "snow_line",
+    "mapping",
+    "tex_scale",
+    "body_tex",
 ];
 const LINE_ONLY: [&str; 4] = ["colour", "textured", "rect", "tex"];
 
@@ -452,6 +455,14 @@ struct HeightTex {
     seen: u64,
 }
 
+/// A material's picture texture on the GPU: straight sRGB, mipmapped,
+/// repeating.
+struct BodyTex {
+    tex: glow::Texture,
+    /// The last frame that drew it.
+    seen: u64,
+}
+
 /// The render frame on the GPU, with its frame count and size.
 struct FrameTex {
     key: u64,
@@ -467,6 +478,11 @@ pub struct Preview {
     meshes: HashMap<MeshKey, GpuMesh>,
     /// Kept terrain heights, by the terrain's geometry key.
     heights: HashMap<u64, HeightTex>,
+    /// Material picture textures, by asset name.
+    textures: HashMap<String, BodyTex>,
+    /// Texture assets that couldn't be read or uploaded, and the frame
+    /// each failed: not tried again for `KEEP_FRAMES` frames.
+    tex_failed: HashMap<String, u64>,
     /// The heights of a stroke under way, uploaded every frame. Kept
     /// between strokes (at most 4 MB), so a stroke's first frame doesn't
     /// make it anew; replaced when the resolution changes.
@@ -532,6 +548,8 @@ struct Item<'a> {
     m: &'a Material,
     /// A terrain's heights texture and look (which replaces `m`).
     terrain: Option<(glow::Texture, &'a TerrainLook)>,
+    /// `m`'s picture texture, when it has one that could be uploaded.
+    tex: Option<glow::Texture>,
     plane: bool,
     flat: bool,
     selected: bool,
@@ -580,6 +598,9 @@ impl Preview {
         line.i32(gl, "tex", 0);
         mesh.use_it(gl);
         mesh.i32(gl, "tex", 0);
+        // Material picture textures on unit 2.
+        mesh.i32(gl, "body_tex", 2);
+        mesh.i32(gl, "mapping", -1);
         sky.use_it(gl);
         sky.mat4(gl, "mvp", &Mat4::IDENTITY);
         Ok(Preview {
@@ -588,6 +609,8 @@ impl Preview {
             line,
             meshes: HashMap::new(),
             heights: HashMap::new(),
+            textures: HashMap::new(),
+            tex_failed: HashMap::new(),
             live: None,
             frames: 0,
             failed: Failed::default(),
@@ -692,11 +715,17 @@ impl Preview {
                     (key, None)
                 }
             };
+            // Pictures show their own picture; terrains their bands.
+            let tex = match (&o.kind, &o.material.texture) {
+                (ObjectKind::Picture(_) | ObjectKind::Terrain(_), _) | (_, None) => None,
+                (_, Some(t)) => self.ensure_texture(gl, &t.asset),
+            };
             items.push(Item {
                 key,
                 model,
                 m: &o.material,
                 terrain,
+                tex,
                 plane,
                 flat: matches!(
                     o.kind,
@@ -736,7 +765,16 @@ impl Preview {
             }
             keep
         });
+        self.textures.retain(|_, t| {
+            let keep = now - t.seen < KEEP_FRAMES;
+            if !keep {
+                // SAFETY: the texture belongs to this context.
+                unsafe { gl.delete_texture(t.tex) };
+            }
+            keep
+        });
         self.failed.sweep(now);
+        self.tex_failed.retain(|_, at| now - *at < KEEP_FRAMES);
 
         let (mut glassy, solid): (Vec<_>, Vec<_>) = items.into_iter().partition(Item::glassy);
         glassy.sort_by(|a, b| b.dist.total_cmp(&a.dist));
@@ -1010,6 +1048,32 @@ impl Preview {
         Some((grid, tex))
     }
 
+    /// Picture texture asset `name`, uploaded if it isn't yet, and marked
+    /// used this frame. `None` when it's missing or unreadable or the
+    /// upload failed (tried again after a while).
+    fn ensure_texture(&mut self, gl: &glow::Context, name: &str) -> Option<glow::Texture> {
+        let now = self.frames;
+        if let Some(t) = self.textures.get_mut(name) {
+            t.seen = now;
+            return Some(t.tex);
+        }
+        if self
+            .tex_failed
+            .get(name)
+            .is_some_and(|&at| now - at < KEEP_FRAMES)
+        {
+            return None;
+        }
+        let up = texture_of(name).and_then(|p| put_texture(gl, &p));
+        let Some(tex) = up else {
+            self.tex_failed.insert(name.to_string(), now);
+            return None;
+        };
+        self.textures
+            .insert(name.to_string(), BodyTex { tex, seen: now });
+        Some(tex)
+    }
+
     /// A terrain's heights texture (unit 1) for the next body or outline,
     /// or none.
     fn terrain(&self, gl: &glow::Context, it: &Item) {
@@ -1131,6 +1195,20 @@ impl Preview {
         p.f32(gl, "fade_r", if it.plane { reach } else { 0.0 });
         self.texture(gl, gm);
         self.terrain(gl, it);
+        match (it.tex, &m.texture) {
+            (Some(tex), Some(t)) => {
+                p.i32(gl, "mapping", mapping_of(t.mapping));
+                p.f32(gl, "tex_scale", t.scale.max(1e-3));
+                // SAFETY: context current; the texture belongs to it. Unit 0
+                // is left active for everything else.
+                unsafe {
+                    gl.active_texture(glow::TEXTURE2);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    gl.active_texture(glow::TEXTURE0);
+                }
+            }
+            _ => p.i32(gl, "mapping", -1),
+        }
         Self::front_face(gl, &it.model);
         // SAFETY: context current.
         unsafe {
@@ -1451,6 +1529,62 @@ fn put_heights(
                 px,
             );
         }
+        gl.active_texture(glow::TEXTURE0);
+        Some(tex)
+    }
+}
+
+/// The shader's number for `m` (see `mapping` in preview.frag).
+fn mapping_of(m: Mapping) -> i32 {
+    match m {
+        Mapping::Flat => 0,
+        Mapping::Box => 1,
+        Mapping::Cylinder => 2,
+        Mapping::Sphere => 3,
+    }
+}
+
+/// Uploads picture texture `p` on unit 2: straight sRGB (its alpha is
+/// ignored), mipmapped, repeating. `None` when `p` doesn't fit or no
+/// texture could be made.
+fn put_texture(gl: &glow::Context, p: &Picture) -> Option<glow::Texture> {
+    if !picture_fits(p) {
+        eprintln!("saf3d: preview: picture texture size doesn't match its pixels");
+        return None;
+    }
+    // SAFETY: context current; the texture belongs to it, and the pixel
+    // slice is w*h*4 bytes (`picture_fits`).
+    unsafe {
+        let tex = match gl.create_texture() {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("saf3d: preview: picture texture: {e}");
+                return None;
+            }
+        };
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        for (k, v) in [
+            (glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR),
+            (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+            (glow::TEXTURE_WRAP_S, glow::REPEAT),
+            (glow::TEXTURE_WRAP_T, glow::REPEAT),
+        ] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+        }
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            p.w as i32,
+            p.h as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&p.rgba)),
+        );
+        gl.generate_mipmap(glow::TEXTURE_2D);
         gl.active_texture(glow::TEXTURE0);
         Some(tex)
     }

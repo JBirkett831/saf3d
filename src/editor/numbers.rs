@@ -61,6 +61,7 @@ pub fn spec(c: Control) -> Option<Num> {
         LightWidth | LightHeight => num(0.05, 0.05, 50.0),
         GelScale => num(0.05, 0.05, 20.0),
         ReflectionBlur | Aperture | SkyLightAmount => num(0.01, 0.0, 1.0),
+        TextureScale => num(0.05, 0.05, 100.0),
         TimeOfDay => num(0.1, 0.0, 24.0),
         SunGlow | MoonPhase | StarDensity | RainbowStrength => num(0.01, 0.0, 1.0),
         SunSize => num(0.1, 0.1, 10.0),
@@ -176,6 +177,7 @@ impl Editor {
             },
             GelScale => l()?.gel.as_ref()?.scale,
             ReflectionBlur => m()?.blur,
+            TextureScale => m()?.texture.as_ref()?.scale,
             SunSize => s.effects.sun_size,
             Aperture => s.effects.aperture,
             Focus => s.effects.focus,
@@ -340,6 +342,11 @@ impl Editor {
                             Shine => m.shine = v,
                             Mirror => m.mirror = v,
                             ReflectionBlur => m.blur = v,
+                            TextureScale => {
+                                if let Some(t) = &mut m.texture {
+                                    t.scale = v;
+                                }
+                            }
                             Clear => m.clear = v,
                             Bend => m.bend = v,
                             Bump => m.bump = v,

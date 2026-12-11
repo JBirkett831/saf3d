@@ -7,6 +7,8 @@ in vec2 v_uv;
 in vec2 v_reach;
 in float v_top;
 in float v_height;
+in vec3 v_obj;
+in vec3 v_obj_n;
 out vec4 frag;
 
 uniform int kind;
@@ -42,6 +44,12 @@ uniform vec3 band_gloss;
 uniform vec3 band_shine;
 uniform float cliff_slope;  // degrees
 uniform float snow_line;    // height 0..1
+// A body's picture texture (unit 2: sRGB, straight, repeating) in place of
+// `albedo`, wrapped as surface::texture_uv: -1 none, 0 Flat, 1 Box,
+// 2 Cylinder, 3 Sphere.
+uniform highp int mapping;
+uniform float tex_scale;
+uniform sampler2D body_tex;
 
 // #111: the outline and the grid.
 const vec3 INK = vec3(17.0 / 255.0);
@@ -90,6 +98,60 @@ float cone_fade(int i, vec3 d) {
     return 1.0 - t * t * (3.0 - 2.0 * t);
 }
 
+// Texture point (u, v), v down, before tiling (the sampler repeats).
+vec2 flat_uv(float a, float b) {
+    return vec2((a / tex_scale + 1.0) * 0.5, (1.0 - b / tex_scale) * 0.5);
+}
+
+float sign_of(float x) {
+    return x < 0.0 ? -1.0 : 1.0;
+}
+
+// The body's texture colour, linear. Call in uniform control flow (it
+// takes derivatives).
+vec3 body_colour() {
+    vec3 p = v_obj;
+    vec3 n = v_obj_n;
+    if (fade_r > 0.0) {
+        // An endless plane: the tracer's local is the world point less its
+        // height, and its normal is up.
+        p = vec3(v_world.x, 0.0, v_world.z);
+        n = vec3(0.0, 1.0, 0.0);
+    }
+    vec3 a = abs(n);
+    vec2 uv;
+    bool around = mapping >= 2;
+    if (mapping == 0) {
+        uv = flat_uv(p.x, p.y);
+    } else if (mapping == 1) {
+        if (a.x >= a.y && a.x >= a.z) {
+            uv = flat_uv(-p.z * sign_of(n.x), p.y);
+        } else if (a.y >= a.z) {
+            uv = flat_uv(p.x, -p.z * sign_of(n.y));
+        } else {
+            uv = flat_uv(p.x * sign_of(n.z), p.y);
+        }
+    } else {
+        float u = atan(p.x, p.z) / 6.2831853 + 0.5;
+        float v = mapping == 2
+            ? (1.0 - p.y / tex_scale) * 0.5
+            : acos(clamp(p.y / max(length(p), 1e-9), -1.0, 1.0)) / 3.1415927;
+        uv = vec2(u, v);
+    }
+    vec2 dx = dFdx(uv);
+    vec2 dy = dFdy(uv);
+    if (around) {
+        // Across the seam where u jumps from 1 to 0, its change the short
+        // way round, so the seam doesn't pick the smallest mipmap.
+        float u2 = fract(uv.x + 0.5);
+        float dx2 = dFdx(u2);
+        float dy2 = dFdy(u2);
+        dx.x = abs(dx2) < abs(dx.x) ? dx2 : dx.x;
+        dy.x = abs(dy2) < abs(dy.x) ? dy2 : dy.x;
+    }
+    return to_linear(textureGrad(body_tex, uv, dx, dy).rgb);
+}
+
 void main() {
     vec3 to_eye = cam - v_world;
     float t = length(to_eye);
@@ -120,6 +182,9 @@ void main() {
     }
 
     vec3 base = albedo;
+    if (mapping >= 0) {
+        base = body_colour();
+    }
     if (textured == 1) {
         vec4 t = texture(tex, v_uv);
         if (t.a < 0.5) {

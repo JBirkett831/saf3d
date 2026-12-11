@@ -9,8 +9,8 @@ use crate::{
         text_edit::{font_name, solid},
     },
     scene::{
-        Align, BEVEL_STYLES, BevelStyle, Brush, Lamp, LampShape, Material, Object, ObjectKind,
-        Pattern, Quality, Shape, Style, TerrainSpec, TextSpec, presets,
+        Align, BEVEL_STYLES, BevelStyle, Brush, Lamp, LampShape, Mapping, Material, Object,
+        ObjectKind, Pattern, Quality, Shape, Style, TerrainSpec, TextSpec, presets,
     },
     ui::{
         balls::{PREVIEW_KEY, ball_key},
@@ -191,6 +191,59 @@ fn look_rows(o: &Object) -> Vec<Row> {
             )
         })
         .collect()
+}
+
+/// The material pill's mapping chips.
+const MAPPINGS: [(Mapping, &str); 4] = [
+    (Mapping::Flat, "Flat"),
+    (Mapping::Box, "Box"),
+    (Mapping::Cylinder, "Cylinder"),
+    (Mapping::Sphere, "Sphere"),
+];
+
+/// A picture's name in its row, in characters.
+const PICTURE_NAME_SHOWN: usize = 12;
+
+/// The material pill's picture rows: `Picture…`; or with a picture, its
+/// name and `Remove`, the Mapping chips and Picture scale.
+fn picture_rows(ed: &Editor, m: &Material) -> Vec<Row> {
+    let Some(t) = &m.texture else {
+        return vec![button("Picture…", Control::TexturePick)];
+    };
+    let name = if t.name.is_empty() {
+        "Picture"
+    } else {
+        &t.name
+    };
+    let mut shown: String = name.chars().take(PICTURE_NAME_SHOWN).collect();
+    if name.chars().count() > PICTURE_NAME_SHOWN {
+        shown.push('…');
+    }
+    vec![
+        Row::Cells(vec![
+            (shown, Target::Control(Control::TexturePick), false),
+            (
+                "Remove".into(),
+                Target::Control(Control::TextureRemove),
+                false,
+            ),
+        ]),
+        Row::ChipLines(
+            "Mapping",
+            MAPPINGS
+                .iter()
+                .map(|(mp, name)| {
+                    (
+                        name.to_string(),
+                        Target::Control(Control::TextureMapping(*mp)),
+                        t.mapping == *mp,
+                    )
+                })
+                .collect(),
+            2,
+        ),
+        num(ed, Control::TextureScale, "Picture scale", ""),
+    ]
 }
 
 /// Preset beads per row in the material pill, and their pitch.
@@ -662,7 +715,10 @@ impl B<'_> {
         let grid_rows = all.len().div_ceil(PER_ROW);
         let (lw, rw) = (230.0, 200.0);
         let w = PAD * 3.0 + lw + rw;
-        let left = grid_rows as f32 * PITCH + ROW + 108.0 + ROW;
+        // Under the ball: the picture rows, then Save as preset….
+        let extra = picture_rows(ed, m);
+        let extra_h: f32 = extra.iter().map(Row::height).sum();
+        let left = grid_rows as f32 * PITCH + ROW + 108.0 + extra_h + ROW;
         let right = ROW * (1.0 + 5.0 + 8.0);
         // A terrain's band is named first, as the object pill names its
         // object (R42).
@@ -801,8 +857,17 @@ impl B<'_> {
             );
         }
 
+        // The picture texture, after the numbers.
+        self.rows(
+            (x0 + lw / 2.0, y + 108.0),
+            lw,
+            extra,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+
         // Keeping it.
-        let sy = y + 108.0 + ROW / 2.0;
+        let sy = y + 108.0 + extra_h + ROW / 2.0;
         match &ed.naming_preset {
             Some(name) => self.row(
                 (x0 + lw / 2.0, sy),

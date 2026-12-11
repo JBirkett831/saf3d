@@ -25,8 +25,8 @@ use crate::{
         store::{Claim, Id, Recent, Store},
     },
     scene::{
-        Align, BevelStyle, Gel, Lamp, LampShape, Layout, Material, ObjectKind, Pattern, Quality,
-        Rgb, Scene, Shape, TextSpec, Transform, presets,
+        Align, BevelStyle, Gel, Lamp, LampShape, Layout, Mapping, Material, ObjectKind, Pattern,
+        Quality, Rgb, Scene, Shape, TextSpec, Transform, presets,
     },
     terrain,
     trace::{Frame, Prepared, bound, first_hit, shapes::stretch},
@@ -297,6 +297,10 @@ pub enum OpenFor {
     /// Then [`Editor::add_heightmap`] for the terrain selected when asked
     /// (see [`Editor::selected_terrain`]).
     Heightmap,
+    /// A picture texture for the material the pill edits: kept as a
+    /// picture (see [`text_edit::keep_picture`]), then
+    /// [`Editor::set_texture`].
+    Texture,
 }
 
 /// The scene bead's pill.
@@ -585,6 +589,12 @@ pub enum Control {
     GelScale,
     /// A material's mirror blur.
     ReflectionBlur,
+    /// A material's picture texture: its scale, then its buttons.
+    TextureScale,
+    /// Picture…: ask for a picture texture.
+    TexturePick,
+    TextureRemove,
+    TextureMapping(Mapping),
     // The Effects pill: each effect's number, then its switch.
     SunSize,
     Aperture,
@@ -1814,6 +1824,17 @@ impl Editor {
                 self.camera_step();
             }
             Control::Pattern(p) => self.edit_material(|m| m.pattern = p),
+            Control::TexturePick => {
+                if self.edited_material().is_some() {
+                    self.out.push(Effect::PickOpen(OpenFor::Texture));
+                }
+            }
+            Control::TextureRemove => self.edit_material(|m| m.texture = None),
+            Control::TextureMapping(mapping) => self.edit_material(|m| {
+                if let Some(t) = &mut m.texture {
+                    t.mapping = mapping;
+                }
+            }),
             Control::Gel(p) => self.edit_lamp(|l| {
                 l.gel = (p != Pattern::None).then(|| Gel {
                     pattern: p,

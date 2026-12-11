@@ -8,11 +8,12 @@ pub mod sample;
 mod shade;
 pub mod shapes;
 pub mod sky;
+pub mod surface;
 
 pub use ray::{Hit, Ray, Span};
 pub use shapes::{Prepared, bound, first_hit, intersect};
 
-use crate::geom::{Geom, geom_of};
+use crate::geom::{Geom, Picture, geom_of, texture_of};
 use crate::scene::material::{Material, Pattern, Rgb};
 use crate::scene::presets::preset;
 use crate::scene::{
@@ -23,6 +24,7 @@ use rayon::prelude::*;
 use sample::hash;
 use sky::SkyShade;
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -36,6 +38,9 @@ struct Obj {
     m: Material,
     /// A terrain's look, which replaces `m`.
     look: Option<TerrainLook>,
+    /// The picture textures its material (or terrain bands) name that
+    /// could be read, by asset name. Empty without a texture.
+    texs: Vec<(String, Arc<Picture>)>,
 }
 
 impl Obj {
@@ -62,17 +67,48 @@ impl Obj {
         }
     }
 
-    /// Surface colour of material `m` at object-space `local`: a picture's
-    /// own colour, or the material's (with its pattern).
-    fn colour(&self, m: &Material, local: Vec3) -> Rgb {
+    /// Surface colour of material `m` at `hit`: a picture's own colour, or
+    /// the material's (its texture, else its colour with its pattern).
+    fn colour(&self, m: &Material, hit: &Hit) -> Rgb {
         match &self.geom {
             Geom::Picture(pg) => {
-                let t = pg.texel_at(local);
+                let t = pg.texel_at(hit.local);
                 [t[0], t[1], t[2]]
             }
-            _ => pattern::surface_colour(m, local),
+            _ => {
+                let Some(t) = &m.texture else {
+                    return pattern::surface_colour(m, hit.local);
+                };
+                let pic = self.texs.iter().find(|(n, _)| *n == t.asset);
+                surface::surface_at(m, hit.local, self.normal_in(hit), pic.map(|p| &*p.1)).colour
+            }
         }
     }
+
+    /// `hit`'s normal in object space (not unit): the world one back
+    /// through the object's turn and size. An endless plane or slab
+    /// ignores those, so its world normal is its own.
+    fn normal_in(&self, hit: &Hit) -> Vec3 {
+        match self.geom {
+            Geom::Prim(Shape::Ground | Shape::Water | Shape::Slab | Shape::CloudPlane) => hit.n,
+            _ => Mat3::from_mat4(self.p.m).transpose() * hit.n,
+        }
+    }
+}
+
+/// The readable pictures that `m`'s texture and a terrain's bands name.
+fn textures_for(m: &Material, look: Option<&TerrainLook>) -> Vec<(String, Arc<Picture>)> {
+    let bands = look.map(|l| [&l.flats, &l.cliffs, &l.peaks]);
+    let mut out: Vec<(String, Arc<Picture>)> = Vec::new();
+    for m in std::iter::once(m).chain(bands.into_iter().flatten()) {
+        if let Some(t) = &m.texture
+            && !out.iter().any(|(n, _)| *n == t.asset)
+            && let Some(pic) = texture_of(&t.asset)
+        {
+            out.push((t.asset.clone(), pic));
+        }
+    }
+    out
 }
 
 /// How a lamp's light leaves it.
@@ -295,14 +331,16 @@ impl Tracer {
                 // A logo, picture or terrain whose asset is missing is left out.
                 kind => {
                     if let Some(geom) = geom_of(kind) {
+                        let look = match kind {
+                            ObjectKind::Terrain(t) => Some(t.look.clone()),
+                            _ => None,
+                        };
                         objs.push(Obj {
                             p: Prepared::new(o.id, &geom, world),
                             geom,
+                            texs: textures_for(&o.material, look.as_ref()),
                             m: o.material.clone(),
-                            look: match kind {
-                                ObjectKind::Terrain(t) => Some(t.look.clone()),
-                                _ => None,
-                            },
+                            look,
                         });
                     }
                 }
@@ -339,6 +377,14 @@ impl Tracer {
     #[cfg(test)]
     pub(crate) fn nearest_hit(&self, ray: &Ray) -> Option<(u64, f32)> {
         self.nearest(ray).map(|(i, h, _)| (self.objs[i].p.id, h.t))
+    }
+
+    /// The surface colour where `ray` first hits, unlit.
+    #[cfg(test)]
+    pub(crate) fn hit_colour(&self, ray: &Ray) -> Option<Rgb> {
+        let (i, h, _) = self.nearest(ray)?;
+        let o = &self.objs[i];
+        Some(o.colour(&o.material(&h), &h))
     }
 
     /// The camera ray through picture point (`fx`, `fy`), in pixels from the top left.

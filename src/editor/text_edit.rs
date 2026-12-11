@@ -17,8 +17,8 @@ use crate::{
     },
     io::assets,
     scene::{
-        Bevel, BevelStyle, LogoSpec, Material, ModelSpec, ObjectKind, PictureSpec, Scene, TextSpec,
-        Transform, presets,
+        Bevel, BevelStyle, LogoSpec, Mapping, Material, ModelSpec, ObjectKind, PictureSpec, Scene,
+        TextSpec, Texture, Transform, presets,
     },
 };
 
@@ -437,6 +437,28 @@ impl Editor {
             ..Material::default()
         };
         self.add_object(kind, matte, Some(stem(name, "Picture")));
+    }
+
+    /// Give the material the pill edits (the selected object's, or the
+    /// terrain band it's open for) picture file `name`, already kept as
+    /// picture asset `asset` (the app kept it after
+    /// `Effect::PickOpen(OpenFor::Texture)`), as one undo step. A first
+    /// picture wraps the object Box-wise at scale 1; a new one keeps the
+    /// mapping and scale.
+    pub fn set_texture(&mut self, name: &str, asset: String) {
+        let name = stem(name, "Picture");
+        self.edit_material(|m| {
+            let (mapping, scale) = m
+                .texture
+                .as_ref()
+                .map_or((Mapping::Box, 1.0), |t| (t.mapping, t.scale));
+            m.texture = Some(Texture {
+                asset,
+                mapping,
+                scale,
+                name,
+            });
+        });
     }
 
     /// Add model file `name`, kept as `asset` with `parts` (see

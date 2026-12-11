@@ -3,7 +3,8 @@ use crate::{
     editor::*,
     io::store::Store,
     scene::{
-        Brush, Material, ObjectKind, Pattern, PictureSpec, Shape, Style, TerrainSpec, TextSpec,
+        Brush, Mapping, Material, ObjectKind, Pattern, PictureSpec, Shape, Style, TerrainSpec,
+        TextSpec,
     },
     trace::Frame,
 };
@@ -705,6 +706,78 @@ fn material_pill_copy_and_controls() {
     // Naming a preset shows what's typed.
     e.naming_preset = Some("Sh".into());
     assert!(texts(&build(&e, WIN)).iter().any(|t| t.contains("Sh|")));
+}
+
+#[test]
+fn material_pill_rows() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    e.selected = Some(id);
+    e.set_tool(Some(Tool::Select));
+    e.material_open = true;
+    // No picture: a Picture… button after Reflection blur, nothing more.
+    let s = build(&e, WIN);
+    in_order(&s, &["Reflection blur", "Picture…", "Save as preset…"]);
+    assert!(has(&s, Target::Control(Control::TexturePick)));
+    assert!(!texts(&s).iter().any(|t| t.starts_with("Mapping")));
+    assert!(!has(&s, Target::Control(Control::TextureRemove)));
+    assert!(!has(&s, Target::Control(Control::TextureScale)));
+    // A picture: its name with Remove, the Mapping chips and its scale.
+    e.set_texture("Bricks.png", "00000000000000aa-1.png".into());
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Reflection blur",
+            "Bricks",
+            "Remove",
+            "Mapping",
+            "Flat",
+            "Box",
+            "Cylinder",
+            "Sphere",
+            "Picture scale",
+            "Save as preset…",
+        ],
+    );
+    assert!(!texts(&s).iter().any(|t| t.starts_with("Picture…")));
+    for c in [
+        Control::TextureRemove,
+        Control::TextureScale,
+        Control::TextureMapping(Mapping::Flat),
+        Control::TextureMapping(Mapping::Box),
+        Control::TextureMapping(Mapping::Cylinder),
+        Control::TextureMapping(Mapping::Sphere),
+    ] {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+    // Only the mapping in use is lit (Box by default).
+    let lit: Vec<_> = s
+        .items
+        .iter()
+        .zip(s.items.iter().skip(1))
+        .filter_map(|(a, b)| match (a, b) {
+            (Item::Pill { alpha, .. }, Item::Label { text, .. }) if *alpha == 0.9 => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(lit.contains(&"Box") && !lit.contains(&"Flat"), "{lit:?}");
+    assert!(texts(&s).iter().any(|t| t == "Picture scale  1.00"));
+    // Every row of the tallest material pill is inside the drop.
+    for win in [(800.0, 600.0), (960.0, 680.0), (1200.0, 800.0)] {
+        e.on(Input::Resize(win), None);
+        let s = build(&e, win);
+        for i in &s.items {
+            if let Item::Pill { x, y, w, h, .. } = *i {
+                for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    let p = (x + sx * w / 2.0, y + sy * h / 2.0);
+                    assert!(inside_oval(p, win), "pill {x},{y} {w}x{h} {win:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
