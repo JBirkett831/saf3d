@@ -20,6 +20,9 @@ serde_json = "1.0.157"
 zbus = "5"
 percent-encoding = "2.3.2"
 resvg = "0.45"
+fontdb = "0.23"
+ttf-parser = "0.25"
+rustybuzz = "0.20"
 rustix = { version = "1", features = ["fs"] }
 glam = { version = "0.30", features = ["serde"] }
 rayon = "1"

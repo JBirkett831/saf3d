@@ -1758,6 +1758,7 @@ name = "saf3d"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "fontdb",
  "fontdue",
  "glam",
  "glow",
@@ -1769,9 +1770,11 @@ dependencies = [
  "rayon",
  "resvg",
  "rustix 1.1.6",
+ "rustybuzz",
  "serde",
  "serde_json",
  "tempfile",
+ "ttf-parser",
  "winit",
  "zbus",
 ]
