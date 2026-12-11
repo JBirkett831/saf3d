@@ -235,7 +235,8 @@ fn copy_in_order() {
             "Area light",
             "Text",
             "Logo…",
-            "Picture…"
+            "Picture…",
+            "Model…"
         ]
     );
     let menu: Vec<_> = ObjectAction::MENU.iter().map(|a| a.label(true)).collect();
@@ -3836,4 +3837,121 @@ fn time_of_day_reads_the_sun_elevation() {
     let k = &scene(&e).sky;
     assert!((k.sun_elevation - el).abs() < 1.5, "{}", k.sun_elevation);
     assert!(k.time.is_some());
+}
+
+#[test]
+fn add_model_one_step_and_fits_2_units() {
+    let (mut e, _d) = open();
+    assets::test_dir();
+    let n = scene(&e).objects.len();
+    let fx = click(&mut e, Target::Add(AddItem::Model));
+    assert!(fx.contains(&Effect::PickOpen(OpenFor::Model)), "{fx:?}");
+    assert_eq!(scene(&e).objects.len(), n, "nothing added yet");
+    // A 4 × 2 × 1 box, far off, in two parts.
+    let file = "v 10 5 3\nv 14 5 3\nv 14 7 3\nv 10 7 4\n\
+                usemtl Side\nf 1 2 3\nusemtl Top\nf 1 3 4\n";
+    let (asset, parts) = text_edit::keep_model("Big Box.obj", file.as_bytes()).unwrap();
+    assert_eq!(
+        parts.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(),
+        ["Side", "Top"]
+    );
+    let (at, _) = e.placement();
+    e.add_model("Big Box.obj", asset.clone(), &parts);
+    let s = scene(&e);
+    assert_eq!(s.objects.len(), n + 3);
+    let g = e.selected.expect("the model is selected");
+    assert_eq!(obj(&e, g).kind, ObjectKind::Group);
+    assert_eq!(obj(&e, g).name, "Big Box");
+    let kids = s.children(g);
+    assert_eq!(kids.len(), 2);
+    for (i, k) in kids.iter().enumerate() {
+        let o = obj(&e, *k);
+        assert_eq!(
+            o.kind,
+            ObjectKind::Model(crate::scene::ModelSpec {
+                asset: asset.clone(),
+                part: i as u32
+            })
+        );
+        assert_eq!(o.name, parts[i].0);
+        assert_eq!(o.material, parts[i].1);
+    }
+    // 2 units at its longest, on the ground, centred where things are added.
+    let (lo, hi) = world_bounds(s, g).expect("bounds");
+    assert!(((hi - lo).max_element() - 2.0).abs() < 1e-4, "{lo} {hi}");
+    assert!(lo.y.abs() < 1e-4, "rests on y = 0: {lo}");
+    let mid = (lo + hi) / 2.0;
+    assert!(
+        (mid.x - at.x).abs() < 1e-4 && (mid.z - at.z).abs() < 1e-4,
+        "{mid} {at}"
+    );
+    // Turning or sizing it works about its middle.
+    let gp = obj(&e, g).at.pos;
+    assert!(gp.distance(mid) < 1e-4, "{gp} {mid}");
+    assert_eq!(e.note.as_ref().unwrap().0, "Imported 2 parts.");
+    e.undo();
+    assert_eq!(scene(&e).objects.len(), n, "one undo step");
+
+    // Problems come back as the notes.
+    assert_eq!(
+        text_edit::keep_model("x.obj", b"junk").unwrap_err(),
+        "Saf3D can't open that model."
+    );
+    let mut big = String::from("v 0 0 0\nv 1 0 0\nv 0 1 0\nf");
+    big.push_str(&" 1".repeat(crate::geom::model::TRI_MAX + 3));
+    assert_eq!(
+        text_edit::keep_model("big.obj", big.as_bytes()).unwrap_err(),
+        "That model is too big (largest is 2 million triangles)."
+    );
+}
+
+/// What a 500-part model costs: reading it, adding it, and each frame's
+/// `layout()` and bead build, before and after. `cargo test --release
+/// model_500_parts_cost -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn model_500_parts_cost() {
+    use std::fmt::Write as _;
+    let (mut e, _d) = open();
+    assets::test_dir();
+    let frame = |e: &Editor| {
+        let mut lay = Vec::new();
+        let mut beads = Vec::new();
+        for _ in 0..51 {
+            let t = Instant::now();
+            std::hint::black_box(scene(e).layout());
+            lay.push(t.elapsed().as_secs_f64() * 1e3);
+            let t = Instant::now();
+            std::hint::black_box(crate::ui::build::build(e, WIN));
+            beads.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        lay.sort_by(f64::total_cmp);
+        beads.sort_by(f64::total_cmp);
+        (lay[25], beads[25])
+    };
+    let before = frame(&e);
+    let mut file = String::new();
+    for i in 0..500 {
+        let b = i * 3;
+        let _ = write!(
+            file,
+            "v {i} 0 0\nv {i}.5 0 0\nv {i} 1 0\nusemtl m{i}\nf {} {} {}\n",
+            b + 1,
+            b + 2,
+            b + 3
+        );
+    }
+    let t = Instant::now();
+    let (asset, parts) = text_edit::keep_model("many.obj", file.as_bytes()).unwrap();
+    let keep = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    e.add_model("many.obj", asset, &parts);
+    let add = t.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(scene(&e).objects.len(), 2 + 1 + 500);
+    let after = frame(&e);
+    eprintln!(
+        "keep_model {keep:.2} ms, add_model {add:.2} ms; median layout {:.3} → {:.3} ms, \
+         bead build {:.3} → {:.3} ms",
+        before.0, after.0, before.1, after.1
+    );
 }

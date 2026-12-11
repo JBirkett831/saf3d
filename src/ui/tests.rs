@@ -143,7 +143,8 @@ fn add_menu_order() {
             "Area light",
             "Text",
             "Logo…",
-            "Picture…"
+            "Picture…",
+            "Model…"
         ]
     );
     let order: Vec<_> = s

@@ -2,6 +2,7 @@
 
 pub mod bvh;
 pub mod extrude;
+pub mod model;
 pub mod outline;
 pub mod picture;
 pub mod terrain_mesh;
@@ -16,7 +17,7 @@ use glam::{Vec2, Vec3};
 
 use crate::io::assets;
 use crate::mesh::Mesh;
-use crate::scene::{ObjectKind, Scene, Shape};
+use crate::scene::{ModelSpec, ObjectKind, Scene, Shape};
 
 /// What the tracer, the preview and export see of an object.
 #[derive(Clone, Debug)]
@@ -26,7 +27,8 @@ pub enum Geom {
     Picture(Arc<PictureGeom>),
 }
 
-/// An extruded text or logo, or a terrain slab, in object space.
+/// An extruded text or logo, a terrain slab or a model's part, in object
+/// space.
 #[derive(Debug)]
 pub struct MeshGeom {
     pub mesh: Mesh,
@@ -150,16 +152,19 @@ fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
     f(guard.get_or_insert_with(Cache::default))
 }
 
-/// The geometry of `kind`: `None` for lights, groups and (until models
-/// load) models, and for a logo, picture or
-/// terrain whose asset is missing or can't be read. Texts, logos, pictures
-/// and terrains are built once and cached by `geom_key`; the cache keeps
-/// the most recently used, up to 128 of them and 8M triangles.
+/// The geometry of `kind`: `None` for lights and groups, and for a logo,
+/// picture, terrain or model whose asset is missing or can't be read.
+/// Texts, logos, pictures and terrains are built once and cached by
+/// `geom_key`; the cache keeps the most recently used, up to 128 of them
+/// and 8M triangles. A model's parts are kept apart (see [`model_parts`]).
 pub fn geom_of(kind: &ObjectKind) -> Option<Geom> {
     match kind {
         ObjectKind::Shape(s) => return Some(Geom::Prim(*s)),
-        // shortcut: models get geometry with the model loader (stage 4a task 7).
-        ObjectKind::Light(_) | ObjectKind::Group | ObjectKind::Model(_) => return None,
+        ObjectKind::Light(_) | ObjectKind::Group => return None,
+        ObjectKind::Model(m) => {
+            let parts = model_parts(&m.asset)?;
+            return parts.get(m.part as usize).cloned().map(Geom::Mesh);
+        }
         _ => {}
     }
     let key = geom_key(kind)?;
@@ -222,6 +227,62 @@ fn build(kind: &ObjectKind, key: u64) -> Option<Geom> {
             return None;
         }
     })
+}
+
+/// A model's parts, in order.
+pub type Parts = Arc<[Arc<MeshGeom>]>;
+
+/// Models read so far, by asset name, the most recently used last.
+static MODELS: Mutex<Vec<(String, Parts)>> = Mutex::new(Vec::new());
+/// The most models kept (with [`CACHE_TRIS`] between them; the newest
+/// one is always kept).
+const MODELS_MAX: usize = 32;
+
+/// The parts of model asset `name`, each as its own mesh: the file is read
+/// once for all of them, then kept with the most recently used 32 models
+/// (up to 8M triangles). `None` if it's missing or can't be read.
+pub fn model_parts(name: &str) -> Option<Parts> {
+    {
+        let mut kept = MODELS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = kept.iter().position(|(n, _)| n == name) {
+            let e = kept.remove(i);
+            let parts = e.1.clone();
+            kept.push(e);
+            return Some(parts);
+        }
+    }
+    // Read outside the lock: a big model mustn't hold up the others.
+    let ext = name.rsplit_once('.')?.1;
+    let bytes = std::fs::read(assets::path(name)?).ok()?;
+    let parts = model::parse_model(&bytes, ext).ok()?;
+    Some(remember_model(name, parts.into_iter().map(|p| p.mesh)))
+}
+
+/// Keeps `meshes` as model asset `name`'s parts, in order: what an import
+/// does with the parts it has just read, so they aren't read again.
+pub fn remember_model(name: &str, meshes: impl IntoIterator<Item = Mesh>) -> Parts {
+    let parts: Parts = meshes
+        .into_iter()
+        .enumerate()
+        .map(|(i, mesh)| {
+            let kind = ObjectKind::Model(ModelSpec {
+                asset: name.to_string(),
+                part: i as u32,
+            });
+            Arc::new(MeshGeom::new(mesh, geom_key(&kind).unwrap_or_default()))
+        })
+        .collect();
+    let tris = |p: &[Arc<MeshGeom>]| p.iter().map(|g| g.mesh.tri.len()).sum::<usize>();
+    let mut kept = MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(n, _)| n != name);
+    kept.push((name.to_string(), parts.clone()));
+    while kept.len() > 1
+        && (kept.len() > MODELS_MAX
+            || kept.iter().map(|(_, p)| tris(p)).sum::<usize>() > CACHE_TRIS)
+    {
+        kept.remove(0);
+    }
+    parts
 }
 
 /// Whether a logo, picture or terrain in `scene` (shown or hidden) names an
@@ -402,6 +463,40 @@ mod tests {
         let (lo, hi) = a.bounds();
         assert!(lo.distance(Vec3::new(-1.0, 0.0, -1.0)) < 1e-3, "{lo}");
         assert!(hi.distance(Vec3::new(1.0, 0.25, 1.0)) < 1e-3, "{hi}");
+    }
+
+    /// A model's file is read once for all its parts; each part is its
+    /// own mesh, keyed like any other kind.
+    #[test]
+    fn model_parts_share_one_read() {
+        assets::test_dir();
+        let obj = b"v 0 0 0\nv 1 0 0\nv 0 2 0\nusemtl a\nf 1 2 3\nusemtl b\nf 3 2 1\n";
+        let asset = assets::put(obj, "obj").unwrap();
+        let part = |i| {
+            ObjectKind::Model(crate::scene::ModelSpec {
+                asset: asset.clone(),
+                part: i,
+            })
+        };
+        let (Some(Geom::Mesh(a)), Some(Geom::Mesh(b))) = (geom_of(&part(0)), geom_of(&part(1)))
+        else {
+            panic!("model parts are meshes");
+        };
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(a.key, geom_key(&part(0)).unwrap());
+        let (lo, hi) = a.bounds();
+        assert!(lo.abs().max_element() < 1e-4, "{lo}");
+        assert!(hi.distance(Vec3::new(1.0, 2.0, 0.0)) < 1e-4, "{hi}");
+        let parts = model_parts(&asset).expect("cached");
+        assert_eq!(parts.len(), 2);
+        assert!(Arc::ptr_eq(&parts[0], &a) && Arc::ptr_eq(&parts[1], &b));
+        assert!(Arc::ptr_eq(&parts, &model_parts(&asset).unwrap()));
+        assert!(geom_of(&part(2)).is_none(), "no such part");
+        let gone = ObjectKind::Model(crate::scene::ModelSpec {
+            asset: format!("{:016x}-1.obj", 1),
+            part: 0,
+        });
+        assert!(geom_of(&gone).is_none(), "a missing asset");
     }
 
     #[test]

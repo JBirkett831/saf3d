@@ -100,10 +100,6 @@ fn prim_box(s: Shape) -> Option<(Vec3, Vec3)> {
 /// Object `id`'s world box (lowest corner first): its own box through its
 /// world matrix, or for a group the union of everything in it. `None` for
 /// a light, an endless plane, a missing asset or an empty group.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "model placement (stage 4a task 7) uses it")
-)]
 pub(crate) fn world_bounds(s: &Scene, id: u64) -> Option<(Vec3, Vec3)> {
     world_bounds_in(s, &s.layout(), id)
 }
@@ -116,7 +112,10 @@ fn world_bounds_in(s: &Scene, lay: &Layout, id: u64) -> Option<(Vec3, Vec3)> {
         return s
             .descendants(id)
             .into_iter()
-            .filter(|d| s.get(*d).is_some_and(|o| o.kind != ObjectKind::Group))
+            .filter(|d| {
+                lay.index(*d)
+                    .is_some_and(|i| s.objects[i].kind != ObjectKind::Group)
+            })
             .filter_map(|d| world_bounds_in(s, lay, d))
             .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
     }
@@ -293,6 +292,8 @@ pub enum Effect {
 pub enum OpenFor {
     Logo,
     Picture,
+    /// Then [`text_edit::keep_model`] and [`Editor::add_model`].
+    Model,
     /// Then [`Editor::add_heightmap`] for the terrain selected when asked
     /// (see [`Editor::selected_terrain`]).
     Heightmap,
@@ -453,11 +454,13 @@ pub enum AddItem {
     Logo,
     /// Picks a picture first.
     Picture,
+    /// Picks an OBJ or glTF file first.
+    Model,
     Terrain,
 }
 
 impl AddItem {
-    pub const MENU: [AddItem; 18] = [
+    pub const MENU: [AddItem; 19] = [
         AddItem::Shape(Shape::Sphere),
         AddItem::Shape(Shape::Cube),
         AddItem::Shape(Shape::Cylinder),
@@ -476,6 +479,7 @@ impl AddItem {
         AddItem::Text,
         AddItem::Logo,
         AddItem::Picture,
+        AddItem::Model,
     ];
 
     pub fn label(self) -> &'static str {
@@ -497,6 +501,7 @@ impl AddItem {
             AddItem::Text => "Text",
             AddItem::Logo => "Logo…",
             AddItem::Picture => "Picture…",
+            AddItem::Model => "Model…",
             AddItem::Terrain => "Terrain",
         }
     }
@@ -1310,6 +1315,7 @@ impl Editor {
         let (kind, material) = match item {
             AddItem::Logo => return self.out.push(Effect::PickOpen(OpenFor::Logo)),
             AddItem::Picture => return self.out.push(Effect::PickOpen(OpenFor::Picture)),
+            AddItem::Model => return self.out.push(Effect::PickOpen(OpenFor::Model)),
             AddItem::Terrain => return self.add_terrain(),
             AddItem::Light | AddItem::SpotLight | AddItem::SquareLight | AddItem::AreaLight => {
                 let shape = match item {
@@ -1337,6 +1343,19 @@ impl Editor {
         self.add_object(kind, material, None);
     }
 
+    /// Where the view's centre ray meets the ground (else 6 units ahead),
+    /// and the ray's direction: where new things go.
+    fn placement(&self) -> (Vec3, Vec3) {
+        let ray = self
+            .view
+            .ray_at((self.win.0 / 2.0, self.win.1 / 2.0), self.win);
+        let t = (ray.d.y < -1e-6)
+            .then(|| -ray.o.y / ray.d.y)
+            .filter(|t| *t > 0.0)
+            .unwrap_or(ADD_AHEAD);
+        (ray.at(t), ray.d)
+    }
+
     /// Add an object where the view's centre ray meets the ground (else 6
     /// units ahead), resting on y = 0 by the bottom of its bounds; a light
     /// floats 3 up, and a terrain's near edge is there instead of its
@@ -1357,16 +1376,9 @@ impl Editor {
         // Typing in progress is its own undo step, before this one.
         self.finish_typing();
         self.font_search = None;
-        let ray = self
-            .view
-            .ray_at((self.win.0 / 2.0, self.win.1 / 2.0), self.win);
-        let t = (ray.d.y < -1e-6)
-            .then(|| -ray.o.y / ray.d.y)
-            .filter(|t| *t > 0.0)
-            .unwrap_or(ADD_AHEAD);
-        let mut p = ray.at(t);
+        let (mut p, d) = self.placement();
         // A terrain reaches away from the view, its near edge there (R43).
-        let ahead = glam::Vec2::new(ray.d.x, ray.d.z);
+        let ahead = glam::Vec2::new(d.x, d.z);
         if matches!(kind, ObjectKind::Terrain(_)) && ahead.length() > 1e-4 {
             let a = ahead.normalize();
             // How far its centre is from its edge, along `a`.

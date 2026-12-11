@@ -7,15 +7,18 @@ use std::path::Path;
 
 use glam::Vec3;
 
-use super::{Control, Editor, Key, Mods, NAME_MAX, Side};
+use super::{Control, Editor, Key, Mods, NAME_MAX, Side, world_bounds};
 use crate::{
     geom::{
         Geom, Picture, geom_of, missing_assets,
+        model::{ModelProblem, parse_model},
         outline::{self, SvgProblem},
+        remember_model,
     },
     io::assets,
     scene::{
-        Bevel, BevelStyle, LogoSpec, Material, ObjectKind, PictureSpec, Scene, TextSpec, presets,
+        Bevel, BevelStyle, LogoSpec, Material, ModelSpec, ObjectKind, PictureSpec, Scene, TextSpec,
+        Transform, presets,
     },
 };
 
@@ -32,6 +35,8 @@ pub const CANT_OPEN_SVG: &str = "Saf3D can't open that SVG.";
 pub const NOTHING_FILLED: &str = "That SVG has no filled shapes to make solid.";
 pub const LINES_LEFT_OUT: &str =
     "Lines in the SVG are left out; only filled shapes are made solid.";
+pub const CANT_OPEN_MODEL: &str = "Saf3D can't open that model.";
+pub const MODEL_TOO_BIG: &str = "That model is too big (largest is 2 million triangles).";
 pub const MISSING: &str = "A picture or logo this scene uses is missing.";
 
 /// The font list: what's searched for, and the first match shown.
@@ -105,6 +110,30 @@ pub fn keep_picture(bytes: &[u8]) -> Result<(String, f32), String> {
     let asset = assets::put(&pic.encode_png(), "png")
         .map_err(|e| format!("That file couldn't be kept: {e}"))?;
     Ok((asset, pic.aspect()))
+}
+
+/// Model file `name` (`.obj`, `.glb` or `.gltf`; an OBJ already through
+/// [`crate::geom::model::with_mtl`]) read, kept as an asset and its parts' meshes cached: the
+/// asset and each part's name and material, or the note to show. Slow for
+/// big files, so the app runs it on the picker's thread and then calls
+/// [`Editor::add_model`].
+pub fn keep_model(name: &str, bytes: &[u8]) -> Result<(String, Vec<(String, Material)>), String> {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let parts = parse_model(bytes, &ext).map_err(|e| match e {
+        ModelProblem::Unreadable => CANT_OPEN_MODEL.to_string(),
+        ModelProblem::TooBig => MODEL_TOO_BIG.to_string(),
+    })?;
+    let asset = assets::put(bytes, &ext).map_err(|e| format!("That file couldn't be kept: {e}"))?;
+    let (meshes, rest): (Vec<_>, Vec<_>) = parts
+        .into_iter()
+        .map(|p| (p.mesh, (p.name, p.material)))
+        .unzip();
+    remember_model(&asset, meshes);
+    Ok((asset, rest))
 }
 
 /// A file's name without its folder or extension, for an object's name.
@@ -408,6 +437,69 @@ impl Editor {
             ..Material::default()
         };
         self.add_object(kind, matte, Some(stem(name, "Picture")));
+    }
+
+    /// Add model file `name`, kept as `asset` with `parts` (see
+    /// [`keep_model`]), as one undo step, selected: a group named for the
+    /// file, with a thing per part. It's centred on the group, sized to 2
+    /// units at its longest and rests on the ground where things are added.
+    /// Nothing without a scene or parts.
+    pub fn add_model(&mut self, name: &str, asset: String, parts: &[(String, Material)]) {
+        if self.scene.is_none() || parts.is_empty() {
+            return;
+        }
+        // Typing in progress is its own undo step, before this one.
+        self.finish_typing();
+        self.font_search = None;
+        let (at, _) = self.placement();
+        let cap = |s: &str| s.chars().take(NAME_MAX).collect::<String>();
+        let mut group = None;
+        self.edit(|s| {
+            let g = s.add(ObjectKind::Group, Transform::default(), Material::default());
+            let mut kids = Vec::new();
+            for (i, (n, m)) in parts.iter().enumerate() {
+                let spec = ModelSpec {
+                    asset: asset.clone(),
+                    part: i as u32,
+                };
+                let material = Material {
+                    name: cap(&m.name),
+                    ..m.clone()
+                };
+                let id = s.add(ObjectKind::Model(spec), Transform::default(), material);
+                if let Some(o) = s.get_mut(id) {
+                    o.name = cap(n);
+                    o.parent = Some(g);
+                }
+                kids.push(id);
+            }
+            // With the group where it is (at the origin, size 1), its world
+            // box is the model's own.
+            let (mid, half, k) = match world_bounds(s, g) {
+                Some((lo, hi)) => {
+                    let long = (hi - lo).max_element();
+                    let k = if long > 1e-6 { 2.0 / long } else { 1.0 };
+                    ((lo + hi) / 2.0, (hi.y - lo.y) / 2.0, k)
+                }
+                None => (Vec3::ZERO, 0.0, 1.0),
+            };
+            for id in kids {
+                if let Some(o) = s.get_mut(id) {
+                    o.at.pos = -mid;
+                }
+            }
+            if let Some(o) = s.get_mut(g) {
+                o.name = stem(name, "Model");
+                o.at.pos = Vec3::new(at.x, half * k, at.z);
+                o.at.set_size(Vec3::splat(k));
+            }
+            group = Some(g);
+        });
+        self.select(group);
+        self.say(match parts.len() {
+            1 => "Imported 1 part.".to_string(),
+            n => format!("Imported {n} parts."),
+        });
     }
 
     /// After opening a kept scene: say if a logo or picture file is

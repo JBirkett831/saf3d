@@ -26,7 +26,7 @@ use crate::{
         ObjectAction, OpenFor, SceneAction, Target, Tool,
         render_job::RenderThread,
         terrain_edit::{CANT_OPEN_HEIGHTMAP, ERODING, MISSING_TERRAIN},
-        text_edit::{CANT_OPEN, CANT_OPEN_SVG, FILE_MAX, keep_picture},
+        text_edit::{CANT_OPEN, CANT_OPEN_MODEL, CANT_OPEN_SVG, FILE_MAX, keep_picture},
     },
     geom::geom_of,
     io::{
@@ -346,6 +346,8 @@ fn prepare(
     Some(match kind {
         OpenFor::Logo => Ok(Picked::Logo { name, svg: bytes }),
         OpenFor::Heightmap => unreachable!("a heightmap goes to `prepare_heightmap`"),
+        // shortcut: the model picker comes with stage 4a task 8.
+        OpenFor::Model => unreachable!("no model picker yet"),
         OpenFor::Picture => keep_picture(&bytes).map(|(asset, aspect)| {
             let spec = PictureSpec {
                 asset: asset.clone(),
@@ -387,6 +389,7 @@ fn read_picked(
                 OpenFor::Logo => "logo",
                 OpenFor::Picture => "picture",
                 OpenFor::Heightmap => "heightmap",
+                OpenFor::Model => "model",
             };
             return Some(Err(format!("Couldn't add the {what}: {e}.")));
         }
@@ -395,6 +398,7 @@ fn read_picked(
         OpenFor::Logo => CANT_OPEN_SVG,
         OpenFor::Picture => CANT_OPEN,
         OpenFor::Heightmap => CANT_OPEN_HEIGHTMAP,
+        OpenFor::Model => CANT_OPEN_MODEL,
     };
     let name = path
         .file_name()
@@ -568,6 +572,8 @@ impl App {
                         let _ = proxy.send_event(Msg::Opened(file));
                     });
                 }
+                // shortcut: the model picker comes with stage 4a task 8.
+                Effect::PickOpen(OpenFor::Model) => {}
                 Effect::PickOpen(kind) => {
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
@@ -576,7 +582,9 @@ impl App {
                             OpenFor::Picture => {
                                 portal::open_file("Add a picture", &PICTURE_FILTERS)
                             }
-                            OpenFor::Heightmap => unreachable!("a heightmap has its own picker"),
+                            OpenFor::Heightmap | OpenFor::Model => {
+                                unreachable!("a heightmap or model has its own picker")
+                            }
                         };
                         let file = prepare(kind, read_picked(picked, kind, FILE_MAX));
                         let _ = proxy.send_event(Msg::Opened(file));
