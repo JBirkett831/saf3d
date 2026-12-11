@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context as _, anyhow};
+use anyhow::anyhow;
 use glam::{Mat3, Mat4, Vec2, Vec3};
 use glow::HasContext;
 
@@ -361,10 +361,32 @@ pub struct Preview {
     meshes: HashMap<MeshKey, GpuMesh>,
     /// 3D frames drawn, to free meshes that go unused.
     frames: u64,
+    failed: Failed,
     /// Screen-space marks, rebuilt each draw: positions only.
     flat_vao: glow::VertexArray,
     flat_vbo: glow::Buffer,
     frame: Option<FrameTex>,
+}
+
+/// Keys whose mesh couldn't be made (a missing or unreadable asset, a
+/// failed upload) and the frame each failed: not tried again for
+/// `KEEP_FRAMES` frames.
+#[derive(Default)]
+struct Failed(HashMap<MeshKey, u64>);
+
+impl Failed {
+    fn waiting(&self, key: MeshKey, now: u64) -> bool {
+        self.0.get(&key).is_some_and(|&at| now - at < KEEP_FRAMES)
+    }
+
+    fn add(&mut self, key: MeshKey, now: u64) {
+        self.0.insert(key, now);
+    }
+
+    /// Forgets failures old enough to try again.
+    fn sweep(&mut self, now: u64) {
+        self.0.retain(|_, at| now - *at < KEEP_FRAMES);
+    }
 }
 
 /// One body to draw this frame.
@@ -415,6 +437,7 @@ impl Preview {
             line,
             meshes: HashMap::new(),
             frames: 0,
+            failed: Failed::default(),
             flat_vao,
             flat_vbo,
             frame: None,
@@ -537,6 +560,7 @@ impl Preview {
             }
             keep
         });
+        self.failed.sweep(now);
 
         let (mut glassy, solid): (Vec<_>, Vec<_>) =
             items.into_iter().partition(|i| see_through(i.m));
@@ -687,7 +711,7 @@ impl Preview {
 
     /// Upload `kind`'s mesh (and a picture's texture) if it isn't yet, and
     /// mark it used this frame. Its key, or `None` for a light, a missing
-    /// asset or a failed upload.
+    /// or unreadable asset or a failed upload (tried again after a while).
     fn ensure(&mut self, gl: &glow::Context, kind: &ObjectKind) -> Option<MeshKey> {
         let key = mesh_key(kind)?;
         let now = self.frames;
@@ -695,7 +719,14 @@ impl Preview {
             m.seen = now;
             return Some(key);
         }
-        let up = match geom_of(kind)? {
+        if self.failed.waiting(key, now) {
+            return None;
+        }
+        let Some(geom) = geom_of(kind) else {
+            self.failed.add(key, now);
+            return None;
+        };
+        let up = match geom {
             Geom::Prim(s) => upload(gl, &mesh_for(&s), None),
             Geom::Mesh(g) => upload(gl, &g.mesh, None),
             Geom::Picture(g) => upload(gl, &picture_quad(g.half), Some(&g.pic)).map(|mut m| {
@@ -711,6 +742,7 @@ impl Preview {
             }
             Err(err) => {
                 eprintln!("saf3d: preview mesh: {err:#}");
+                self.failed.add(key, now);
                 None
             }
         }
@@ -997,11 +1029,32 @@ fn upload(gl: &glow::Context, m: &Mesh, pic: Option<&Picture>) -> anyhow::Result
         .flatten()
         .flat_map(|i| i.to_ne_bytes())
         .collect();
-    // SAFETY: context current; objects made here are used only with it.
+    if pic.is_some_and(|p| !picture_fits(p)) {
+        return Err(anyhow!("picture size doesn't match its pixels"));
+    }
+    // SAFETY: context current; objects made here are used only with it,
+    // and all of them are deleted again if any can't be made.
     unsafe {
-        let vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
+        let (vao, vbo, ebo) = (
+            gl.create_vertex_array(),
+            gl.create_buffer(),
+            gl.create_buffer(),
+        );
+        let tex = pic.map(|_| gl.create_texture()).transpose();
+        let (Ok(vao), Ok(vbo), Ok(ebo), Ok(tex)) = (&vao, &vbo, &ebo, &tex) else {
+            if let Ok(a) = vao {
+                gl.delete_vertex_array(a);
+            }
+            for b in [vbo, ebo].into_iter().flatten() {
+                gl.delete_buffer(b);
+            }
+            if let Ok(Some(t)) = tex {
+                gl.delete_texture(t);
+            }
+            return Err(anyhow!("couldn't make the GL objects for a preview mesh"));
+        };
+        let (vao, vbo, ebo, tex) = (*vao, *vbo, *ebo, *tex);
         gl.bind_vertex_array(Some(vao));
-        let vbo = gl.create_buffer().map_err(|e| anyhow!(e))?;
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &verts, glow::STATIC_DRAW);
         gl.enable_vertex_attrib_array(0);
@@ -1010,12 +1063,13 @@ fn upload(gl: &glow::Context, m: &Mesh, pic: Option<&Picture>) -> anyhow::Result
         gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 32, 12);
         gl.enable_vertex_attrib_array(2);
         gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 32, 24);
-        let ebo = gl.create_buffer().map_err(|e| anyhow!(e))?;
         gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
         gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &idx, glow::STATIC_DRAW);
         gl.bind_vertex_array(None);
-        let tex = pic.map(|p| upload_picture(gl, p)).transpose()?;
-        Ok::<_, anyhow::Error>(GpuMesh {
+        if let (Some(t), Some(p)) = (tex, pic) {
+            fill_picture(gl, t, p);
+        }
+        Ok(GpuMesh {
             vao,
             vbo,
             ebo,
@@ -1025,15 +1079,17 @@ fn upload(gl: &glow::Context, m: &Mesh, pic: Option<&Picture>) -> anyhow::Result
             seen: 0,
         })
     }
-    .context("uploading a preview mesh")
 }
 
-/// `p` as a mipmapped texture, colour premultiplied by alpha so filtering
-/// doesn't bleed in the colour of clear pixels (the shader divides it out).
-fn upload_picture(gl: &glow::Context, p: &Picture) -> anyhow::Result<glow::Texture> {
-    if p.w == 0 || p.h == 0 || p.rgba.len() != p.w as usize * p.h as usize * 4 {
-        return Err(anyhow!("picture size doesn't match its pixels"));
-    }
+/// Whether `p`'s pixels are its width × height, and it has some.
+fn picture_fits(p: &Picture) -> bool {
+    p.w > 0 && p.h > 0 && p.rgba.len() == p.w as usize * p.h as usize * 4
+}
+
+/// Fills `tex` with `p` (which `picture_fits`), mipmapped, colour
+/// premultiplied by alpha so filtering doesn't bleed in the colour of
+/// clear pixels (the shader divides it out).
+fn fill_picture(gl: &glow::Context, tex: glow::Texture, p: &Picture) {
     let mut px = p.rgba.clone();
     for c in px.as_chunks_mut::<4>().0 {
         let a = u32::from(c[3]);
@@ -1041,10 +1097,9 @@ fn upload_picture(gl: &glow::Context, p: &Picture) -> anyhow::Result<glow::Textu
             *v = ((u32::from(*v) * a + 127) / 255) as u8;
         }
     }
-    // SAFETY: context current; the texture is made here, and the pixel
-    // slice is w*h*4 bytes (checked above).
+    // SAFETY: context current; the texture belongs to it, and the pixel
+    // slice is w*h*4 bytes (`picture_fits`).
     unsafe {
-        let tex = gl.create_texture().map_err(|e| anyhow!(e))?;
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
@@ -1068,7 +1123,6 @@ fn upload_picture(gl: &glow::Context, p: &Picture) -> anyhow::Result<glow::Textu
             glow::PixelUnpackData::Slice(Some(&px)),
         );
         gl.generate_mipmap(glow::TEXTURE_2D);
-        Ok(tex)
     }
 }
 
@@ -1141,6 +1195,31 @@ mod tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn failed_keys_wait_before_another_try() {
+        let k = MeshKey::Geom(7);
+        let mut f = Failed::default();
+        assert!(!f.waiting(k, 10));
+        f.add(k, 10);
+        assert!(f.waiting(k, 11) && f.waiting(k, 10 + KEEP_FRAMES - 1));
+        assert!(!f.waiting(k, 10 + KEEP_FRAMES));
+        assert!(!f.waiting(MeshKey::Geom(8), 11));
+        f.sweep(10 + KEEP_FRAMES);
+        assert!(f.0.is_empty());
+    }
+
+    #[test]
+    fn pictures_checked_before_upload() {
+        let pic = |w, h, n| Picture {
+            w,
+            h,
+            rgba: vec![0; n],
+        };
+        assert!(picture_fits(&pic(2, 3, 24)));
+        assert!(!picture_fits(&pic(2, 3, 23)));
+        assert!(!picture_fits(&pic(0, 3, 0)));
     }
 
     #[test]
