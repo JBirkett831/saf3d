@@ -86,6 +86,19 @@ pub fn spec(c: Control) -> Option<Num> {
     })
 }
 
+/// The hour (R58) whose sun stands at `sky`'s elevation: the morning one
+/// while its azimuth is under 180°, else the evening one; with the sun at
+/// or under the horizon, the hour its azimuth stands for.
+fn hour_of_sun(sky: &crate::scene::Sky) -> f32 {
+    let az = sky.sun_azimuth.rem_euclid(360.0);
+    if sky.sun_elevation <= 0.0 {
+        return az / 15.0;
+    }
+    // Inverts Sky::set_time's elevation = 60·sin(π(t − 6)/12).
+    let k = 12.0 * (sky.sun_elevation / 60.0).min(1.0).asin() / std::f32::consts::PI;
+    if az < 180.0 { 6.0 + k } else { 18.0 - k }
+}
+
 impl Editor {
     /// What a number row shows now; `None` when it has nothing to show
     /// (no scene, or no selected object of the right kind).
@@ -124,11 +137,7 @@ impl Editor {
             CloudCover => s.sky.cloud_cover,
             CloudHeight => s.sky.cloud_height,
             Ambient => s.sky.ambient,
-            // With no time set, the hour the sun's azimuth stands for.
-            TimeOfDay => s
-                .sky
-                .time
-                .unwrap_or(s.sky.sun_azimuth.rem_euclid(360.0) / 15.0),
+            TimeOfDay => s.sky.time.unwrap_or_else(|| hour_of_sun(&s.sky)),
             SunGlow => s.sky.glow,
             MoonPhase => s.sky.moon_phase,
             StarDensity => s.sky.star_density,

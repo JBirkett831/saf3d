@@ -3746,8 +3746,10 @@ fn time_of_day_row_moves_sun() {
     let (mut e, _d) = open();
     e.set_tool(Some(Tool::Sky));
     assert_eq!(scene(&e).sky.time, None);
-    // With no time set, the row reads the hour from the sun's azimuth.
-    assert_eq!(e.number(Control::TimeOfDay), Some(9.0));
+    // With no time set, the row reads the hour for the sun's elevation
+    // (R58): 35° in the morning (azimuth 135°).
+    let want = 6.0 + 12.0 * (35.0f32 / 60.0).asin() / std::f32::consts::PI;
+    assert!((e.number(Control::TimeOfDay).unwrap() - want).abs() < 1e-4);
     type_in(&mut e, Control::TimeOfDay, "18");
     let sky = &scene(&e).sky;
     assert_eq!(sky.time, Some(18.0));
@@ -3806,4 +3808,32 @@ fn sky_switches_and_numbers_are_undoable() {
         (k.glow, k.moon_phase, k.star_density, k.rainbow_strength),
         (0.4, 0.25, 0.75, 0.3)
     );
+}
+
+/// R58: with no time set, the row reads the hour that matches the sun's
+/// elevation (morning or evening by its azimuth), so nudging it moves the
+/// sun smoothly; a sun at or under the horizon reads azimuth / 15.
+#[test]
+fn time_of_day_reads_the_sun_elevation() {
+    let (mut e, _d) = open();
+    let mut at = |az: f32, el: f32| {
+        let k = &mut e.scene.as_mut().unwrap().sky;
+        (k.sun_azimuth, k.sun_elevation, k.time) = (az, el, None);
+        e.number(Control::TimeOfDay).unwrap()
+    };
+    let pi = std::f32::consts::PI;
+    let morning = 6.0 + 12.0 * (0.5f32).asin() / pi;
+    assert!((at(100.0, 30.0) - morning).abs() < 1e-4);
+    assert!((at(260.0, 30.0) - (24.0 - morning)).abs() < 1e-4);
+    assert!((at(150.0, 60.0) - 12.0).abs() < 1e-4);
+    assert!((at(150.0, 80.0) - 12.0).abs() < 1e-4, "above 60° is noon");
+    assert!((at(150.0, 0.0) - 10.0).abs() < 1e-4);
+    assert!((at(300.0, -5.0) - 20.0).abs() < 1e-4);
+    // A nudge moves the sun only a step's worth (0.1 h ≈ 1.3° here).
+    let (az, el) = (135.0, 35.0);
+    at(az, el);
+    e.nudge(Control::TimeOfDay, 1.0);
+    let k = &scene(&e).sky;
+    assert!((k.sun_elevation - el).abs() < 1.5, "{}", k.sun_elevation);
+    assert!(k.time.is_some());
 }

@@ -26,6 +26,7 @@ const float STAR_SHARE = 0.04;
 const float STAR_RADIUS = 0.0010472; // 0.06 degrees
 const uint STAR_SEED = 0x5a3d57a5u;
 const float PI = 3.14159265;
+const float RAINBOW_BRIGHT = 1.0; // sky::RAINBOW_BRIGHT
 
 // sample::hash and sample::unit.
 uint sky_hash(uint v) {
@@ -97,7 +98,7 @@ vec3 sky_moon(vec3 c, vec3 d) {
     float y = dot(d, up) / MOON_RADIUS;
     float z = sqrt(max(1.0 - x * x - y * y, 0.0));
     float th = PI * (1.0 - moon_phase);
-    float lit = smoothstep(-0.08, 0.08, x * sin(th) + z * cos(th));
+    float lit = smoothstep(0.0, 0.16, x * sin(th) + z * cos(th));
     return mix(c, vec3(0.010, 0.012, 0.016) + vec3(1.3, 1.32, 1.4) * lit, a);
 }
 
@@ -132,7 +133,7 @@ vec3 sky_background(vec3 d) {
         float bow_ang = degrees(acos(clamp(-dot(d, sun_dir), -1.0, 1.0)));
         float t = (bow_ang - 41.0) / 2.0;
         if (t > 0.0 && t < 1.0) {
-            c += sun_light * sky_bow(t) * rainbow * sin(PI * t) * above;
+            c += sun_light * sky_bow(t) * rainbow * RAINBOW_BRIGHT * sin(PI * t) * above;
         }
     }
     return c + sun_light * k;

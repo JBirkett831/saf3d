@@ -35,7 +35,7 @@ const STAR_SHARE: f32 = 0.04;
 const STAR_RADIUS_DEG: f32 = 0.06;
 const STAR_SEED: u32 = 0x5a3d_57a5;
 /// The primary bow: its radius round the anti-solar point, its width
-/// (degrees), and how bright it is at full strength.
+/// (degrees), and how bright it is at full strength (also in sky.frag).
 const RAINBOW_DEG: f32 = 42.0;
 const RAINBOW_WIDTH_DEG: f32 = 2.0;
 const RAINBOW_BRIGHT: f32 = 1.0;
@@ -296,7 +296,8 @@ impl SkyShade {
         let (x, y) = (d.dot(m.right) / r, d.dot(m.up) / r);
         let z = (1.0 - x * x - y * y).max(0.0).sqrt();
         let th = std::f32::consts::PI * (1.0 - m.phase);
-        let lit = smoothstep(-0.08, 0.08, x * th.sin() + z * th.cos());
+        // One-sided, so a new moon's limb (where the light grazes) stays dark.
+        let lit = smoothstep(0.0, 0.16, x * th.sin() + z * th.cos());
         let face = [0, 1, 2].map(|i| EARTHSHINE[i] + MOON_FACE[i] * lit);
         mix(c, face, a)
     }
@@ -1002,6 +1003,68 @@ mod tests {
                 .map(|i| lum(bow_at(&t, i as f32 * 0.1)).abs())
                 .fold(0.0, f32::max);
             assert!(max < 1e-5, "sun at {el}°: {max}");
+        }
+    }
+
+    /// A new moon's limb is no brighter than the sky round it.
+    #[test]
+    fn new_moon_has_no_bright_rim() {
+        let s = Sky {
+            sun_azimuth: 100.0,
+            moon: true,
+            moon_phase: 0.0,
+            ..flat_up(-20.0)
+        };
+        let sh = SkyShade::new(&s);
+        let plain = SkyShade::new(&Sky {
+            moon: false,
+            ..s.clone()
+        });
+        let r = MOON_RADIUS_DEG;
+        for k in [0.0, 0.5, 0.9, 1.0, 1.05] {
+            for side in [0.0f32, 90.0, 180.0, 270.0] {
+                let a = side.to_radians();
+                let d = dir_at(
+                    280.0 + k * r * a.cos() / 20f32.to_radians().cos(),
+                    20.0 + k * r * a.sin(),
+                );
+                let (v, sky) = (
+                    lum(sh.background(Vec3::ZERO, d)),
+                    lum(plain.background(Vec3::ZERO, d)),
+                );
+                assert!(v < 2.0 * sky.max(0.01), "{k}r at {side}°: {v} vs sky {sky}");
+            }
+        }
+        // A full moon is lit right out to its edge's fade.
+        let full = SkyShade::new(&Sky {
+            moon_phase: 1.0,
+            ..s.clone()
+        });
+        let edge = lum(full.background(Vec3::ZERO, dir_at(280.0, 20.0 + 0.8 * r)));
+        assert!(edge > 3.0, "{edge}");
+    }
+
+    /// Sky light's view of the sky: no moon disc and no stars.
+    #[test]
+    fn diffuse_has_no_moon_or_stars() {
+        let s = Sky {
+            sun_azimuth: 100.0,
+            moon: true,
+            stars: true,
+            star_density: 1.0,
+            ..flat_up(-20.0)
+        };
+        let sh = SkyShade::new(&s);
+        let bare = SkyShade::new(&Sky {
+            moon: false,
+            stars: false,
+            ..s.clone()
+        });
+        let md = sh.moon_dir();
+        assert!(lum(sh.background(Vec3::ZERO, md)) > lum(bare.background(Vec3::ZERO, md)) + 1.0);
+        assert_eq!(sh.diffuse(Vec3::ZERO, md), bare.background(Vec3::ZERO, md));
+        for d in sky_patch().iter().step_by(7) {
+            assert_eq!(sh.diffuse(Vec3::ZERO, *d), bare.background(Vec3::ZERO, *d));
         }
     }
 

@@ -752,7 +752,7 @@ fn sky_pill_new_rows() {
         &s,
         &[
             "Ambient",
-            "Time of day  9.0 h",
+            "Time of day  8.4 h",
             "Sun glow  0.00",
             "Moon",
             "Stars",
