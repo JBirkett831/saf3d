@@ -208,13 +208,15 @@ impl Editor {
         terrain::load(&t.heights)
     }
 
-    /// The nearest visible terrain under `at`, and where on it (object x, z).
-    fn terrain_under(&self, at: (f32, f32)) -> Option<(u64, Vec2)> {
+    /// The nearest visible terrain under `at` (only terrain `only`, if
+    /// given), and where on it (object x, z). Naming one keeps the other
+    /// terrains' heights out of the load cache on every pointer move.
+    fn terrain_under(&self, at: (f32, f32), only: Option<u64>) -> Option<(u64, Vec2)> {
         let scene = self.scene.as_ref()?;
         let ray = self.view.ray_at(at, self.win);
         let mut best: Option<(f32, u64, Vec2)> = None;
         for o in scene.objects.iter().filter(|o| o.visible) {
-            if !matches!(o.kind, ObjectKind::Terrain(_)) {
+            if !matches!(o.kind, ObjectKind::Terrain(_)) || only.is_some_and(|id| id != o.id) {
                 continue;
             }
             let hit = match self.live_terrain() {
@@ -317,10 +319,19 @@ impl Editor {
         }
     }
 
+    /// A stroke is under way on terrain `id`: its end will write heights
+    /// made from the ones before, so nothing else may land meanwhile.
+    fn stroking(&self, id: u64) -> bool {
+        self.live_terrain().is_some_and(|(s, _)| s == id)
+    }
+
     /// An erosion of terrain `id`'s heights `from` is done, kept as
     /// `result`: it replaces them as one undo step, unless the heights have
-    /// changed since (then it's dropped).
+    /// changed since or a stroke is under way on it (then it's dropped).
     pub fn apply_erosion(&mut self, id: u64, from: &str, result: String) {
+        if self.stroking(id) {
+            return;
+        }
         let now = match self.scene.as_ref().and_then(|s| s.get(id)).map(|o| &o.kind) {
             Some(ObjectKind::Terrain(t)) => t.heights.clone(),
             _ => return,
@@ -336,8 +347,12 @@ impl Editor {
 
     /// A heightmap picked after `Effect::PickOpen(OpenFor::Heightmap)` for
     /// terrain `id` (the selected one when it was asked), kept as `asset`:
-    /// it becomes the terrain's heights, as one undo step.
+    /// it becomes the terrain's heights, as one undo step. Dropped if a
+    /// stroke is under way on it.
     pub fn add_heightmap(&mut self, id: u64, asset: String) {
+        if self.stroking(id) {
+            return;
+        }
         let res = terrain::load(&asset).map(|h| h.res);
         self.edit(|s| {
             if let Some(t) = terrain_mut(s, id) {
@@ -426,7 +441,7 @@ impl Editor {
     /// starts a stroke (with a first dab); on another terrain it selects
     /// it. True if it did either; else the press orbits.
     pub(super) fn press_terrain(&mut self, at: (f32, f32)) -> bool {
-        let Some((id, centre)) = self.terrain_under(at) else {
+        let Some((id, centre)) = self.terrain_under(at, None) else {
             return false;
         };
         if self.selected != Some(id) {
@@ -449,9 +464,7 @@ impl Editor {
         let dt = now.saturating_duration_since(st.last).as_secs_f32();
         st.last = now;
         let id = st.id;
-        if let Some((hit, centre)) = self.terrain_under(at)
-            && hit == id
-        {
+        if let Some((_, centre)) = self.terrain_under(at, Some(id)) {
             self.stroke_at(centre, dt);
         }
     }
@@ -465,8 +478,8 @@ impl Editor {
 
     fn brush_pts(&self) -> Option<Vec<(f32, f32)>> {
         let (id, t) = self.selected_terrain()?;
-        let (hit, centre) = self.terrain_under(self.pointer)?;
-        let o = self.selected_object().filter(|_| hit == id)?;
+        let (_, centre) = self.terrain_under(self.pointer, Some(id))?;
+        let o = self.selected_object()?;
         let kept;
         let h = match self.live_terrain() {
             Some((_, h)) => h,

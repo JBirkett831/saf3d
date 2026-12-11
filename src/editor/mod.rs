@@ -1753,6 +1753,9 @@ impl Editor {
     fn press(&mut self, at: (f32, f32), button: Button, on: Option<Target>) {
         self.pointer = at;
         self.run = None;
+        // Another button mid-stroke: the stroke is kept before it pans,
+        // orbits or clicks.
+        self.end_stroke();
         if on != Some(Target::Backing) {
             self.finish_rename();
             self.finish_naming();

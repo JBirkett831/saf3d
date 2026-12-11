@@ -2376,3 +2376,54 @@ fn terrain_edits_512_speed() {
     up(&mut e, p);
     println!("stroke end (keep): {:?}", t.elapsed());
 }
+
+#[test]
+fn erosion_or_heightmap_during_a_stroke_is_dropped() {
+    let (mut e, _d) = open();
+    let at = Transform {
+        size: Vec3::new(4.0, 1.0, 4.0),
+        ..Transform::default()
+    };
+    let id = put_terrain(&mut e, &Heights::flat(24, 0.2), at);
+    let (from, undo0) = (tspec(&e, id).heights.clone(), e.undo.len());
+    let eroded = terrain::keep(&Heights::flat(24, 0.1)).unwrap();
+    let imported = terrain::keep(&Heights::flat(24, 0.05)).unwrap();
+    let p = on_terrain(&e, id, Vec3::new(0.0, 0.2, 0.0));
+    e.on(down(p), None);
+    let live = e.live_terrain().unwrap().1.clone();
+    e.apply_erosion(id, &from, eroded);
+    e.add_heightmap(id, imported);
+    assert_eq!(tspec(&e, id).heights, from, "nothing lands mid-stroke");
+    up(&mut e, p);
+    let kept = terrain::load(&tspec(&e, id).heights).unwrap();
+    assert!(max_diff(&kept, &live) < 1e-4, "the stroke's heights");
+    assert_eq!(e.undo.len(), undo0 + 1);
+}
+
+#[test]
+fn a_second_button_mid_stroke_keeps_the_stroke() {
+    let (mut e, _d) = open();
+    let at = Transform {
+        size: Vec3::new(4.0, 1.0, 4.0),
+        ..Transform::default()
+    };
+    let id = put_terrain(&mut e, &Heights::flat(24, 0.2), at);
+    let p = on_terrain(&e, id, Vec3::new(0.0, 0.2, 0.0));
+    for (k, b) in [Button::Middle, Button::Secondary].into_iter().enumerate() {
+        let before = tspec(&e, id).heights.clone();
+        e.on(down(p), None);
+        assert!(e.live_terrain().is_some());
+        e.on(
+            Input::Down {
+                at: p,
+                button: b,
+                mods: Mods::default(),
+            },
+            None,
+        );
+        assert!(e.live_terrain().is_none(), "{b:?}");
+        assert_ne!(tspec(&e, id).heights, before, "{b:?} kept the stroke");
+        assert_eq!(e.undo.len(), k + 1);
+        up(&mut e, p);
+    }
+}
