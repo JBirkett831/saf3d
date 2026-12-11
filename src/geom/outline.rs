@@ -140,13 +140,13 @@ fn clean(contour: Contour) -> Option<Contour> {
     (out.len() >= 3 && signed_area(&out).abs() >= MIN_AREA).then_some(out)
 }
 
-fn signed_area(c: &[Vec2]) -> f32 {
+pub(crate) fn signed_area(c: &[Vec2]) -> f32 {
     let n = c.len();
     (0..n).map(|i| c[i].perp_dot(c[(i + 1) % n])).sum::<f32>() * 0.5
 }
 
 /// Even-odd point-in-polygon test.
-fn contains(c: &[Vec2], p: Vec2) -> bool {
+pub(crate) fn contains(c: &[Vec2], p: Vec2) -> bool {
     let mut inside = false;
     let mut j = c.len() - 1;
     for i in 0..c.len() {

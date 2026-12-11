@@ -10,6 +10,8 @@ pub struct Mesh {
     pub pos: Vec<Vec3>,
     pub normal: Vec<Vec3>,
     pub tri: Vec<[u32; 3]>,
+    /// Texture coordinates, one per vertex, or empty when the mesh has none.
+    pub uv: Vec<[f32; 2]>,
 }
 
 const SEG: u32 = 48;
