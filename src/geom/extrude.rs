@@ -75,11 +75,8 @@ pub fn extrude(outline: &Outline, depth: f32, front: Bevel, back: Bevel) -> Mesh
         .collect();
 
     let solids = solids(&contours);
-    let mut corners = corners(&contours, fs.max(bs));
-    let mut insets: Vec<f32> = rings.iter().map(|r| r.inset).filter(|&i| i > 0.0).collect();
-    insets.sort_by(f32::total_cmp);
-    insets.dedup();
-    untangle(&contours, &mut corners, &solids, &insets);
+    let insets: Vec<f32> = rings.iter().map(|r| r.inset).collect();
+    let corners = rooms(&contours, &solids, &insets);
     let mut front_faces = Vec::with_capacity(contours.len());
     let mut back_faces = Vec::with_capacity(contours.len());
     for (contour, corners) in contours.iter().zip(&corners) {
@@ -183,6 +180,17 @@ struct Edge {
     ends: [usize; 2],
 }
 
+/// Miter, room and shading for every vertex of every contour, with rooms
+/// that keep every ring at the given insets from crossing itself.
+fn rooms(contours: &[&Contour], solids: &[Vec<usize>], insets: &[f32]) -> Vec<Vec<Corner>> {
+    let mut insets: Vec<f32> = insets.iter().copied().filter(|&i| i > 0.0).collect();
+    insets.sort_by(f32::total_cmp);
+    insets.dedup();
+    let mut corners = corners(contours, insets.last().copied().unwrap_or(0.0));
+    untangle(contours, &mut corners, solids, &insets);
+    corners
+}
+
 /// Miter, room and shading for every vertex of every contour.
 fn corners(contours: &[&Contour], max_bevel: f32) -> Vec<Vec<Corner>> {
     let mut all: Vec<Corner> = Vec::new();
@@ -223,9 +231,9 @@ fn corners(contours: &[&Contour], max_bevel: f32) -> Vec<Vec<Corner>> {
         }
     }
 
-    // Nor may a vertex and an edge it moves toward close more than ROOM
-    // of the gap each: the vertex moving, or the edge's ends moving (which
-    // carry the whole edge along).
+    // Nor may a vertex and an edge it faces close more than ROOM of the gap
+    // each: the vertex moving, or the edge's ends moving (which carry the
+    // whole edge along). Pairs that only move apart don't count.
     let reach = max_bevel * MAX_MITER / ROOM;
     if reach > 0.0 {
         edges.sort_by(|e, f| e.lo.x.total_cmp(&f.lo.x));
@@ -246,7 +254,12 @@ fn corners(contours: &[&Contour], max_bevel: f32) -> Vec<Vec<Corner>> {
                 {
                     continue;
                 }
-                let gap = ROOM * segment_distance(p, e.a, e.b);
+                // Back to back across open air: neither moves toward the other.
+                let c = closest_point(p, e.a, e.b);
+                if (c - p).dot(dir) <= 0.0 && (p - c).dot(e.inward) <= 0.0 {
+                    continue;
+                }
+                let gap = ROOM * p.distance(c);
                 for w in [v, e.ends[0], e.ends[1]] {
                     let k = &mut all[w];
                     k.room = k.room.min(gap / k.miter.length());
@@ -365,10 +378,14 @@ fn visible(room: f32) -> f32 {
     if room < MIN_ROOM { 0.0 } else { room }
 }
 
-fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+fn closest_point(p: Vec2, a: Vec2, b: Vec2) -> Vec2 {
     let ab = b - a;
     let t = ((p - a).dot(ab) / ab.length_squared().max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
-    p.distance(a + ab * t)
+    a + ab * t
+}
+
+fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    p.distance(closest_point(p, a, b))
 }
 
 /// Quad strips joining each ring of one contour to the next.
@@ -800,6 +817,32 @@ mod tests {
         for t in cap.iter().filter(|t| !sliver(&m, t)) {
             assert!(area(&m, t).z >= 0.0, "front cap triangle faces back");
             assert!(t.iter().all(|&i| m.normal[i as usize].z > 0.0));
+        }
+    }
+
+    /// The room rules narrow bevels only where something is in the way: the
+    /// stem of a bold "n" keeps most of a default bevel at all four corners,
+    /// beside the notch where the arch leaves it.
+    #[test]
+    fn bevel_keeps_its_width_at_open_corners() {
+        let o = text("n", "Inter", true);
+        let contours: Vec<&Contour> = o.contours.iter().collect();
+        let b = 0.04;
+        let rooms = rooms(&contours, &solids(&contours), &[b]);
+        let mut stem = Vec::new();
+        for (c, ks) in contours.iter().zip(&rooms) {
+            let n = c.len();
+            for i in 0..n {
+                let (d0, d1) = (c[i] - c[(i + n - 1) % n], c[(i + 1) % n] - c[i]);
+                let convex_right_angle = d0.normalize().perp_dot(d1.normalize()) > 0.99;
+                if convex_right_angle && c[i].x < 0.0 {
+                    stem.push((c[i], ks[i].room));
+                }
+            }
+        }
+        assert_eq!(stem.len(), 4, "stem corners {stem:?}");
+        for (p, room) in stem {
+            assert!(room >= 0.5 * b, "corner {p:?} keeps only {room}");
         }
     }
 
