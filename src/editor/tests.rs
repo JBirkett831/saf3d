@@ -4840,3 +4840,119 @@ fn combine_undo_ungroup_duplicate() {
     assert_eq!(obj(&e, cube).combine, Combine::Cuts);
     assert_eq!(obj(&e, ball).combine, Combine::Joins);
 }
+
+/// What a 40×30 grid of view rays first hits: (object, distance).
+fn hits(e: &Editor) -> Vec<Option<(u64, f32)>> {
+    let t = crate::trace::Tracer::new(scene(e), (64, 36));
+    (0..30)
+        .flat_map(|j| (0..40).map(move |i| (i, j)))
+        .map(|(i, j)| {
+            let at = (
+                WIN.0 * (i as f32 + 0.5) / 40.0,
+                WIN.1 * (j as f32 + 0.5) / 30.0,
+            );
+            t.nearest_hit(&e.view.ray_at(at, WIN))
+        })
+        .collect()
+}
+
+fn same_hits(a: &[Option<(u64, f32)>], b: &[Option<(u64, f32)>]) {
+    for (k, (x, y)) in a.iter().zip(b).enumerate() {
+        match (x, y) {
+            (Some((i, s)), Some((j, t))) => {
+                assert_eq!(i, j, "ray {k}");
+                assert!((s - t).abs() < 1e-3, "ray {k}: {s} vs {t}");
+            }
+            _ => assert_eq!(x.is_some(), y.is_some(), "ray {k}"),
+        }
+    }
+}
+
+/// Grouping things inside a solid keeps the solid's shape (R80): two
+/// cutters become one cutting sub-group of joined parts; overlaps stay
+/// overlaps. Pulled out of different groups, they're Normal.
+#[test]
+fn grouping_in_a_solid_keeps_its_shape() {
+    use crate::scene::Combine;
+    let (mut e, _d) = open();
+    let (g, ball, cube) = sphere_and_cube(&mut e);
+    let s = e.scene.as_mut().unwrap();
+    let cube2 = s.add(
+        ObjectKind::Shape(Shape::Cube),
+        crate::scene::Transform {
+            pos: Vec3::new(-0.8, 1.3, 0.7),
+            size: Vec3::splat(0.5),
+            ..Default::default()
+        },
+        crate::scene::presets::preset("Gold").unwrap(),
+    );
+    let w = s.world_matrix(g).inverse();
+    let o = s.get_mut(cube2).unwrap();
+    o.at.pos = w.transform_point3(o.at.pos);
+    o.parent = Some(g);
+    for (id, c) in [
+        (ball, Combine::Joins),
+        (cube, Combine::Cuts),
+        (cube2, Combine::Cuts),
+    ] {
+        s.get_mut(id).unwrap().combine = c;
+    }
+    let before = hits(&e);
+    assert!(
+        before.iter().flatten().any(|(id, _)| *id == cube2),
+        "a cavity shows"
+    );
+    e.selected = Some(cube);
+    e.also = vec![cube2];
+    e.group_selection();
+    let h = e.selected.unwrap();
+    assert_eq!(obj(&e, h).parent, Some(g));
+    assert_eq!(obj(&e, h).combine, Combine::Cuts);
+    assert_eq!(obj(&e, cube).combine, Combine::Joins);
+    assert_eq!(obj(&e, cube2).combine, Combine::Joins);
+    same_hits(&before, &hits(&e));
+    // Overlaps: grouped, they and their sub-group keep the overlap.
+    e.undo();
+    let s = e.scene.as_mut().unwrap();
+    for id in [cube, cube2] {
+        s.get_mut(id).unwrap().combine = Combine::KeepsOverlap;
+    }
+    // cube2 over the cube's corner, so all three overlap.
+    let w = s.world_matrix(g).inverse();
+    s.get_mut(cube2).unwrap().at.pos = w.transform_point3(Vec3::new(0.6, 1.2, 0.5));
+    let before = hits(&e);
+    assert!(before.iter().flatten().any(|(id, _)| *id == ball));
+    e.selected = Some(cube);
+    e.also = vec![cube2];
+    e.group_selection();
+    let h = e.selected.unwrap();
+    assert_eq!(obj(&e, h).combine, Combine::KeepsOverlap);
+    assert_eq!(obj(&e, cube).combine, Combine::KeepsOverlap);
+    assert_eq!(obj(&e, cube2).combine, Combine::KeepsOverlap);
+    same_hits(&before, &hits(&e));
+    // Mixed parts: left as they are.
+    e.undo();
+    e.scene.as_mut().unwrap().get_mut(cube2).unwrap().combine = Combine::Cuts;
+    e.selected = Some(cube);
+    e.also = vec![cube2];
+    e.group_selection();
+    let h = e.selected.unwrap();
+    assert_eq!(obj(&e, h).combine, Combine::Normal);
+    assert_eq!(obj(&e, cube).combine, Combine::KeepsOverlap);
+    assert_eq!(obj(&e, cube2).combine, Combine::Cuts);
+    // From different groups: out of both, Normal, as ungrouping does.
+    e.undo();
+    let s = e.scene.as_mut().unwrap();
+    let other = s.add(ObjectKind::Group, Default::default(), Material::default());
+    let o = s.get_mut(cube2).unwrap();
+    o.at.pos = Vec3::new(-0.8, 1.3, 0.7);
+    o.parent = Some(other);
+    e.selected = Some(cube);
+    e.also = vec![cube2];
+    e.group_selection();
+    let h = e.selected.unwrap();
+    assert_eq!(obj(&e, h).parent, None);
+    assert_eq!(obj(&e, h).combine, Combine::Normal);
+    assert_eq!(obj(&e, cube).combine, Combine::Normal);
+    assert_eq!(obj(&e, cube2).combine, Combine::Normal);
+}

@@ -2700,7 +2700,8 @@ fn flat_members_hide_combine_row() {
     }
     sc.get_mut(inner).unwrap().parent = Some(plain);
     // In a group: closed bodies show it, in this order, Normal lit.
-    for k in [ball, cube, text] {
+    // A slab too: closed top and bottom (R82).
+    for k in [ball, cube, text, slab] {
         assert!(shows(&e, k), "{k}");
     }
     e.selected = Some(ball);
@@ -2709,7 +2710,7 @@ fn flat_members_hide_combine_row() {
     assert!(lit(&s).contains(&"Normal"));
     assert!(!lit(&s).contains(&"Cuts"));
     // Flat and endless things, pictures and lights don't.
-    for k in [disc, square, slab, water, clouds, pic, light] {
+    for k in [disc, square, water, clouds, pic, light] {
         assert!(!shows(&e, k), "{k}");
     }
     // A sub-group only once it has booleans of its own.

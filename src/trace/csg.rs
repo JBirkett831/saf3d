@@ -8,7 +8,7 @@
 //! boundary is the hit; the member whose boundary it is gives the material
 //! and normal (a cutter's normal flipped, on a cut).
 //!
-//! Only closed bodies take part ([`ObjectKind::can_combine`]); a sub-group
+//! Only closed bodies (and slabs) take part ([`ObjectKind::can_combine`]); a sub-group
 //! with booleans of its own takes part as one solid. Everything else in
 //! the group renders as itself.
 
@@ -16,7 +16,7 @@ use super::ray::{Hit, Ray};
 use super::shapes::{Prepared, spans};
 use super::volume::CAP;
 use crate::geom::Geom;
-use crate::scene::{Combine, ObjectKind, Scene};
+use crate::scene::{Combine, ObjectKind, Scene, Shape};
 use glam::Vec3;
 use std::collections::HashMap;
 
@@ -301,6 +301,7 @@ impl Solid {
                 return Vec::new();
             }
         }
+        let scale = ray.o.abs().max_element();
         let mut keeps = self.keeps.iter();
         let mut out = if self.joins.is_empty() {
             match keeps.next() {
@@ -314,7 +315,7 @@ impl Solid {
                 u = if u.is_empty() {
                     p
                 } else {
-                    combine(&u, &p, Op::Union)
+                    combine(&u, &p, Op::Union, scale)
                 };
             }
             u
@@ -323,7 +324,7 @@ impl Solid {
             if out.is_empty() {
                 return out;
             }
-            out = combine(&out, &k.pieces(leaves, ray), Op::Inter);
+            out = combine(&out, &k.pieces(leaves, ray), Op::Inter, scale);
         }
         for c in &self.cuts {
             if out.is_empty() {
@@ -331,7 +332,7 @@ impl Solid {
             }
             let p = c.pieces(leaves, ray);
             if !p.is_empty() {
-                out = combine(&out, &p, Op::Sub);
+                out = combine(&out, &p, Op::Sub, scale);
             }
         }
         out
@@ -386,9 +387,19 @@ impl Solid {
 /// ones fused, empty ones dropped.
 fn leaf_pieces<L: Leaves + ?Sized>(leaves: &L, i: usize, ray: &Ray) -> Vec<Piece> {
     let (p, g) = leaves.leaf(i);
+    // As `shapes::first_hit`: a slab's (and the planes') normals are the
+    // world's already, its turn and size ignored.
+    let plane = matches!(
+        g,
+        Geom::Prim(Shape::Ground | Shape::Water | Shape::Slab | Shape::CloudPlane)
+    );
     let world = |h: Hit| Bound {
         hit: Hit {
-            n: (p.normal_m * h.n).normalize_or(h.n),
+            n: if plane {
+                h.n
+            } else {
+                (p.normal_m * h.n).normalize_or(h.n)
+            },
             ..h
         },
         leaf: i,
@@ -430,11 +441,13 @@ enum Op {
     Sub,
 }
 
-/// How far a cutter is grown, for ordering only, at `t`: where a cut face
-/// lies on a base face, the cut wins (no sliver of the base is left).
-fn cut_eps(t: f32) -> f32 {
+/// How far a cutter is grown, for ordering only, at `t` along a ray whose
+/// origin is `scale` out (its largest coordinate): where a cut face lies
+/// on a base face, the cut wins (no sliver of the base is left). Far from
+/// the world's origin coordinates round coarser, so it grows with both.
+fn cut_eps(t: f32, scale: f32) -> f32 {
     if t.is_finite() {
-        1e-4 * t.abs().max(1.0)
+        1e-4 * t.abs().max(scale).max(1.0)
     } else {
         0.0
     }
@@ -447,11 +460,15 @@ struct Ev {
     b: bool,
     enter: bool,
     at: Bound,
+    /// For a stretch of `a`, the stretch.
+    of: Option<Piece>,
 }
 
 /// `a` op `b`, both sorted and disjoint; the result is too. A boundary
-/// that comes from `b` in a subtraction faces the other way.
-fn combine(a: &[Piece], b: &[Piece], op: Op) -> Vec<Piece> {
+/// that comes from `b` in a subtraction faces the other way. `scale` is
+/// the ray origin's largest coordinate (see [`cut_eps`]).
+fn combine(a: &[Piece], b: &[Piece], op: Op, scale: f32) -> Vec<Piece> {
+    let eps = |t: f32| cut_eps(t, scale);
     let mut evs: Vec<Ev> = Vec::with_capacity(2 * (a.len() + b.len()));
     for p in a {
         evs.push(Ev {
@@ -459,12 +476,14 @@ fn combine(a: &[Piece], b: &[Piece], op: Op) -> Vec<Piece> {
             b: false,
             enter: true,
             at: p.enter,
+            of: Some(*p),
         });
         evs.push(Ev {
             key: p.exit.hit.t,
             b: false,
             enter: false,
             at: p.exit,
+            of: Some(*p),
         });
     }
     // A cutter, grown a little (for ordering): stretches that then touch
@@ -474,8 +493,8 @@ fn combine(a: &[Piece], b: &[Piece], op: Op) -> Vec<Piece> {
     for p in b {
         let (mut k0, mut k1) = (p.enter.hit.t, p.exit.hit.t);
         if grow {
-            k0 -= cut_eps(k0);
-            k1 += cut_eps(k1);
+            k0 -= eps(k0);
+            k1 += eps(k1);
         }
         match bs.last_mut() {
             Some(last) if k0 <= last.1 => {
@@ -493,17 +512,21 @@ fn combine(a: &[Piece], b: &[Piece], op: Op) -> Vec<Piece> {
             b: true,
             enter: true,
             at: e0,
+            of: None,
         });
         evs.push(Ev {
             key: k1,
             b: true,
             enter: false,
             at: e1,
+            of: None,
         });
     }
     // Enters first on a tie: touching stretches join, with no gap.
     evs.sort_by(|x, y| x.key.total_cmp(&y.key).then(y.enter.cmp(&x.enter)));
     let (mut in_a, mut in_b) = (false, false);
+    // The stretch of `a` the sweep is in.
+    let mut a_now: Option<Piece> = None;
     let mut open: Option<Bound> = None;
     let mut out = Vec::new();
     for ev in evs {
@@ -511,6 +534,7 @@ fn combine(a: &[Piece], b: &[Piece], op: Op) -> Vec<Piece> {
             in_b = ev.enter;
         } else {
             in_a = ev.enter;
+            a_now = ev.of.filter(|_| ev.enter);
         }
         let inside = match op {
             Op::Union => in_a || in_b,
@@ -520,6 +544,17 @@ fn combine(a: &[Piece], b: &[Piece], op: Op) -> Vec<Piece> {
         let mut at = ev.at;
         if op == Op::Sub && ev.b {
             at.hit.n = -at.hit.n;
+            // A cutter flush against the base from outside (its face on
+            // the base's, within the allowance) leaves the base's own
+            // face there, not its own turned round.
+            if let Some(ap) = a_now {
+                let (e, x) = (ap.enter.hit.t, ap.exit.hit.t);
+                if !ev.enter && at.hit.t <= e + eps(e) {
+                    at = ap.enter;
+                } else if ev.enter && at.hit.t >= x - eps(x) {
+                    at = ap.exit;
+                }
+            }
         }
         if inside {
             if open.is_none() {
@@ -564,23 +599,28 @@ mod tests {
     fn interval_set_operations() {
         let a = [piece(0.0, 4.0, 0), piece(6.0, 8.0, 0)];
         let b = [piece(2.0, 7.0, 1)];
-        assert_eq!(ts(&combine(&a, &b, Op::Union)), vec![(0.0, 8.0, 0, 0)]);
+        assert_eq!(ts(&combine(&a, &b, Op::Union, 0.0)), vec![(0.0, 8.0, 0, 0)]);
         assert_eq!(
-            ts(&combine(&a, &b, Op::Inter)),
+            ts(&combine(&a, &b, Op::Inter, 0.0)),
             vec![(2.0, 4.0, 1, 0), (6.0, 7.0, 0, 1)]
         );
-        let sub = combine(&a, &b, Op::Sub);
+        let sub = combine(&a, &b, Op::Sub, 0.0);
         assert_eq!(ts(&sub), vec![(0.0, 2.0, 0, 1), (7.0, 8.0, 1, 0)]);
         // The cutter's faces turn round.
         assert_eq!(sub[0].exit.hit.n, Vec3::X);
         assert_eq!(sub[1].enter.hit.n, Vec3::NEG_X);
         // Endless stretches.
         let inf = [piece(1.0, f32::INFINITY, 2)];
-        assert_eq!(ts(&combine(&a, &inf, Op::Sub)), vec![(0.0, 1.0, 0, 2)]);
+        assert_eq!(ts(&combine(&a, &inf, Op::Sub, 0.0)), vec![(0.0, 1.0, 0, 2)]);
         assert_eq!(
-            ts(&combine(&inf, &b, Op::Sub)),
+            ts(&combine(&inf, &b, Op::Sub, 0.0)),
             vec![(1.0, 2.0, 2, 1), (7.0, f32::INFINITY, 1, 2)]
         );
+    }
+
+    /// A base stretch 4..8, leaf 0.
+    fn a8() -> [Piece; 1] {
+        [piece(4.0, 8.0, 0)]
     }
 
     #[test]
@@ -593,11 +633,46 @@ mod tests {
             (1.0 - 1e-6, 3.0 + 1e-6),
         ] {
             let b = [piece(t0, t1, 1)];
-            assert!(combine(&a, &b, Op::Sub).is_empty(), "{t0} {t1}");
+            assert!(combine(&a, &b, Op::Sub, 0.0).is_empty(), "{t0} {t1}");
         }
+        // A cutter flush against the base from outside leaves the base's
+        // own faces at both ends (a glass base refracts in and out of
+        // itself), a rounding off either way.
+        for d in [0.0, 1e-6, -1e-6] {
+            let before = [piece(1.0, 4.0 + d, 1)];
+            assert_eq!(
+                ts(&combine(&a8(), &before, Op::Sub, 0.0)),
+                vec![(4.0, 8.0, 0, 0)],
+                "{d}"
+            );
+            let sub = combine(&a8(), &before, Op::Sub, 0.0);
+            assert_eq!(sub[0].enter.hit.n, Vec3::NEG_X, "the base's own, unturned");
+            let after = [piece(8.0 + d, 10.0, 1)];
+            assert_eq!(
+                ts(&combine(&a8(), &after, Op::Sub, 0.0)),
+                vec![(4.0, 8.0, 0, 0)],
+                "{d}"
+            );
+            assert_eq!(combine(&a8(), &after, Op::Sub, 0.0)[0].exit.hit.n, Vec3::X);
+        }
+        // A cutter clearly into the base still makes the cut face.
+        let into = [piece(1.0, 5.0, 1)];
+        assert_eq!(
+            ts(&combine(&a8(), &into, Op::Sub, 0.0)),
+            vec![(5.0, 8.0, 1, 0)]
+        );
+        // From a ray origin far out, coordinates round coarsely: the tie
+        // allowance grows with the origin, not only with t.
+        let b = [piece(1.0 + 0.01, 3.0 - 0.01, 1)];
+        assert_eq!(
+            combine(&a, &b, Op::Sub, 0.0).len(),
+            2,
+            "slivers near the origin"
+        );
+        assert!(combine(&a, &b, Op::Sub, 1000.0).is_empty(), "none far out");
         // Touching joins leave no gap; touching overlaps, nothing.
         let b = [piece(3.0, 5.0, 1)];
-        assert_eq!(ts(&combine(&a, &b, Op::Union)), vec![(1.0, 5.0, 0, 1)]);
-        assert!(combine(&a, &b, Op::Inter).is_empty());
+        assert_eq!(ts(&combine(&a, &b, Op::Union, 0.0)), vec![(1.0, 5.0, 0, 1)]);
+        assert!(combine(&a, &b, Op::Inter, 0.0).is_empty());
     }
 }

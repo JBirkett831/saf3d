@@ -230,8 +230,23 @@ impl Editor {
                 let o = s.objects.pop().expect("just added");
                 s.objects.insert(i, o);
             }
+            // Their booleans (R80): in one group, sharing one, the new
+            // group takes it and keeps the solid's shape (cutters or
+            // joined parts join in it; overlaps stay overlaps). Pulled out
+            // of different groups, they're Normal, as ungrouping leaves
+            // them.
+            let parts: Vec<Combine> = kids
+                .iter()
+                .filter_map(|(id, _)| s.get(*id).map(|o| o.combine))
+                .collect();
+            let shared = parts.first().copied().unwrap_or_default();
+            let one =
+                up.is_some() && shared != Combine::Normal && parts.iter().all(|c| *c == shared);
             if let Some(o) = s.get_mut(g) {
                 o.parent = up;
+                if one {
+                    o.combine = shared;
+                }
             }
             let mut left = Vec::new();
             for (id, t) in kids {
@@ -239,6 +254,11 @@ impl Editor {
                     left.extend(o.parent);
                     o.at = t;
                     o.parent = Some(g);
+                    if up.is_none() {
+                        o.combine = Combine::Normal;
+                    } else if one && shared != Combine::KeepsOverlap {
+                        o.combine = Combine::Joins;
+                    }
                 }
             }
             drop_empty_groups(s, left);

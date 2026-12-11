@@ -3582,3 +3582,113 @@ fn csg_reference_speed() {
     eprintln!("reference + booleans, 1920x1080 Good: {took:?}");
     assert!(took <= Duration::from_secs(30), "took {took:?}");
 }
+
+/// A cutter flush against a glass cube from outside (its face on the
+/// cube's +x face) takes nothing away: rays in and out there meet the
+/// glass itself, so it refracts in and out of the same material.
+#[test]
+fn flush_cutter_leaves_base_face() {
+    use crate::scene::Combine::{Cuts, Joins};
+    let mut s = empty(Camera::look_at(Vec3::new(6.0, 1.0, 3.0), Vec3::ZERO, 40.0));
+    let glass = preset("Glass").unwrap();
+    let cube = add(&mut s, Shape::Cube, place(Vec3::ZERO, 1.0), glass.clone());
+    let cutter = add(
+        &mut s,
+        Shape::Cube,
+        place(Vec3::new(2.0, 0.0, 0.0), 1.0),
+        matte(GREEN),
+    );
+    let at = Transform {
+        pos: Vec3::new(0.2, 0.7, -0.3),
+        turn: Vec3::new(10.0, 25.0, 5.0),
+        size: Vec3::ONE,
+    };
+    let g = group_of(&mut s, at, &[(cube, Joins), (cutter, Cuts)]);
+    let t = Tracer::new(&s, (64, 36));
+    let w = s.world_matrix(g);
+    let dir = |v: Vec3| w.transform_vector3(v).normalize();
+    for (y, z) in [(0.3, 0.2), (-0.6, 0.7), (0.0, 0.0), (0.9, -0.9)] {
+        // In through the flush face, from beyond the cutter.
+        let ray = Ray {
+            o: w.transform_point3(Vec3::new(5.0, y, z)),
+            d: dir(Vec3::NEG_X),
+        };
+        let (id, h, inside) = t.nearest_detail(&ray).expect("the glass");
+        assert_eq!((id, inside), (cube, false), "{y} {z}");
+        assert!((h.t - 4.0).abs() < 1e-3);
+        assert!(h.n.dot(dir(Vec3::X)) > 0.999, "{:?}", h.n);
+        assert_eq!(
+            t.hit_colour(&ray).unwrap(),
+            t.hit_colour(&Ray {
+                o: w.transform_point3(Vec3::new(y, 5.0, z)),
+                d: dir(Vec3::NEG_Y),
+            })
+            .unwrap()
+        );
+        // And out through it, from inside.
+        let out = Ray {
+            o: w.transform_point3(Vec3::new(0.0, y, z)),
+            d: dir(Vec3::X),
+        };
+        let (id, h, inside) = t.nearest_detail(&out).expect("the glass");
+        assert_eq!((id, inside), (cube, true), "{y} {z}");
+        assert!((h.t - 1.0).abs() < 1e-3);
+    }
+    let img = image(&s, 64, 36);
+    assert!(img.iter().all(|c| finite(*c)));
+}
+
+/// A slab floor with a sphere cutting a pond in it (R82): the pond shows,
+/// and the slab's faces face up and down whatever the group's turn.
+#[test]
+fn slab_pond_cut_by_sphere() {
+    use crate::scene::Combine::{Cuts, Joins};
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 4.0, 6.0), Vec3::ZERO, 40.0));
+    let slab = s.add(
+        ObjectKind::Shape(Shape::Slab),
+        Transform {
+            size: Vec3::new(1.0, 2.0, 1.0),
+            ..Transform::default()
+        },
+        matte(RED),
+    );
+    let pond = add(&mut s, Shape::Sphere, place(Vec3::ZERO, 1.2), matte(GREEN));
+    let at = Transform {
+        turn: Vec3::new(0.0, 0.0, 30.0),
+        ..Transform::default()
+    };
+    group_of(&mut s, at, &[(slab, Joins), (pond, Cuts)]);
+    let t = Tracer::new(&s, (64, 36));
+    // In the pond: its floor, the sphere's inside, 1.2 down; facing up.
+    let (id, h, _) = t.nearest_detail(&down_at(0.0, 0.0)).expect("the pond");
+    assert_eq!(id, pond);
+    assert!((h.t - 6.2).abs() < 1e-3, "{}", h.t);
+    assert!(h.n.y > 0.999, "{:?}", h.n);
+    // Beside it, the slab's top, facing straight up.
+    let (id, h, _) = t.nearest_detail(&down_at(3.0, 0.5)).expect("the slab");
+    assert_eq!(id, slab);
+    assert!((h.t - 5.0).abs() < 1e-3, "{}", h.t);
+    assert_eq!(h.n, Vec3::Y);
+    // From below, its bottom (2 thick), facing straight down.
+    let up = Ray {
+        o: Vec3::new(3.0, -6.0, 0.5),
+        d: Vec3::Y,
+    };
+    let (id, h, _) = t.nearest_detail(&up).expect("the slab's bottom");
+    assert_eq!(id, slab);
+    assert!((h.t - 4.0).abs() < 1e-3, "{}", h.t);
+    assert_eq!(h.n, Vec3::NEG_Y);
+    // Under the pond the slab is cut through (the sphere reaches 1.2
+    // down, the slab 2): from below, the bottom is there.
+    let (id, _, _) = t
+        .nearest_detail(&Ray {
+            o: Vec3::new(0.0, -6.0, 0.0),
+            d: Vec3::Y,
+        })
+        .unwrap();
+    assert_eq!(id, slab);
+    let img = image(&s, 64, 36);
+    assert!(img.iter().all(|c| finite(*c)));
+    assert!(img.iter().any(|c| is_red(*c)));
+    assert!(img.iter().any(|c| c[1] > 2.0 * c[0] && c[1] > 2.0 * c[2]));
+}

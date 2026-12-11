@@ -107,20 +107,15 @@ impl ObjectKind {
     }
 
     /// It can take part in its group's solid (cut, join or keep overlap):
-    /// a closed body of its own. Flat shapes, pictures and the endless
-    /// Ground, Water, Slab and Clouds can't (a slab is closed, but endless:
-    /// left out too), nor can lights; a group can when it has booleans of
-    /// its own (see `trace::csg`).
+    /// a closed body of its own, or a slab (closed top and bottom; R82).
+    /// Flat shapes, pictures, the endless Ground, Water and Clouds, and
+    /// lights can't; a group can when it has booleans of its own (see
+    /// `trace::csg`).
     pub fn can_combine(&self) -> bool {
         match self {
             ObjectKind::Shape(s) => !matches!(
                 s,
-                Shape::Disc
-                    | Shape::Square
-                    | Shape::Ground
-                    | Shape::Water
-                    | Shape::Slab
-                    | Shape::CloudPlane
+                Shape::Disc | Shape::Square | Shape::Ground | Shape::Water | Shape::CloudPlane
             ),
             ObjectKind::Text(_)
             | ObjectKind::Logo(_)
