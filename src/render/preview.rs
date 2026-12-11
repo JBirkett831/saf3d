@@ -12,7 +12,7 @@ use glow::HasContext;
 
 use crate::editor::gizmo::Handle;
 use crate::geom::blob_mesh::blob_mesh;
-use crate::geom::terrain_mesh::terrain_mesh;
+use crate::geom::terrain_mesh::{slab, terrain_mesh};
 use crate::geom::tree;
 use crate::geom::{Geom, Picture, geom_key, geom_of, texture_of};
 use crate::mesh::{Mesh, mesh_for};
@@ -36,7 +36,7 @@ const SKY_FRAG: &str = include_str!("shaders/sky.frag");
 const LINE_FRAG: &str = include_str!("shaders/line.frag");
 
 /// Uniforms every program has (from preview.vert).
-const VERT_UNIFORMS: [&str; 10] = [
+const VERT_UNIFORMS: [&str; 11] = [
     "mvp",
     "model",
     "normal_mat",
@@ -47,6 +47,7 @@ const VERT_UNIFORMS: [&str; 10] = [
     "uv_per_unit",
     "terrain",
     "heights",
+    "lattice",
 ];
 /// From sky.frag's shared part.
 const SKY_SHARED: [&str; 11] = [
@@ -219,6 +220,8 @@ enum MeshKey {
     /// The triangles of geometry `.0` tagged `.1`.
     Part(u64, u8),
     TerrainGrid(u32),
+    /// A lattice's half: the grid's top and skirt, no bottom; drawn twice.
+    TerrainLattice(u32),
 }
 
 /// `None` for lights, groups, terrains (drawn by `grid_key`), trees (drawn
@@ -247,17 +250,30 @@ fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
 }
 
 /// The grid mesh a terrain with heights `h` draws with.
-fn grid_key(h: &Heights) -> MeshKey {
-    MeshKey::TerrainGrid(h.res.max(2))
+fn grid_key(h: &Heights, lattice: bool) -> MeshKey {
+    grid_key_res(h.res.max(2), lattice)
+}
+
+fn grid_key_res(res: u32, lattice: bool) -> MeshKey {
+    if lattice {
+        MeshKey::TerrainLattice(res)
+    } else {
+        MeshKey::TerrainGrid(res)
+    }
 }
 
 /// A terrain's fixed slab for any heights of side `res`: the slab of a
 /// grid at height 1, so y is 1 where the height applies (top and skirt
 /// top) and 0 on the base. The top's normals are zero: the vertex shader
 /// takes its height and normal from the heights texture.
-fn grid_mesh(res: u32) -> Mesh {
+fn grid_mesh(res: u32, lattice: bool) -> Mesh {
     let res = res.max(2);
-    let mut m = terrain_mesh(&Heights::flat(res, 1.0));
+    let flat = Heights::flat(res, 1.0);
+    let mut m = if lattice {
+        slab(&flat, false)
+    } else {
+        terrain_mesh(&flat)
+    };
     m.normal[..res as usize * res as usize].fill(Vec3::ZERO);
     m
 }
@@ -1127,6 +1143,7 @@ impl Preview {
         live: Option<(u64, &Heights)>,
     ) -> Option<(MeshKey, glow::Texture)> {
         let now = self.frames;
+        let lattice = matches!(kind, ObjectKind::Terrain(t) if t.symmetric);
         let (tex, grid) = match live {
             Some((lid, h)) if lid == id => {
                 // The last stroke's texture when it's the same size.
@@ -1147,7 +1164,7 @@ impl Preview {
                     res: h.res,
                     seen: now,
                 });
-                (t, grid_key(h))
+                (t, grid_key(h, lattice))
             }
             _ => {
                 let ObjectKind::Terrain(spec) = kind else {
@@ -1157,7 +1174,7 @@ impl Preview {
                 let memo = MeshKey::Geom(key);
                 if let Some(t) = self.heights.get_mut(&key) {
                     t.seen = now;
-                    (t.tex, MeshKey::TerrainGrid(t.res))
+                    (t.tex, grid_key_res(t.res, lattice))
                 } else if self.failed.waiting(memo, now) {
                     return None;
                 } else {
@@ -1175,14 +1192,14 @@ impl Preview {
                             seen: now,
                         },
                     );
-                    (t, grid_key(&h))
+                    (t, grid_key(&h, lattice))
                 }
             }
         };
-        let MeshKey::TerrainGrid(res) = grid else {
+        let (MeshKey::TerrainGrid(res) | MeshKey::TerrainLattice(res)) = grid else {
             return None;
         };
-        let grid = self.ensure_with(grid, || Some(upload(gl, &grid_mesh(res), None)))?;
+        let grid = self.ensure_with(grid, || Some(upload(gl, &grid_mesh(res, lattice), None)))?;
         Some((grid, tex))
     }
 
@@ -1380,7 +1397,22 @@ impl Preview {
                 gl.cull_face(glow::BACK);
             }
         }
+        self.draw_item(gl, it, gm);
+    }
+
+    /// Draws `gm`: a lattice's half twice, the second mirrored in y = 0
+    /// (the shader flips y and the normals; the winding flips back here).
+    fn draw_item(&self, gl: &glow::Context, it: &Item, gm: &GpuMesh) {
         draw_mesh(gl, gm);
+        if matches!(it.key, MeshKey::TerrainLattice(_)) {
+            let p = &self.mesh;
+            p.i32(gl, "lattice", 1);
+            let mirrored = it.model.determinant() < 0.0;
+            // SAFETY: context current.
+            unsafe { gl.front_face(if mirrored { glow::CCW } else { glow::CW }) }
+            draw_mesh(gl, gm);
+            p.i32(gl, "lattice", 0);
+        }
     }
 
     /// The selection's dark outline: the shape grown a few pixels, back
@@ -1417,7 +1449,7 @@ impl Preview {
                 gl.cull_face(glow::FRONT);
             }
         }
-        draw_mesh(gl, gm);
+        self.draw_item(gl, it, gm);
         p.f32(gl, "outline", 0.0);
         // SAFETY: context current. See-through shapes draw blended.
         unsafe {
@@ -2192,16 +2224,16 @@ mod tests {
             Heights::flat(64, 0.7),
             Heights::flat(128, 0.2),
         );
-        assert_eq!(grid_key(&a), MeshKey::TerrainGrid(64));
-        assert_eq!(grid_key(&a), grid_key(&b));
-        assert_ne!(grid_key(&a), grid_key(&c));
+        assert_eq!(grid_key(&a, false), MeshKey::TerrainGrid(64));
+        assert_eq!(grid_key(&a, false), grid_key(&b, false));
+        assert_ne!(grid_key(&a, false), grid_key(&c, false));
         // Terrains are off the generic geometry path.
         let t = ObjectKind::Terrain(crate::scene::TerrainSpec::new("x.png".into(), 64));
         assert_eq!(mesh_key(&t), None);
         // The grid is the slab's shape: the top (zero normals) rises to
         // the height, the skirt's top too, and the rest stays on the base.
         let res = 8;
-        let g = grid_mesh(res);
+        let g = grid_mesh(res, false);
         let top = (res * res) as usize;
         let slab = crate::geom::terrain_mesh::terrain_mesh(&Heights::flat(res, 1.0));
         assert_eq!((g.pos.len(), g.tri.len()), (slab.pos.len(), slab.tri.len()));
@@ -2216,6 +2248,22 @@ mod tests {
         assert!(g.pos.iter().any(|p| p.y == 0.0));
         let n = g.pos.len() as u32;
         assert!(g.tri.iter().flatten().all(|&i| i < n));
+    }
+
+    #[test]
+    fn lattice_grid_has_no_bottom_and_flips_in_shader() {
+        let res = 8;
+        let (half, full) = (grid_mesh(res, true), grid_mesh(res, false));
+        assert_ne!(
+            grid_key(&Heights::flat(res, 0.5), true),
+            grid_key(&Heights::flat(res, 0.5), false)
+        );
+        // The bottom fan (a centre and a ring) and its triangles are gone.
+        assert!(half.tri.len() < full.tri.len() && half.pos.len() < full.pos.len());
+        assert!(half.normal.iter().all(|n| n.y >= 0.0), "no -y bottom");
+        assert!(VERT_UNIFORMS.contains(&"lattice"));
+        assert!(PREVIEW_VERT.contains("uniform highp int lattice;"));
+        assert!(PREVIEW_VERT.contains("on.y = -on.y;"));
     }
 
     #[test]

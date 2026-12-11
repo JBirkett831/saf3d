@@ -2150,6 +2150,35 @@ fn a_press_on_another_terrain_selects_it() {
 }
 
 #[test]
+fn lattice_toggle_undo() {
+    let (mut e, _d) = open();
+    let id = add_terrain(&mut e);
+    assert!(!tspec(&e, id).symmetric);
+    let n = e.undo.len();
+    press(&mut e, Control::Lattice(true));
+    assert!(tspec(&e, id).symmetric);
+    assert_eq!(e.undo.len(), n + 1);
+    press(&mut e, Control::Lattice(true));
+    assert_eq!(e.undo.len(), n + 1, "already on does nothing");
+    // The bounds reach below y = 0, and a ray from below meets the same cell.
+    let kind = e.scene.as_ref().unwrap().get(id).unwrap().kind.clone();
+    let (lo, hi) = terrain_edit::terrain_bounds(&kind).unwrap();
+    assert_eq!(lo.y, -hi.y);
+    let h = Heights::flat(16, 0.5);
+    let mk = |from: f32| crate::trace::Ray {
+        o: Vec3::new(0.3, from, -0.2),
+        d: Vec3::new(0.0, -from.signum(), 0.0),
+    };
+    let up = terrain_edit::ray_terrain(&h, &Mat4::IDENTITY, &mk(2.0), true).unwrap();
+    let down = terrain_edit::ray_terrain(&h, &Mat4::IDENTITY, &mk(-2.0), true).unwrap();
+    assert!((up.0 - down.0).length() < 1e-4 && (up.1 - down.1).abs() < 1e-3);
+    e.undo();
+    assert!(!tspec(&e, id).symmetric);
+    e.redo();
+    assert!(tspec(&e, id).symmetric);
+}
+
+#[test]
 fn make_new_and_resolution_are_one_step_each() {
     let (mut e, _d) = open();
     let id = add_terrain(&mut e);

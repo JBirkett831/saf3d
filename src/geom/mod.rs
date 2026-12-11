@@ -213,7 +213,10 @@ pub fn is_cached(kind: &ObjectKind) -> bool {
 /// its GPU meshes by it.
 pub fn geom_key(kind: &ObjectKind) -> Option<u64> {
     if let ObjectKind::Terrain(t) = kind {
-        let id = format!("terrain\0{}\0{}", t.heights, t.res);
+        let mut id = format!("terrain\0{}\0{}", t.heights, t.res);
+        if t.symmetric {
+            id.push_str("\0lattice");
+        }
         return Some(assets::fnv1a(id.as_bytes()));
     }
     if let ObjectKind::Tree(t) = kind {
@@ -258,7 +261,11 @@ fn build(kind: &ObjectKind, key: u64) -> Option<Geom> {
         }
         ObjectKind::Terrain(t) => {
             let heights = crate::terrain::load(&t.heights)?;
-            mesh(terrain_mesh::terrain_mesh(&heights))
+            mesh(if t.symmetric {
+                terrain_mesh::lattice_mesh(&heights)
+            } else {
+                terrain_mesh::terrain_mesh(&heights)
+            })
         }
         ObjectKind::Rock(r) => mesh(rock::rock_mesh(r)),
         ObjectKind::Tree(t) => mesh(tree::tree_mesh(t)),

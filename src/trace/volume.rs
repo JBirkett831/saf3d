@@ -264,6 +264,7 @@ impl Deck {
                 geom,
                 m: Material::default(),
                 look: None,
+                lattice: false,
                 leaves: None,
                 texs: Vec::new(),
                 // Its volume is the deck's own `vol`.
@@ -513,6 +514,7 @@ mod tests {
             geom,
             m: Material::default(),
             look: None,
+            lattice: false,
             leaves: None,
             texs: Vec::new(),
             vol: Some(vol.clone()),

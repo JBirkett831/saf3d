@@ -6,6 +6,7 @@ in vec3 v_normal;
 in vec2 v_uv;
 in vec2 v_reach;
 in float v_top;
+in float v_mirror;
 in float v_height;
 in vec3 v_obj;
 in vec3 v_obj_n;
@@ -210,7 +211,8 @@ void main() {
     if (terrain == 1) {
         // The tracer's band_weights: slope from the world normal; the skirt
         // and bottom are cliffs.
-        float slope = degrees(acos(clamp(n.y, -1.0, 1.0)));
+        // A lattice's mirrored half measures its slope from -y.
+        float slope = degrees(acos(clamp(v_mirror > 0.5 ? -n.y : n.y, -1.0, 1.0)));
         float wc = v_top > 0.5 ? smoothstep(cliff_slope - 5.0, cliff_slope + 5.0, slope) : 1.0;
         float wp = smoothstep(snow_line - 0.05, snow_line + 0.05, v_height) * (1.0 - wc);
         base = mix(mix(flats, cliffs, wc), peaks, wp);

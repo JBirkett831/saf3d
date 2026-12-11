@@ -15,6 +15,31 @@ use crate::terrain::Heights;
 /// from the centre to the edge points, so it costs a few thousand
 /// triangles even at 1024.
 pub fn terrain_mesh(h: &Heights) -> Mesh {
+    slab(h, true)
+}
+
+/// The symmetric lattice over `h`: the top and skirt of [`terrain_mesh`]
+/// and the same mirrored in y = 0, with no bottom. Where the rim is above
+/// 0 the two skirts meet at y = 0 as a vertical wall; where it's 0 the top
+/// and its mirror meet. Closed, outward-facing; the lower normals are the
+/// upper ones mirrored.
+pub fn lattice_mesh(h: &Heights) -> Mesh {
+    let mut m = slab(h, false);
+    let n = m.pos.len() as u32;
+    for k in 0..n as usize {
+        let (p, q) = (m.pos[k], m.normal[k]);
+        m.pos.push(Vec3::new(p.x, -p.y, p.z));
+        m.normal.push(Vec3::new(q.x, -q.y, q.z));
+    }
+    for k in 0..m.tri.len() {
+        let [a, b, c] = m.tri[k];
+        m.tri.push([a + n, c + n, b + n]);
+    }
+    m
+}
+
+/// `terrain_mesh`'s body: with or without the flat bottom.
+pub fn slab(h: &Heights, bottom: bool) -> Mesh {
     let res = h.res.max(2);
     let n = (res - 1) as f32;
     let coord = |k: u32| -1.0 + 2.0 * k as f32 / n;
@@ -70,6 +95,9 @@ pub fn terrain_mesh(h: &Heights) -> Mesh {
         }
     }
 
+    if !bottom {
+        return m;
+    }
     // Bottom: a fan round the edge at y = 0, facing -y.
     let centre = vert(&mut m, Vec3::ZERO, Vec3::NEG_Y);
     let ring: Vec<u32> = sides
@@ -188,5 +216,27 @@ mod tests {
         // A flat terrain at zero still closes (no skirt at all).
         assert_closed(&terrain_mesh(&Heights::flat(8, 0.0)), "flat 0");
         assert_closed(&terrain_mesh(&Heights::flat(2, 0.5)), "res 2");
+    }
+
+    #[test]
+    fn lattice_closed_and_mirrored() {
+        let h = bumpy(32);
+        let m = lattice_mesh(&h);
+        assert_closed(&m, "lattice 32");
+        assert_eq!(m.normal.len(), m.pos.len());
+        // Outward: the volume is twice the slab's top half.
+        let mean = h.h.iter().sum::<f32>() / h.h.len() as f32;
+        let v = volume(&m);
+        assert!((v - 8.0 * mean).abs() < 0.2, "volume {v}, mean {mean}");
+        // Every point has its mirror, with the normal mirrored.
+        let half = m.pos.len() / 2;
+        for k in 0..half {
+            let (p, q) = (m.pos[k], m.pos[k + half]);
+            assert_eq!(q, Vec3::new(p.x, -p.y, p.z));
+            let (a, b) = (m.normal[k], m.normal[k + half]);
+            assert_eq!(b, Vec3::new(a.x, -a.y, a.z));
+        }
+        assert!(m.pos.iter().any(|p| p.y < 0.0));
+        assert_closed(&lattice_mesh(&Heights::flat(2, 0.5)), "res 2");
     }
 }

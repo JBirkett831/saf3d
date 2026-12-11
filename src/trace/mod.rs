@@ -41,6 +41,8 @@ struct Obj {
     m: Material,
     /// A terrain's look, which replaces `m`.
     look: Option<TerrainLook>,
+    /// The terrain is a symmetric lattice: its bands go by |y|.
+    lattice: bool,
     /// A tree's leaves, which replace `m` on its leaf triangles.
     leaves: Option<Material>,
     /// The picture textures its material (or terrain bands) name that
@@ -76,11 +78,16 @@ impl Obj {
         // Back to object space: the top faces +y there, the sides level
         // and the bottom -y. (A top this steep is a cliff anyway.)
         let up = (Mat3::from_mat4(self.p.m).transpose() * hit.n).normalize_or_zero();
-        if up.y <= 1e-4 {
+        // A lattice's lower half faces -y: its height and slope mirror.
+        let (up_y, n_y, h) = if self.lattice {
+            (up.y.abs(), hit.n.y.abs(), hit.local.y.abs())
+        } else {
+            (up.y, hit.n.y, hit.local.y)
+        };
+        if up_y <= 1e-4 {
             return Cow::Borrowed(&look.cliffs);
         }
-        let slope = hit.n.y.clamp(-1.0, 1.0).acos().to_degrees();
-        let h = hit.local.y;
+        let slope = n_y.clamp(-1.0, 1.0).acos().to_degrees();
         match band_weights(h, slope, look) {
             (0.0, 0.0) => Cow::Borrowed(&look.flats),
             (1.0, _) => Cow::Borrowed(&look.cliffs),
@@ -396,6 +403,7 @@ impl Tracer {
                             texs: textures_for(&o.material, look.as_ref(), leaves.as_ref()),
                             m: o.material.clone(),
                             look,
+                            lattice: matches!(kind, ObjectKind::Terrain(t) if t.symmetric),
                             leaves,
                             vol,
                             member: plan.member(i),
@@ -417,6 +425,7 @@ impl Tracer {
                 texs: textures_for(&o.material, None, None),
                 m: o.material.clone(),
                 look: None,
+                lattice: false,
                 leaves: None,
                 vol: o.material.volume.clone(),
                 member: plan.member(first),

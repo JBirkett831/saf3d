@@ -750,6 +750,8 @@ pub enum Control {
     WaterErode,
     ThermalErode,
     TerrainRes(u32),
+    /// The Terrain pill's Symmetric lattice: on or off.
+    Lattice(bool),
     ImportHeightmap,
     /// A Look row (or a tree's Bark or Leaves row): opens the material
     /// pill for that band or part.
@@ -1411,7 +1413,7 @@ impl Editor {
                 // Marched over its heights, as strokes are (R40): no mesh
                 // or BVH is built on the window thread.
                 ObjectKind::Terrain(t) => terrain::load(&t.heights)
-                    .and_then(|h| terrain_edit::ray_terrain(&h, &world, &ray))
+                    .and_then(|h| terrain_edit::ray_terrain(&h, &world, &ray, t.symmetric))
                     .map(|(_, t)| t),
                 kind => geom_of(kind).and_then(|g| {
                     let p = Prepared::new(o.id, &g, world);
@@ -2255,6 +2257,7 @@ impl Editor {
             | Control::WaterErode
             | Control::ThermalErode
             | Control::TerrainRes(_)
+            | Control::Lattice(_)
             | Control::ImportHeightmap
             | Control::Look(_) => self.terrain_control(c),
             Control::NewRock => self.new_rock(),

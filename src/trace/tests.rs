@@ -1039,6 +1039,64 @@ fn terrain_bands() {
 }
 
 #[test]
+fn lattice_bands_use_abs_height() {
+    // A flat plateau seen from above and from below: both faces take the
+    // band of |y| (peaks at 0.9, flats at 0.1), never a cliff.
+    let (flats, cliffs, peaks) = ([0.1, 0.6, 0.1], [0.5, 0.3, 0.1], [0.9, 0.9, 1.0]);
+    for (level, want, name) in [(0.9, peaks, "peaks"), (0.1, flats, "flats")] {
+        let h = crate::terrain::Heights::flat(32, level);
+        let mut kind = terrain_kind(&h, band_look([1.0; 3], [1.0; 3], [1.0; 3]));
+        let ObjectKind::Terrain(spec) = &mut kind else {
+            unreachable!()
+        };
+        spec.symmetric = true;
+        let mut s = empty(Camera::look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 40.0));
+        s.sky.sun_azimuth = 0.0;
+        s.sky.sun_elevation = 60.0;
+        let id = s.add(kind, Transform::default(), matte(RED));
+        // Camera above, then below, looking at the middle.
+        for (y, side) in [(2.5, 1.0), (-2.5, -1.0)] {
+            s.camera = Camera::look_at(Vec3::new(0.0, y, 0.5), Vec3::ZERO, 40.0);
+            let (w, hh) = (24, 24);
+            let ObjectKind::Terrain(spec) = &mut s.get_mut(id).unwrap().kind else {
+                unreachable!()
+            };
+            spec.look = band_look([1.0; 3], [1.0; 3], [1.0; 3]);
+            let white = image(&s, w, hh);
+            let ObjectKind::Terrain(spec) = &mut s.get_mut(id).unwrap().kind else {
+                unreachable!()
+            };
+            spec.look = band_look(flats, cliffs, peaks);
+            let banded = image(&s, w, hh);
+            let t = Tracer::new(&s, (w, hh));
+            let mut seen = 0;
+            for py in 0..hh {
+                for px in 0..w {
+                    let ray = t.camera_ray(px as f32 + 0.5, py as f32 + 0.5);
+                    let Some((_, hit, _)) = t.nearest(&ray) else {
+                        continue;
+                    };
+                    let p = hit.local;
+                    if p.x.abs() > 0.9 || p.z.abs() > 0.9 || p.y * side <= 0.0 {
+                        continue;
+                    }
+                    let i = (py * w + px) as usize;
+                    let got: Rgb = std::array::from_fn(|c| banded[i][c] / white[i][c].max(1e-6));
+                    for c in 0..3 {
+                        assert!(
+                            (got[c] - want[c]).abs() <= 0.1,
+                            "{name} side {side} at {p}: {got:?}, want {want:?}"
+                        );
+                    }
+                    seen += 1;
+                }
+            }
+            assert!(seen >= 20, "{name} side {side}: {seen} pixels");
+        }
+    }
+}
+
+#[test]
 fn missing_terrain_asset() {
     crate::io::assets::test_dir();
     let spec = crate::scene::TerrainSpec::new("0000000000000000-1.png".into(), 64);

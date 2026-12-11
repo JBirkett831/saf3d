@@ -1642,6 +1642,9 @@ fn terrain_pill_rows() {
         "256",
         "512",
         "1024",
+        "Symmetric lattice",
+        "Off",
+        "On",
         "Import heightmap…",
         "Look",
         "Flats",
@@ -1693,7 +1696,7 @@ fn terrain_pill_rows() {
         .iter()
         .filter(|i| matches!(i, Item::Pill { alpha, .. } if *alpha == 0.9))
         .count();
-    assert_eq!(lit, 3, "Raise, Mountains and 256");
+    assert_eq!(lit, 4, "Raise, Mountains, 256 and lattice Off");
     // A Look row opens the material pill for that band.
     e.material_open = true;
     e.material_for = MaterialFor::Cliffs;

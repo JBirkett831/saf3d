@@ -24,6 +24,8 @@ uniform vec2 uv_per_unit;
 // where the height from `heights` applies and 0 on the base, and a zero
 // `nrm` marks the top, whose normal comes from the heights too.
 uniform highp int terrain;
+// 1: a lattice's second draw, mirrored in y = 0 (y and the normals flip).
+uniform highp int lattice;
 uniform highp sampler2D heights;  // R32F, one texel per grid point (highp: read at full float)
 
 out vec3 v_world;
@@ -35,6 +37,8 @@ out vec2 v_reach;
 out float v_top;
 // A terrain's object-space height.
 out float v_height;
+// 1 on a lattice's mirrored half.
+out float v_mirror;
 // The object-space point and normal, for a picture texture's mapping.
 out vec3 v_obj;
 out vec3 v_obj_n;
@@ -48,6 +52,7 @@ void main() {
     vec3 on = nrm;
     v_top = 0.0;
     v_height = 0.0;
+    v_mirror = 0.0;
     if (terrain == 1) {
         int last = textureSize(heights, 0).x - 1;
         ivec2 c = clamp(ivec2(floor((pos.xz + 1.0) * 0.5 * float(last) + 0.5)),
@@ -67,6 +72,11 @@ void main() {
                 / (float(b.y - a.y) * cell);
             on = vec3(-dhx, 1.0, -dhz);
             v_top = 1.0;
+        }
+        if (lattice == 1) {
+            p.y = -p.y;
+            on.y = -on.y;
+            v_mirror = 1.0;
         }
     }
     v_obj = p;

@@ -129,16 +129,23 @@ pub(super) struct TerrainStroke {
 
 /// Where world ray `ray` first meets a terrain over `h` placed by world
 /// matrix `world`: the object-space (x, z) and the ray's t. A ray entering
-/// through a side or the bottom meets it there.
-pub(super) fn ray_terrain(h: &Heights, world: &Mat4, ray: &Ray) -> Option<(Vec2, f32)> {
+/// through a side or the bottom meets it there. A `lattice` is marched on
+/// |y|, so either half meets the same cell.
+pub(super) fn ray_terrain(
+    h: &Heights,
+    world: &Mat4,
+    ray: &Ray,
+    lattice: bool,
+) -> Option<(Vec2, f32)> {
     let inv = world.inverse();
     let o = inv.transform_point3(ray.o);
     let d = inv.transform_vector3(ray.d);
-    // The slab [-1, 1] x [0, 1] x [-1, 1].
+    // The slab [-1, 1] x [0, 1] x [-1, 1] (y from -1 for a lattice).
+    let floor = if lattice { -1.0 } else { 0.0 };
     let (mut t0, mut t1) = (0.0f32, f32::INFINITY);
     for (oc, dc, lo, hi) in [
         (o.x, d.x, -1.0, 1.0),
-        (o.y, d.y, 0.0, 1.0),
+        (o.y, d.y, floor, 1.0),
         (o.z, d.z, -1.0, 1.0),
     ] {
         if dc.abs() < 1e-12 {
@@ -156,7 +163,8 @@ pub(super) fn ray_terrain(h: &Heights, world: &Mat4, ray: &Ray) -> Option<(Vec2,
     }
     let above = |t: f32| {
         let p = o + d * t;
-        p.y - h.sample(p.x, p.z)
+        let y = if lattice { p.y.abs() } else { p.y };
+        y - h.sample(p.x, p.z)
     };
     let at_t = |t: f32| {
         let p = o + d * t;
@@ -190,7 +198,8 @@ pub(super) fn ray_terrain(h: &Heights, world: &Mat4, ray: &Ray) -> Option<(Vec2,
 }
 
 /// A terrain's object-space box, lowest corner first, without building its
-/// mesh: x, z in [-1, 1] and y from 0 to its highest cell. `None` if
+/// mesh: x, z in [-1, 1] and y from 0 to its highest cell (a lattice's
+/// from minus that). `None` if
 /// `kind` isn't a terrain or its heights can't be read.
 pub(super) fn terrain_bounds(kind: &ObjectKind) -> Option<(Vec3, Vec3)> {
     let ObjectKind::Terrain(t) = kind else {
@@ -200,7 +209,8 @@ pub(super) fn terrain_bounds(kind: &ObjectKind) -> Option<(Vec3, Vec3)> {
         .h
         .iter()
         .fold(0.0f32, |a, b| a.max(*b));
-    Some((Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, top, 1.0)))
+    let floor = if t.symmetric { -top } else { 0.0 };
+    Some((Vec3::new(-1.0, floor, -1.0), Vec3::new(1.0, top, 1.0)))
 }
 
 impl Editor {
@@ -246,11 +256,12 @@ impl Editor {
                 continue;
             }
             let world = scene.world_matrix(o.id);
+            let lattice = matches!(&o.kind, ObjectKind::Terrain(t) if t.symmetric);
             let hit = match self.live_terrain() {
-                Some((id, h)) if id == o.id => ray_terrain(h, &world, &ray),
+                Some((id, h)) if id == o.id => ray_terrain(h, &world, &ray, lattice),
                 _ => self
                     .heights_of(o.id)
-                    .and_then(|h| ray_terrain(&h, &world, &ray)),
+                    .and_then(|h| ray_terrain(&h, &world, &ray, lattice)),
             };
             if let Some((c, t)) = hit
                 && best.is_none_or(|b| t < b.0)
@@ -315,6 +326,7 @@ impl Editor {
                 let h = generate(t.style, t.res, t.roughness, t.seed);
                 self.set_heights(id, h);
             }
+            Control::Lattice(on) if on != t.symmetric => self.edit_terrain(|t| t.symmetric = on),
             Control::TerrainRes(r) if r != t.res => {
                 if let Some(h) = terrain::load(&t.heights) {
                     self.set_heights(id, h.resample(r));
