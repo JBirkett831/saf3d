@@ -1471,3 +1471,33 @@ fn terrain_bead_shows_its_flats() {
             .any(|i| matches!(i, Item::Image { key: k, .. } if *k == key))
     );
 }
+
+#[test]
+fn beads_show_top_level_only() {
+    let (mut e, _d) = open();
+    let s = e.scene.as_mut().unwrap();
+    let g = s.add(ObjectKind::Group, Default::default(), Material::default());
+    let kid = s.add(
+        ObjectKind::Shape(Shape::Cube),
+        Default::default(),
+        Material::default(),
+    );
+    s.get_mut(kid).unwrap().parent = Some(g);
+    let b = build(&e, WIN);
+    assert!(has(&b, Target::Object(g)));
+    assert!(has(&b, Target::Object(sphere(&e))));
+    assert!(!has(&b, Target::Object(kid)), "children have no bead");
+    assert!(
+        b.items
+            .iter()
+            .any(|i| matches!(i, Item::Icon { name: "group", .. }))
+    );
+    // A selected child marks its group's bead.
+    e.selected = Some(kid);
+    let b = build(&e, WIN);
+    assert!(
+        b.items
+            .iter()
+            .any(|i| matches!(i, Item::Bead { selected: true, .. }))
+    );
+}

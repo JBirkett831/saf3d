@@ -1,9 +1,14 @@
 //! Move, turn and size gizmos: screen polylines to draw and hit, and the
 //! drag maths. Every gizmo is a constant 90 screen pixels long.
+//!
+//! A gizmo edits an object's own (local) Transform. `frame` is the world
+//! matrix that Transform is in (its group's; identity at the top): the
+//! gizmo sits at the object's world place and its move and turn axes are
+//! the frame's.
 
 use crate::scene::Transform;
 use crate::view::View;
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Handle {
@@ -33,15 +38,18 @@ const BOX: f32 = 7.0;
 
 const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
 
-/// World length of one screen pixel at the object's depth.
-fn world_per_px(at: &Transform, view: &View, win: (f32, f32)) -> f32 {
-    let c = view
-        .to_screen(at.pos, win)
-        .unwrap_or((win.0 / 2.0, win.1 / 2.0));
+/// World length of one screen pixel at world point `p`'s depth.
+fn world_per_px(p: Vec3, view: &View, win: (f32, f32)) -> f32 {
+    let c = view.to_screen(p, win).unwrap_or((win.0 / 2.0, win.1 / 2.0));
     let r0 = view.ray_at(c, win);
     let r1 = view.ray_at((c.0 + 1.0, c.1), win);
-    let t = (at.pos - r0.o).dot(r0.d).abs().max(1e-3);
+    let t = (p - r0.o).dot(r0.d).abs().max(1e-3);
     (r1.d - r0.d).length() * t
+}
+
+/// Local direction `d` as a world unit vector through `frame`.
+fn world_dir(frame: &Mat4, d: Vec3) -> Vec3 {
+    frame.transform_vector3(d).normalize_or(d)
 }
 
 fn rotation(t: &Transform) -> Mat3 {
@@ -63,18 +71,21 @@ fn square(c: (f32, f32), r: f32) -> Vec<(f32, f32)> {
 pub fn handles(
     mode: Mode,
     at: &Transform,
+    frame: &Mat4,
     view: &View,
     win: (f32, f32),
 ) -> Vec<(Handle, Vec<(f32, f32)>)> {
     let mut out = Vec::new();
-    let Some(c) = view.to_screen(at.pos, win) else {
+    let pos = frame.transform_point3(at.pos);
+    let Some(c) = view.to_screen(pos, win) else {
         return out;
     };
-    let k = world_per_px(at, view, win);
+    let k = world_per_px(pos, view, win);
     match mode {
         Mode::Move => {
             for (i, a) in AXES.iter().enumerate() {
-                if let Some(tip) = view.to_screen(at.pos + *a * (LEN * k), win) {
+                let a = world_dir(frame, *a);
+                if let Some(tip) = view.to_screen(pos + a * (LEN * k), win) {
                     out.push((Handle::Axis(i), vec![c, tip]));
                 }
             }
@@ -82,12 +93,13 @@ pub fn handles(
         }
         Mode::Turn => {
             for (i, a) in AXES.iter().enumerate() {
+                let a = world_dir(frame, *a);
                 let u = a.any_orthonormal_vector();
                 let v = a.cross(u);
                 let pts: Vec<_> = (0..=48)
                     .filter_map(|n| {
                         let th = n as f32 / 48.0 * std::f32::consts::TAU;
-                        let p = at.pos + (u * th.cos() + v * th.sin()) * (RING_R * k);
+                        let p = pos + (u * th.cos() + v * th.sin()) * (RING_R * k);
                         view.to_screen(p, win)
                     })
                     .collect();
@@ -99,7 +111,8 @@ pub fn handles(
         Mode::Size => {
             let r = rotation(at);
             for (i, a) in AXES.iter().enumerate() {
-                if let Some(tip) = view.to_screen(at.pos + r * *a * (LEN * k), win) {
+                let a = world_dir(frame, r * *a);
+                if let Some(tip) = view.to_screen(pos + a * (LEN * k), win) {
                     let mut line = vec![c, tip];
                     line.extend(square(tip, BOX));
                     out.push((Handle::SizeBox(i), line));
@@ -132,12 +145,13 @@ fn inside(poly: &[(f32, f32)], p: (f32, f32)) -> bool {
 pub fn hit(
     mode: Mode,
     at: &Transform,
+    frame: &Mat4,
     view: &View,
     win: (f32, f32),
     p: (f32, f32),
 ) -> Option<Handle> {
     // Handles come before the body/size-all square, so they win.
-    let all = handles(mode, at, view, win);
+    let all = handles(mode, at, frame, view, win);
     for (h, line) in &all {
         if matches!(h, Handle::Body | Handle::SizeAll) {
             continue;
@@ -176,10 +190,21 @@ fn euler(m: Mat3) -> Vec3 {
     Vec3::new(a, b, c).map(f32::to_degrees).to_array().into()
 }
 
+/// World move `d` as a move of the local position, in `frame`.
+fn local_move(frame: &Mat4, d: Vec3) -> Vec3 {
+    if *frame == Mat4::IDENTITY {
+        d
+    } else {
+        frame.inverse().transform_vector3(d)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn drag(
     _mode: Mode,
     h: Handle,
     start: &Transform,
+    frame: &Mat4,
     view: &View,
     win: (f32, f32),
     from: (f32, f32),
@@ -187,43 +212,45 @@ pub fn drag(
 ) -> Transform {
     let mut out = start.clone();
     let (rf, rt) = (view.ray_at(from, win), view.ray_at(to, win));
+    let pos = frame.transform_point3(start.pos);
     match h {
+        // Level across the world, at the object's world height.
         Handle::Body => {
             let hit = |r: &crate::trace::ray::Ray| {
                 (r.d.y.abs() > 1e-6)
-                    .then(|| (start.pos.y - r.o.y) / r.d.y)
+                    .then(|| (pos.y - r.o.y) / r.d.y)
                     .filter(|t| *t > 0.0)
                     .map(|t| r.at(t))
             };
             if let (Some(a), Some(b)) = (hit(&rf), hit(&rt)) {
-                out.pos += Vec3::new(b.x - a.x, 0.0, b.z - a.z);
+                out.pos += local_move(frame, Vec3::new(b.x - a.x, 0.0, b.z - a.z));
             }
         }
         Handle::Axis(i) => {
-            if let (Some(a), Some(b)) = (
-                along(start.pos, AXES[i], &rf),
-                along(start.pos, AXES[i], &rt),
-            ) {
-                out.pos += AXES[i] * (b - a);
+            let dir = world_dir(frame, AXES[i]);
+            if let (Some(a), Some(b)) = (along(pos, dir, &rf), along(pos, dir, &rt)) {
+                out.pos += local_move(frame, dir * (b - a));
             }
         }
+        // About the frame's axis; a mirrored frame turns the other way.
         Handle::Ring(i) => {
-            if let Some(c) = view.to_screen(start.pos, win) {
+            if let Some(c) = view.to_screen(pos, win) {
                 let ang = |p: (f32, f32)| (p.1 - c.1).atan2(p.0 - c.0);
                 let mut d = ang(to) - ang(from);
                 d = (d + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
                     - std::f32::consts::PI;
                 // Screen y points down: a turn that looks anticlockwise from
                 // the +axis side is a decreasing screen angle.
-                let toward = AXES[i].dot(view.ray_at(c, win).d) < 0.0;
+                let toward = world_dir(frame, AXES[i]).dot(view.ray_at(c, win).d) < 0.0;
                 let d = if toward { -d } else { d };
+                let d = if frame.determinant() < 0.0 { -d } else { d };
                 let w = Mat3::from_axis_angle(AXES[i], d);
                 out.turn = euler(w * rotation(start));
             }
         }
         Handle::SizeBox(i) => {
-            let dir = rotation(start) * AXES[i];
-            if let (Some(a), Some(b)) = (along(start.pos, dir, &rf), along(start.pos, dir, &rt))
+            let dir = world_dir(frame, rotation(start) * AXES[i]);
+            if let (Some(a), Some(b)) = (along(pos, dir, &rf), along(pos, dir, &rt))
                 && a.abs() > 1e-4
             {
                 let mut s = start.size;
@@ -232,7 +259,7 @@ pub fn drag(
             }
         }
         Handle::SizeAll => {
-            if let Some(c) = view.to_screen(start.pos, win) {
+            if let Some(c) = view.to_screen(pos, win) {
                 let dist = |p: (f32, f32)| ((p.0 - c.0).powi(2) + (p.1 - c.1).powi(2)).sqrt();
                 if dist(from) > 1e-3 {
                     out.set_size(start.size * (dist(to) / dist(from)).max(0.01));
@@ -249,6 +276,8 @@ mod tests {
     use super::*;
 
     const WIN: (f32, f32) = (800.0, 600.0);
+    /// The top-level frame.
+    const I: Mat4 = Mat4::IDENTITY;
 
     fn view() -> View {
         View {
@@ -284,6 +313,7 @@ mod tests {
             Mode::Move,
             Handle::Body,
             &a,
+            &I,
             &view(),
             WIN,
             from,
@@ -298,7 +328,7 @@ mod tests {
         let a = at();
         let from = scr(a.pos + Vec3::X);
         let to = scr(a.pos + Vec3::X * 3.0);
-        let t = drag(Mode::Move, Handle::Axis(0), &a, &view(), WIN, from, to);
+        let t = drag(Mode::Move, Handle::Axis(0), &a, &I, &view(), WIN, from, to);
         assert!(
             (t.pos - (a.pos + Vec3::X * 2.0)).length() < 1e-3,
             "{:?}",
@@ -314,6 +344,7 @@ mod tests {
             Mode::Turn,
             Handle::Ring(1),
             &a,
+            &I,
             &view(),
             WIN,
             (c.0 + 100.0, c.1),
@@ -330,7 +361,16 @@ mod tests {
         let a = at();
         let from = scr(a.pos + Vec3::X * 2.0);
         let to = scr(a.pos + Vec3::X * 4.0);
-        let t = drag(Mode::Size, Handle::SizeBox(0), &a, &view(), WIN, from, to);
+        let t = drag(
+            Mode::Size,
+            Handle::SizeBox(0),
+            &a,
+            &I,
+            &view(),
+            WIN,
+            from,
+            to,
+        );
         assert!((t.size.x - 2.0).abs() < 1e-3, "{:?}", t.size);
         assert_eq!((t.size.y, t.size.z), (1.0, 1.0));
     }
@@ -343,6 +383,7 @@ mod tests {
             Mode::Size,
             Handle::SizeAll,
             &a,
+            &I,
             &view(),
             WIN,
             (c.0 + 50.0, c.1),
@@ -360,8 +401,11 @@ mod tests {
         let dir = (tip.0 - c.0, tip.1 - c.1);
         let l = (dir.0 * dir.0 + dir.1 * dir.1).sqrt();
         let p = (c.0 + dir.0 / l * 10.0, c.1 + dir.1 / l * 10.0);
-        assert_eq!(hit(Mode::Move, &a, &view(), WIN, p), Some(Handle::Axis(0)));
-        assert!(hit(Mode::Move, &a, &view(), WIN, c).is_some());
+        assert_eq!(
+            hit(Mode::Move, &a, &I, &view(), WIN, p),
+            Some(Handle::Axis(0))
+        );
+        assert!(hit(Mode::Move, &a, &I, &view(), WIN, c).is_some());
     }
 
     #[test]
@@ -377,8 +421,39 @@ mod tests {
     #[test]
     fn miss_far_away() {
         let a = at();
-        assert_eq!(hit(Mode::Move, &a, &view(), WIN, (5.0, 5.0)), None);
-        assert_eq!(hit(Mode::Turn, &a, &view(), WIN, (5.0, 5.0)), None);
-        assert_eq!(hit(Mode::Size, &a, &view(), WIN, (5.0, 5.0)), None);
+        assert_eq!(hit(Mode::Move, &a, &I, &view(), WIN, (5.0, 5.0)), None);
+        assert_eq!(hit(Mode::Turn, &a, &I, &view(), WIN, (5.0, 5.0)), None);
+        assert_eq!(hit(Mode::Size, &a, &I, &view(), WIN, (5.0, 5.0)), None);
+    }
+
+    #[test]
+    fn body_drag_in_a_turned_frame_keeps_world_height() {
+        // A group turned 90° about x and sized 2: local y is world z.
+        let frame = Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0))
+            * Mat4::from_rotation_x(90f32.to_radians())
+            * Mat4::from_scale(Vec3::splat(2.0));
+        let a = at();
+        let w0 = frame.transform_point3(a.pos);
+        let from = scr(w0);
+        let t = drag(
+            Mode::Move,
+            Handle::Body,
+            &a,
+            &frame,
+            &view(),
+            WIN,
+            from,
+            (from.0 + 60.0, from.1 + 30.0),
+        );
+        let w1 = frame.transform_point3(t.pos);
+        assert!((w1.y - w0.y).abs() < 1e-4, "{w0} -> {w1}");
+        assert!((w1 - w0).length() > 0.1);
+        // The handles start at its world place.
+        let hs = handles(Mode::Move, &a, &frame, &view(), WIN);
+        let c = scr(w0);
+        assert!(hs.iter().all(|(_, l)| {
+            let p = l[0];
+            (p.0 - c.0).abs() < BODY + 0.1 && (p.1 - c.1).abs() < BODY + 0.1
+        }));
     }
 }

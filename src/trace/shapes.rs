@@ -13,7 +13,7 @@
 
 use super::ray::{Hit, Ray, Span};
 use crate::geom::Geom;
-use crate::scene::{Shape, Transform};
+use crate::scene::Shape;
 use glam::{DVec3, Mat3, Mat4, Vec3};
 
 /// Every span of the object-space ray inside the shape, sorted by `t`.
@@ -122,10 +122,25 @@ pub struct Prepared {
     pub flat: bool,
 }
 
+/// An upper bound on how much `m` stretches any direction: the square root
+/// of MᵀM's largest Gershgorin row sum. A turn times a size gives the
+/// largest |size| (to rounding).
+pub fn stretch(m: &Mat4) -> f32 {
+    let c = [
+        m.x_axis.truncate(),
+        m.y_axis.truncate(),
+        m.z_axis.truncate(),
+    ];
+    c.iter()
+        .map(|a| c.iter().map(|b| a.dot(*b).abs()).sum::<f32>())
+        .fold(0.0, f32::max)
+        .sqrt()
+}
+
 impl Prepared {
-    pub fn new(id: u64, g: &Geom, at: &Transform) -> Prepared {
-        let m = at.matrix();
-        let inv = at.inverse();
+    /// Shape `g` placed by object-to-world matrix `m` (a world matrix).
+    pub fn new(id: u64, g: &Geom, m: Mat4) -> Prepared {
+        let inv = m.inverse();
         let local = match g {
             Geom::Prim(shape) => bound(shape),
             Geom::Mesh(mg) => {
@@ -134,8 +149,7 @@ impl Prepared {
             }
             Geom::Picture(pg) => Some((Vec3::ZERO, pg.half.length())),
         };
-        let world_bound =
-            local.map(|(c, r)| (m.transform_point3(c), r * at.size.abs().max_element()));
+        let world_bound = local.map(|(c, r)| (m.transform_point3(c), r * stretch(&m)));
         Prepared {
             id,
             inv,
@@ -559,6 +573,27 @@ fn quartic(a: f64, b: f64, c: f64, d: f64) -> ([f64; 4], usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::Transform;
+
+    #[test]
+    fn stretch_bounds_turns_sizes_and_skews() {
+        let at = Transform {
+            pos: Vec3::new(3.0, -1.0, 2.0),
+            turn: Vec3::new(20.0, -70.0, 35.0),
+            size: Vec3::new(0.5, -3.0, 1.5),
+        };
+        assert!((stretch(&at.matrix()) - 3.0).abs() < 1e-5);
+        // A sized parent over a turned child: columns shorter than the
+        // largest stretch (2), which the bound still covers.
+        let m =
+            Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)) * Mat4::from_rotation_z(45f32.to_radians());
+        assert!(m.x_axis.truncate().length() < 1.9);
+        let k = stretch(&m);
+        assert!(k >= 2.0 - 1e-5, "{k}");
+        for d in [Vec3::X, Vec3::Y, Vec3::new(1.0, 1.0, 0.0).normalize()] {
+            assert!(m.transform_vector3(d).length() <= k + 1e-5);
+        }
+    }
 
     const EPS: f32 = 1e-4;
 
@@ -836,7 +871,7 @@ mod tests {
         assert_eq!(s.exit, Some(s.enter));
         assert!(intersect(&q, &ray([1.1, 5., 0.], [0., -1., 0.])).is_empty());
         // first_hit never reports a flat shape as entered from inside.
-        let p = Prepared::new(1, &Geom::Prim(q), &Transform::default());
+        let p = Prepared::new(1, &Geom::Prim(q), Mat4::IDENTITY);
         assert!(p.flat);
         let (h, inside) = first_hit(
             &p,
@@ -861,7 +896,7 @@ mod tests {
         assert!(s.enter.t < 0.0);
         check(&s.exit.unwrap(), 5.0, Vec3::Y);
         // Above, looking up: nothing ahead.
-        let p = Prepared::new(1, &Geom::Prim(g), &Transform::default());
+        let p = Prepared::new(1, &Geom::Prim(g), Mat4::IDENTITY);
         assert!(
             first_hit(
                 &p,
@@ -902,7 +937,7 @@ mod tests {
             turn: Vec3::new(30.0, 40.0, 50.0),
             size: Vec3::new(2.0, 0.1, 5.0),
         };
-        let p = Prepared::new(9, &Geom::Prim(w), &at);
+        let p = Prepared::new(9, &Geom::Prim(w), at.matrix());
         assert_eq!(p.world_bound, None);
         let r = ray([0., 4.5, 0.], [0., -3., 4.]);
         let (h, inside) = first_hit(&p, &Geom::Prim(w), &r, EPS, 1e9).unwrap();
@@ -926,7 +961,7 @@ mod tests {
             size: Vec3::new(2.0, 1.0, 1.0),
         };
         let shape = Shape::Sphere;
-        let p = Prepared::new(4, &Geom::Prim(shape), &at);
+        let p = Prepared::new(4, &Geom::Prim(shape), at.matrix());
         let (c, r) = p.world_bound.unwrap();
         assert!(near(c, at.pos) && close(r, 2.0));
         // Along +x at z = 4: (x-1)² <= 3/4.
@@ -963,7 +998,7 @@ mod tests {
             ..Transform::default()
         };
         for shape in [Shape::Sphere, Shape::Cube, Shape::Cylinder] {
-            let p = Prepared::new(2, &Geom::Prim(shape), &at);
+            let p = Prepared::new(2, &Geom::Prim(shape), at.matrix());
             let (h, inside) = first_hit(
                 &p,
                 &Geom::Prim(shape),
@@ -976,7 +1011,7 @@ mod tests {
             check(&h, 1.0, Vec3::X);
         }
         // Just past the exit: nothing.
-        let p = Prepared::new(2, &Geom::Prim(Shape::Sphere), &at);
+        let p = Prepared::new(2, &Geom::Prim(Shape::Sphere), at.matrix());
         assert!(
             first_hit(
                 &p,
@@ -989,7 +1024,7 @@ mod tests {
         );
         // Behind the ray start, the torus's second span is still found.
         let t = Shape::Torus { minor: 0.25 };
-        let p = Prepared::new(3, &Geom::Prim(t), &Transform::default());
+        let p = Prepared::new(3, &Geom::Prim(t), Mat4::IDENTITY);
         let (h, inside) = first_hit(
             &p,
             &Geom::Prim(t),

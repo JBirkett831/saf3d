@@ -13,7 +13,7 @@ use crate::editor::gizmo::Handle;
 use crate::geom::terrain_mesh::terrain_mesh;
 use crate::geom::{Geom, Picture, geom_key, geom_of};
 use crate::mesh::{Mesh, mesh_for};
-use crate::scene::{Material, ObjectKind, Pattern, Scene, Shape, TerrainLook};
+use crate::scene::{Material, Object, ObjectKind, Pattern, Scene, Shape, TerrainLook};
 use crate::terrain::{self, Heights};
 use crate::trace::Frame;
 use crate::trace::sky::SkyShade;
@@ -441,6 +441,27 @@ impl Failed {
     }
 }
 
+/// Body `o`'s model matrix: its world matrix; for an endless plane, its top
+/// at its world height, out to `reach` around the eye.
+pub(crate) fn model_of(scene: &Scene, o: &Object, eye: Vec3, reach: f32) -> Mat4 {
+    let world = scene.world_matrix(o.id);
+    if matches!(o.kind, ObjectKind::Shape(Shape::Ground | Shape::Water)) {
+        Mat4::from_translation(Vec3::new(eye.x, world.w_axis.y, eye.z))
+            * Mat4::from_scale(Vec3::new(reach, 1.0, reach))
+    } else {
+        world
+    }
+}
+
+/// `selected` and everything in it: drawn as selected.
+fn selection(scene: &Scene, selected: Option<u64>) -> Vec<u64> {
+    selected.map_or_else(Vec::new, |id| {
+        let mut v = scene.descendants(id);
+        v.push(id);
+        v
+    })
+}
+
 /// One body to draw this frame.
 struct Item<'a> {
     key: MeshKey,
@@ -583,15 +604,10 @@ impl Preview {
         self.frames += 1;
         let mut items = Vec::new();
         let reach = (view.dist * 50.0).max(200.0);
-        for o in scene.objects.iter().filter(|o| o.visible) {
+        let chosen = selection(scene, selected);
+        for o in scene.objects.iter().filter(|o| scene.shown(o.id)) {
             let plane = matches!(o.kind, ObjectKind::Shape(Shape::Ground | Shape::Water));
-            let model = if plane {
-                // The world half-space's top, out to `reach` around the eye.
-                Mat4::from_translation(Vec3::new(eye.x, o.at.pos.y, eye.z))
-                    * Mat4::from_scale(Vec3::new(reach, 1.0, reach))
-            } else {
-                o.at.matrix()
-            };
+            let model = model_of(scene, o, eye, reach);
             // Lights, and logos, pictures and terrains whose asset is
             // missing, have none.
             let (key, terrain) = match &o.kind {
@@ -618,12 +634,12 @@ impl Preview {
                     o.kind,
                     ObjectKind::Shape(Shape::Disc | Shape::Square) | ObjectKind::Picture(_)
                 ),
-                selected: selected == Some(o.id),
+                selected: chosen.contains(&o.id),
                 // See-through planes go under everything else see-through.
                 dist: if plane {
                     f32::INFINITY
                 } else {
-                    (o.at.pos - eye).length()
+                    (model.w_axis.truncate() - eye).length()
                 },
             });
         }
@@ -744,14 +760,15 @@ impl Preview {
         self.line.use_it(gl);
         self.line.mat4(gl, "mvp", &ortho);
         self.line.i32(gl, "textured", 0);
-        for o in scene.objects.iter().filter(|o| o.visible) {
+        for o in scene.objects.iter().filter(|o| scene.shown(o.id)) {
             let ObjectKind::Light(l) = &o.kind else {
                 continue;
             };
-            let Some(c) = view.to_screen(o.at.pos, win) else {
+            let pos = scene.world_matrix(o.id).w_axis.truncate();
+            let Some(c) = view.to_screen(pos, win) else {
                 continue;
             };
-            let ring = if selected == Some(o.id) { 3.5 } else { 2.0 };
+            let ring = if chosen.contains(&o.id) { 3.5 } else { 2.0 };
             let mut v = Vec::new();
             disc(c, DOT_R + ring, &mut v);
             self.marks(gl, &v, INK, 1.0);
@@ -967,11 +984,11 @@ impl Preview {
 
     fn lamps(&self, gl: &glow::Context, scene: &Scene) {
         let (mut pos, mut col, mut range) = (Vec::new(), Vec::new(), Vec::new());
-        for o in scene.objects.iter().filter(|o| o.visible) {
+        for o in scene.objects.iter().filter(|o| scene.shown(o.id)) {
             if let ObjectKind::Light(l) = &o.kind
                 && range.len() < MAX_LAMPS
             {
-                pos.extend(o.at.pos.to_array());
+                pos.extend(scene.world_matrix(o.id).w_axis.truncate().to_array());
                 col.extend(l.colour.map(|c| c * l.strength));
                 range.push(l.range.max(1e-3));
             }

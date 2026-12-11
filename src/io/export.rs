@@ -45,16 +45,40 @@ pub fn format_for(path: &Path, filter: Option<&str>) -> (Format, PathBuf) {
 /// material, and the picture's PNG if it has one.
 struct Item<'a> {
     obj: &'a Object,
+    world: Mat4,
     mesh: Mesh,
     png: Option<Vec<u8>>,
 }
 
+/// What goes out: every shown object, or `only` and what's shown in it (a
+/// group's things), in scene order.
+fn chosen(scene: &Scene, only: Option<u64>) -> Vec<&Object> {
+    let Some(top) = only else {
+        return scene.objects.iter().filter(|o| scene.shown(o.id)).collect();
+    };
+    let inside = scene.descendants(top);
+    // Shown up to `top`: hidden things in it, or in a hidden group in it,
+    // stay out.
+    let shown_in = |o: &Object| {
+        let mut at = Some(o);
+        while let Some(x) = at.filter(|x| x.id != top) {
+            if !x.visible {
+                return false;
+            }
+            at = x.parent.and_then(|p| scene.get(p));
+        }
+        true
+    };
+    scene
+        .objects
+        .iter()
+        .filter(|o| o.id == top || (inside.contains(&o.id) && shown_in(o)))
+        .collect()
+}
+
 fn items(scene: &Scene, only: Option<u64>) -> Vec<Item<'_>> {
     let mut v = Vec::new();
-    for obj in &scene.objects {
-        if only.is_some_and(|id| id != obj.id) || (only.is_none() && !obj.visible) {
-            continue;
-        }
+    for obj in chosen(scene, only) {
         if matches!(
             obj.kind,
             ObjectKind::Light(_) | ObjectKind::Shape(Shape::Ground | Shape::Water)
@@ -72,7 +96,12 @@ fn items(scene: &Scene, only: Option<u64>) -> Vec<Item<'_>> {
         if mesh.pos.is_empty() || mesh.tri.is_empty() {
             continue;
         }
-        v.push(Item { obj, mesh, png });
+        v.push(Item {
+            obj,
+            world: scene.world_matrix(obj.id),
+            mesh,
+            png,
+        });
     }
     v
 }
@@ -118,7 +147,7 @@ pub fn export(
     match f {
         Format::Obj => write_obj(&items, path),
         Format::Glb => {
-            write_atomic(path, &glb(&items))?;
+            write_atomic(path, &glb(scene, only, &items))?;
             Ok(vec![path.to_path_buf()])
         }
     }
@@ -146,7 +175,7 @@ fn write_obj(items: &[Item], path: &Path) -> io::Result<Vec<PathBuf>> {
     let (mut vo, mut to, mut no) = (1usize, 1usize, 1usize);
     let mut pics = 0;
     for it in items {
-        let m = it.obj.at.matrix();
+        let m = it.world;
         let nm = Mat3::from_mat4(m).inverse().transpose();
         let flip = m.determinant() < 0.0;
         let id = it.obj.id;
@@ -241,7 +270,10 @@ fn pbr(mat: &Material, picture: bool) -> Value {
     json!({"pbrMetallicRoughness": pb})
 }
 
-fn glb(items: &[Item]) -> Vec<u8> {
+/// Binary glTF: a node per item, then a node per group going out, each
+/// group the parent of its things' nodes. A node whose group isn't going
+/// out sits at the top with its world matrix; the rest carry their own.
+fn glb(scene: &Scene, only: Option<u64>, items: &[Item]) -> Vec<u8> {
     let mut bin = Vec::new();
     let (mut views, mut accs) = (Vec::new(), Vec::new());
     let (mut meshes, mut nodes, mut mats) = (Vec::new(), Vec::new(), Vec::new());
@@ -330,9 +362,43 @@ fn glb(items: &[Item]) -> Vec<u8> {
         mats.push(m);
         meshes.push(json!({"name": clean(&it.obj.name), "primitives": [
             {"attributes": attrs, "indices": ia, "material": i, "mode": 4}]}));
-        let mat: Mat4 = it.obj.at.matrix();
-        nodes.push(json!({"name": clean(&it.obj.name), "mesh": i,
-                          "matrix": mat.to_cols_array()}));
+        nodes.push(json!({"name": clean(&it.obj.name), "mesh": i}));
+    }
+    // Node per object id: the items', then the groups'.
+    let mut ids: Vec<u64> = items.iter().map(|it| it.obj.id).collect();
+    for o in chosen(scene, only) {
+        if o.kind == ObjectKind::Group {
+            ids.push(o.id);
+            nodes.push(json!({"name": clean(&o.name)}));
+        }
+    }
+    let node_of = |id: u64| ids.iter().position(|x| *x == id);
+    let mut roots = Vec::new();
+    for (n, id) in ids.iter().enumerate() {
+        let o = scene.get(*id).expect("going out, so in the scene");
+        // Its group, if that's going out. Each link climbs to a shorter
+        // chain, so a damaged (cyclic) parent can't loop the nodes.
+        let depth = |x: u64| scene.ancestry(x).len();
+        let up = o
+            .parent
+            .filter(|p| depth(*p) < depth(*id))
+            .and_then(node_of);
+        let mat = match up {
+            Some(_) => o.at.matrix(),
+            None => scene.world_matrix(*id),
+        };
+        nodes[n]["matrix"] = json!(mat.to_cols_array());
+        match up {
+            Some(p) => {
+                let kids = nodes[p]
+                    .as_object_mut()
+                    .expect("a node")
+                    .entry("children")
+                    .or_insert_with(|| json!([]));
+                kids.as_array_mut().expect("a list").push(json!(n));
+            }
+            None => roots.push(n),
+        }
     }
     while !bin.len().is_multiple_of(4) {
         bin.push(0);
@@ -340,7 +406,7 @@ fn glb(items: &[Item]) -> Vec<u8> {
     let mut root = json!({
         "asset": {"version": "2.0", "generator": "Saf3D"},
         "scene": 0,
-        "scenes": [{"nodes": (0..nodes.len()).collect::<Vec<_>>()}],
+        "scenes": [{"nodes": roots}],
         "nodes": nodes, "meshes": meshes, "materials": mats,
         "accessors": accs, "bufferViews": views,
         "buffers": [{"byteLength": bin.len()}],

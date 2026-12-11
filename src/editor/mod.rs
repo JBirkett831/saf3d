@@ -27,10 +27,10 @@ use crate::{
         Transform, presets,
     },
     terrain,
-    trace::{Frame, Prepared, bound, first_hit},
+    trace::{Frame, Prepared, bound, first_hit, shapes::stretch},
     view::{Quick, View},
 };
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use render_job::RenderState;
 use terrain_edit::TerrainStroke;
 pub use terrain_edit::{ErodeKind, MaterialFor};
@@ -74,6 +74,54 @@ const RUN_GAP: Duration = Duration::from_secs(1);
 
 fn is_plane(s: Shape) -> bool {
     matches!(s, Shape::Ground | Shape::Water)
+}
+
+/// A primitive's object-space box; `None` for the endless planes.
+fn prim_box(s: Shape) -> Option<(Vec3, Vec3)> {
+    Some(match s {
+        Shape::Torus { minor } => {
+            let m = minor.abs();
+            (
+                Vec3::new(-1.0 - m, -m, -1.0 - m),
+                Vec3::new(1.0 + m, m, 1.0 + m),
+            )
+        }
+        Shape::Disc | Shape::Square => (Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 0.0, 1.0)),
+        Shape::Ground | Shape::Water => return None,
+        _ => (Vec3::splat(-1.0), Vec3::ONE),
+    })
+}
+
+/// Object `id`'s world box (lowest corner first): its own box through its
+/// world matrix, or for a group the union of everything in it. `None` for
+/// a light, an endless plane, a missing asset or an empty group.
+pub(crate) fn world_bounds(s: &Scene, id: u64) -> Option<(Vec3, Vec3)> {
+    let o = s.get(id)?;
+    if o.kind == ObjectKind::Group {
+        return s
+            .descendants(id)
+            .into_iter()
+            .filter(|d| s.get(*d).is_some_and(|o| o.kind != ObjectKind::Group))
+            .filter_map(|d| world_bounds(s, d))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+    }
+    let (lo, hi) = match &o.kind {
+        ObjectKind::Shape(sh) => prim_box(*sh)?,
+        k => terrain_edit::terrain_bounds(k).or_else(|| text_edit::local_bounds(k))?,
+    };
+    let m = s.world_matrix(id);
+    (0..8)
+        .map(|i| {
+            let pick = |b: usize, a: f32, z: f32| if i & b == 0 { a } else { z };
+            m.transform_point3(Vec3::new(
+                pick(1, lo.x, hi.x),
+                pick(2, lo.y, hi.y),
+                pick(4, lo.z, hi.z),
+            ))
+        })
+        .fold(None, |acc: Option<(Vec3, Vec3)>, p| {
+            Some(acc.map_or((p, p), |(a, b)| (a.min(p), b.max(p))))
+        })
 }
 
 /// How high a new shape of size 1 sits to rest on y = 0.
@@ -1033,10 +1081,20 @@ impl Editor {
         self.scene.as_ref()?.get(self.selected?)
     }
 
+    /// The frame object `id`'s Transform is in (its group's world matrix),
+    /// where its gizmo is drawn and dragged.
+    fn frame_of(&self, id: u64) -> Mat4 {
+        self.scene
+            .as_ref()
+            .map_or(Mat4::IDENTITY, |s| s.parent_matrix(id))
+    }
+
     /// The selected object's gizmo, as the tool says: Select moves, Turn
     /// turns, Size sizes. Lights and the endless planes only move.
     pub fn gizmo_mode(&self) -> Option<gizmo::Mode> {
-        let o = self.selected_object().filter(|o| o.visible)?;
+        let o = self
+            .selected_object()
+            .filter(|o| self.scene.as_ref().is_some_and(|s| s.shown(o.id)))?;
         let mode = match self.tool? {
             Tool::Select => gizmo::Mode::Move,
             Tool::Turn => gizmo::Mode::Turn,
@@ -1054,7 +1112,9 @@ impl Editor {
             return self.brush_circle();
         }
         match (self.gizmo_mode(), self.selected_object()) {
-            (Some(mode), Some(o)) => gizmo::handles(mode, &o.at, &self.view, self.win),
+            (Some(mode), Some(o)) => {
+                gizmo::handles(mode, &o.at, &self.frame_of(o.id), &self.view, self.win)
+            }
             _ => Vec::new(),
         }
     }
@@ -1065,35 +1125,41 @@ impl Editor {
             return Some(*handle);
         }
         let mode = self.gizmo_mode()?;
+        let o = self.selected_object()?;
         gizmo::hit(
             mode,
-            &self.selected_object()?.at,
+            &o.at,
+            &self.frame_of(o.id),
             &self.view,
             self.win,
             self.pointer,
         )
     }
 
-    /// The nearest visible object under `at`; endless planes count. A
-    /// light is a point, picked when the press is near it on screen.
+    /// The nearest shown object under `at` (itself, not its group);
+    /// endless planes count. A light is a point, picked when the press is
+    /// near it on screen.
     fn pick(&self, at: (f32, f32)) -> Option<u64> {
         let scene = self.scene.as_ref()?;
         let ray = self.view.ray_at(at, self.win);
         let mut best: Option<(f32, u64)> = None;
-        for o in scene.objects.iter().filter(|o| o.visible) {
+        for o in scene.objects.iter().filter(|o| scene.shown(o.id)) {
+            let world = scene.world_matrix(o.id);
             let t = match &o.kind {
-                ObjectKind::Light(_) => self
-                    .view
-                    .to_screen(o.at.pos, self.win)
-                    .filter(|p| (p.0 - at.0).hypot(p.1 - at.1) <= LIGHT_PICK)
-                    .map(|_| (o.at.pos - ray.o).length()),
+                ObjectKind::Light(_) => {
+                    let pos = world.w_axis.truncate();
+                    self.view
+                        .to_screen(pos, self.win)
+                        .filter(|p| (p.0 - at.0).hypot(p.1 - at.1) <= LIGHT_PICK)
+                        .map(|_| (pos - ray.o).length())
+                }
                 // Marched over its heights, as strokes are (R40): no mesh
                 // or BVH is built on the window thread.
                 ObjectKind::Terrain(t) => terrain::load(&t.heights)
-                    .and_then(|h| terrain_edit::ray_terrain(&h, &o.at, &ray))
+                    .and_then(|h| terrain_edit::ray_terrain(&h, &world, &ray))
                     .map(|(_, t)| t),
                 kind => geom_of(kind).and_then(|g| {
-                    let p = Prepared::new(o.id, &g, &o.at);
+                    let p = Prepared::new(o.id, &g, world);
                     first_hit(&p, &g, &ray, 1e-4, f32::INFINITY).map(|(h, _)| h.t)
                 }),
             };
@@ -1333,30 +1399,41 @@ impl Editor {
     /// F: fit the selection (or, with none, every finite object) in the view.
     fn frame_selection(&mut self) {
         let Some(s) = &self.scene else { return };
-        let ball = |o: &crate::scene::Object| match &o.kind {
-            ObjectKind::Shape(sh) => match bound(sh) {
-                Some((c, r)) => (
-                    o.at.matrix().transform_point3(c),
-                    r * o.at.size.abs().max_element(),
-                ),
-                None => (o.at.pos, PLANE_FRAME),
-            },
-            kind => {
-                match terrain_edit::terrain_bounds(kind).or_else(|| text_edit::local_bounds(kind)) {
+        let ball = |o: &crate::scene::Object| {
+            let m = s.world_matrix(o.id);
+            let pos = m.w_axis.truncate();
+            match &o.kind {
+                ObjectKind::Shape(sh) => match bound(sh) {
+                    Some((c, r)) => (m.transform_point3(c), r * stretch(&m)),
+                    None => (pos, PLANE_FRAME),
+                },
+                // The union of everything in it.
+                ObjectKind::Group => match world_bounds(s, o.id) {
+                    Some((lo, hi)) => ((lo + hi) / 2.0, (hi - lo).length() / 2.0),
+                    None => (pos, 1.0),
+                },
+                kind => match terrain_edit::terrain_bounds(kind)
+                    .or_else(|| text_edit::local_bounds(kind))
+                {
                     Some((lo, hi)) => (
-                        o.at.matrix().transform_point3((lo + hi) / 2.0),
-                        (hi - lo).length() / 2.0 * o.at.size.abs().max_element(),
+                        m.transform_point3((lo + hi) / 2.0),
+                        (hi - lo).length() / 2.0 * stretch(&m),
                     ),
-                    None => (o.at.pos, 1.0),
-                }
+                    None => (pos, 1.0),
+                },
             }
         };
         let balls: Vec<_> = match self.selected.and_then(|id| s.get(id)) {
             Some(o) => vec![ball(o)],
+            // A group's things count one by one.
             None => s
                 .objects
                 .iter()
-                .filter(|o| o.visible && !matches!(o.kind, ObjectKind::Shape(s) if is_plane(s)))
+                .filter(|o| {
+                    s.shown(o.id)
+                        && o.kind != ObjectKind::Group
+                        && !matches!(o.kind, ObjectKind::Shape(s) if is_plane(s))
+                })
                 .map(ball)
                 .collect(),
         };
@@ -1601,7 +1678,7 @@ impl Editor {
                 self.hover = on;
                 self.drag(at);
             }
-            Input::Down { at, button, .. } => self.press(at, button, on),
+            Input::Down { at, button, mods } => self.press(at, button, mods, on),
             Input::Up { at, .. } => {
                 self.pointer = at;
                 self.release();
@@ -1787,7 +1864,7 @@ impl Editor {
         });
     }
 
-    fn press(&mut self, at: (f32, f32), button: Button, on: Option<Target>) {
+    fn press(&mut self, at: (f32, f32), button: Button, mods: Mods, on: Option<Target>) {
         self.pointer = at;
         self.run = None;
         // Another button mid-stroke: the stroke is kept before it pans,
@@ -1864,13 +1941,18 @@ impl Editor {
         }
         // Gizmo handles come before picking.
         if let (Some(mode), Some(o)) = (self.gizmo_mode(), self.selected_object())
-            && let Some(handle) = gizmo::hit(mode, &o.at, &self.view, self.win, at)
+            && let Some(handle) =
+                gizmo::hit(mode, &o.at, &self.frame_of(o.id), &self.view, self.win, at)
         {
             self.gesture = self.object_drag(o.id, mode, handle, at);
             return;
         }
+        // A click takes the whole group; Alt+click the thing itself.
         let hit = self.pick(at);
-        self.selected = hit;
+        self.selected = match (hit, &self.scene) {
+            (Some(id), Some(s)) if !mods.alt => Some(s.top_level(id)),
+            _ => hit,
+        };
         if self.tool == Some(Tool::Select)
             && let Some(o) = self.selected_object()
             && !matches!(o.kind, ObjectKind::Shape(s) if is_plane(s))
@@ -2010,8 +2092,12 @@ impl Editor {
                 from,
                 ..
             } => {
-                let t = gizmo::drag(*mode, *handle, start, &self.view, win, *from, at);
                 let id = *id;
+                let frame = self
+                    .scene
+                    .as_ref()
+                    .map_or(Mat4::IDENTITY, |s| s.parent_matrix(id));
+                let t = gizmo::drag(*mode, *handle, start, &frame, &self.view, win, *from, at);
                 if let Some(o) = self.scene.as_mut().and_then(|s| s.get_mut(id))
                     && o.at != t
                 {

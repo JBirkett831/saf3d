@@ -2623,3 +2623,224 @@ fn results_for_another_scene_are_dropped() {
     e.add_heightmap(&b, id, imported.clone());
     assert_eq!(tspec(&e, id).heights, imported);
 }
+
+// ---- Groups (stage 4a) ----------------------------------------------------------
+
+/// Leaves just the Ground, then adds a group at (0, 1, 0) turned (0, 45, 0)
+/// and sized 2, holding a sphere at local (1, 0, 0). Returns both ids.
+fn grouped(e: &mut Editor) -> (u64, u64) {
+    let s = e.scene.as_mut().unwrap();
+    s.objects.truncate(1);
+    let g = s.add(
+        ObjectKind::Group,
+        crate::scene::Transform {
+            pos: Vec3::new(0.0, 1.0, 0.0),
+            turn: Vec3::new(0.0, 45.0, 0.0),
+            size: Vec3::splat(2.0),
+        },
+        crate::scene::Material::default(),
+    );
+    let c = s.add(
+        ObjectKind::Shape(Shape::Sphere),
+        crate::scene::Transform {
+            pos: Vec3::X,
+            ..Default::default()
+        },
+        crate::scene::presets::preset("Plastic").unwrap(),
+    );
+    s.get_mut(c).unwrap().parent = Some(g);
+    (g, c)
+}
+
+/// World matrix of the glTF node named `name`, through its parents.
+fn glb_world(g: &gltf::Gltf, name: &str) -> Option<glam::Mat4> {
+    fn walk(n: gltf::Node, up: glam::Mat4, name: &str) -> Option<glam::Mat4> {
+        let m = up * glam::Mat4::from_cols_array_2d(&n.transform().matrix());
+        if n.name() == Some(name) {
+            return Some(m);
+        }
+        n.children().find_map(|c| walk(c, m, name))
+    }
+    g.scenes()
+        .next()?
+        .nodes()
+        .find_map(|n| walk(n, glam::Mat4::IDENTITY, name))
+}
+
+#[test]
+fn group_child_same_place_everywhere() {
+    crate::io::assets::test_dir();
+    let (mut e, _d) = open();
+    let (g, c) = grouped(&mut e);
+    let w = scene(&e).world_matrix(c);
+    let centre = w.transform_point3(Vec3::ZERO);
+    let r2 = 2f32.sqrt();
+    assert!(
+        (centre - Vec3::new(r2, 1.0, -r2)).length() < 1e-4,
+        "{centre}"
+    );
+    let top = w.transform_point3(Vec3::Y);
+    assert!((top - Vec3::new(r2, 3.0, -r2)).length() < 1e-4, "{top}");
+
+    // The tracer: straight down onto its top.
+    let ray = crate::trace::Ray {
+        o: top + Vec3::Y * 5.0,
+        d: Vec3::NEG_Y,
+    };
+    let tracer = crate::trace::Tracer::new(scene(&e), (64, 36));
+    let (id, t) = tracer.nearest_hit(&ray).expect("the sphere");
+    assert_eq!(id, c);
+    assert!((ray.at(t) - top).length() < 1e-4, "{}", ray.at(t));
+
+    // The preview draws it with the same matrix.
+    let m = crate::render::preview::model_of(scene(&e), obj(&e, c), Vec3::ZERO, 200.0);
+    assert!(m.abs_diff_eq(w, 1e-4), "{m} vs {w}");
+
+    // Picking finds the child; a click selects its group, Alt+click the child.
+    let at = scr(&e, centre);
+    assert_eq!(e.pick(at), Some(c));
+    e.set_tool(Some(Tool::Select));
+    e.selected = None;
+    e.on(down(at), None);
+    up(&mut e, at);
+    assert_eq!(e.selected, Some(g));
+    e.selected = None;
+    let alt = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    e.on(
+        Input::Down {
+            at,
+            button: Button::Primary,
+            mods: alt,
+        },
+        None,
+    );
+    up(&mut e, at);
+    assert_eq!(e.selected, Some(c));
+
+    // GLB: the group is the child's parent node; the world matrix agrees.
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("g.glb");
+    crate::io::export::export(scene(&e), None, &p, crate::io::export::Format::Glb).unwrap();
+    let gl = gltf::Gltf::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    let gw = glb_world(&gl, "Sphere").expect("sphere node");
+    assert!(gw.abs_diff_eq(w, 1e-4), "{gw} vs {w}");
+    let group = gl.nodes().find(|n| n.name() == Some("Group")).unwrap();
+    assert_eq!(group.children().count(), 1);
+    // OBJ bakes it: its highest vertex is the top.
+    let p = d.path().join("g.obj");
+    crate::io::export::export(scene(&e), Some(g), &p, crate::io::export::Format::Obj).unwrap();
+    let ys = std::fs::read_to_string(&p).unwrap();
+    let hi = ys
+        .lines()
+        .filter(|l| l.starts_with("v "))
+        .map(|l| l.split(' ').nth(2).unwrap().parse::<f32>().unwrap())
+        .fold(f32::MIN, f32::max);
+    assert!((hi - 3.0).abs() < 1e-3, "{hi}");
+
+    // Hiding the group hides its child everywhere.
+    e.scene.as_mut().unwrap().get_mut(g).unwrap().visible = false;
+    let tracer = crate::trace::Tracer::new(scene(&e), (64, 36));
+    assert!(tracer.nearest_hit(&ray).is_none_or(|(id, _)| id != c));
+    assert_ne!(e.pick(at), Some(c));
+}
+
+#[test]
+fn group_bounds_union() {
+    let (mut e, _d) = open();
+    let s = e.scene.as_mut().unwrap();
+    let g = s.add(
+        ObjectKind::Group,
+        crate::scene::Transform {
+            pos: Vec3::new(1.0, 0.0, 0.0),
+            size: Vec3::splat(2.0),
+            ..Default::default()
+        },
+        crate::scene::Material::default(),
+    );
+    let mut kid = |kind, pos, size| {
+        let id = s.add(
+            kind,
+            crate::scene::Transform {
+                pos,
+                size,
+                ..Default::default()
+            },
+            crate::scene::Material::default(),
+        );
+        s.get_mut(id).unwrap().parent = Some(g);
+        id
+    };
+    // World box (4, 1, -1)..(6, 3, 1).
+    let cube = kid(
+        ObjectKind::Shape(Shape::Cube),
+        Vec3::new(2.0, 1.0, 0.0),
+        Vec3::splat(0.5),
+    );
+    // World box (-3, -1, 0)..(1, 3, 4).
+    kid(
+        ObjectKind::Shape(Shape::Sphere),
+        Vec3::new(-1.0, 0.5, 1.0),
+        Vec3::ONE,
+    );
+    // A light has no bounds.
+    kid(
+        ObjectKind::Light(crate::scene::Lamp::default()),
+        Vec3::splat(20.0),
+        Vec3::ONE,
+    );
+    let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < 1e-4;
+    let (lo, hi) = world_bounds(scene(&e), g).expect("bounds");
+    assert!(near(lo, Vec3::new(-3.0, -1.0, -1.0)), "{lo}");
+    assert!(near(hi, Vec3::new(6.0, 3.0, 4.0)), "{hi}");
+    let (lo, hi) = world_bounds(scene(&e), cube).unwrap();
+    assert!(near(lo, Vec3::new(4.0, 1.0, -1.0)) && near(hi, Vec3::new(6.0, 3.0, 1.0)));
+    // F fits the union.
+    e.selected = Some(g);
+    e.on(key('f', false, false), None);
+    assert!(
+        near(e.view.target, Vec3::new(1.5, 1.0, 1.5)),
+        "{}",
+        e.view.target
+    );
+    // An empty group has none.
+    let empty = e.scene.as_mut().unwrap().add(
+        ObjectKind::Group,
+        Default::default(),
+        crate::scene::Material::default(),
+    );
+    assert_eq!(world_bounds(scene(&e), empty), None);
+}
+
+#[test]
+fn gizmo_drags_a_child_in_its_parents_frame() {
+    let (mut e, _d) = open();
+    let (g, c) = grouped(&mut e);
+    e.set_tool(Some(Tool::Select));
+    e.selected = Some(c);
+    let w = scene(&e).world_matrix(c);
+    let centre = w.transform_point3(Vec3::ZERO);
+    // The x handle runs along the group's x axis, from the child's centre.
+    let hs = e.gizmo();
+    let (_, x) = hs
+        .iter()
+        .find(|(h, _)| *h == gizmo::Handle::Axis(0))
+        .unwrap();
+    let c0 = scr(&e, centre);
+    assert!((x[0].0 - c0.0).abs() < 1e-2 && (x[0].1 - c0.1).abs() < 1e-2);
+    let gx = scene(&e)
+        .world_matrix(g)
+        .transform_vector3(Vec3::X)
+        .normalize();
+    let from = scr(&e, centre + gx * 0.5);
+    let to = scr(&e, centre + gx * 2.5);
+    e.on(down(from), None);
+    e.on(Input::Move { at: to }, None);
+    up(&mut e, to);
+    // 2 world units along the group's x is 1 local unit (it is sized 2).
+    let p = obj(&e, c).at.pos;
+    assert!((p - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-3, "{p}");
+    assert_eq!(obj(&e, g).at.pos, Vec3::new(0.0, 1.0, 0.0));
+}

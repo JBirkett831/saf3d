@@ -97,15 +97,17 @@ pub struct Tracer {
 }
 
 impl Tracer {
-    /// Prepares `scene` for a `size` picture. Hidden objects are skipped.
+    /// Prepares `scene` for a `size` picture. Hidden objects (or ones in a
+    /// hidden group) are skipped; each is placed by its world matrix.
     pub fn new(scene: &Scene, size: (u32, u32)) -> Tracer {
         let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
         let mut objs = Vec::new();
         let mut lamps = Vec::new();
-        for o in scene.objects.iter().filter(|o| o.visible) {
+        for o in scene.objects.iter().filter(|o| scene.shown(o.id)) {
+            let world = scene.world_matrix(o.id);
             match &o.kind {
                 ObjectKind::Light(l) => lamps.push(Lamp {
-                    pos: o.at.pos,
+                    pos: world.w_axis.truncate(),
                     colour: l.colour.map(|c| c * l.strength),
                     range: l.range.max(1e-3),
                 }),
@@ -113,7 +115,7 @@ impl Tracer {
                 kind => {
                     if let Some(geom) = geom_of(kind) {
                         objs.push(Obj {
-                            p: Prepared::new(o.id, &geom, &o.at),
+                            p: Prepared::new(o.id, &geom, world),
                             geom,
                             m: o.material.clone(),
                             look: match kind {
@@ -144,6 +146,11 @@ impl Tracer {
             w,
             h,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nearest_hit(&self, ray: &Ray) -> Option<(u64, f32)> {
+        self.nearest(ray).map(|(i, h, _)| (self.objs[i].p.id, h.t))
     }
 
     /// The camera ray through picture point (`fx`, `fy`), in pixels from the top left.

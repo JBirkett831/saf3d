@@ -6,11 +6,11 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::{Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 
 use super::{Control, Editor, Effect, Gesture, Id, OpenFor, gizmo};
 use crate::{
-    scene::{Material, Object, ObjectKind, Scene, TerrainSpec, Transform},
+    scene::{Material, Object, ObjectKind, Scene, TerrainSpec},
     terrain::{self, Heights, brush, generate::generate},
     trace::Ray,
 };
@@ -118,11 +118,11 @@ pub(super) struct TerrainStroke {
     pub(super) changed: bool,
 }
 
-/// Where world ray `ray` first meets a terrain over `h` placed at `at`:
-/// the object-space (x, z) and the ray's t. A ray entering through a side
-/// or the bottom meets it there.
-pub(super) fn ray_terrain(h: &Heights, at: &Transform, ray: &Ray) -> Option<(Vec2, f32)> {
-    let inv = at.inverse();
+/// Where world ray `ray` first meets a terrain over `h` placed by world
+/// matrix `world`: the object-space (x, z) and the ray's t. A ray entering
+/// through a side or the bottom meets it there.
+pub(super) fn ray_terrain(h: &Heights, world: &Mat4, ray: &Ray) -> Option<(Vec2, f32)> {
+    let inv = world.inverse();
     let o = inv.transform_point3(ray.o);
     let d = inv.transform_vector3(ray.d);
     // The slab [-1, 1] x [0, 1] x [-1, 1].
@@ -229,15 +229,16 @@ impl Editor {
         let scene = self.scene.as_ref()?;
         let ray = self.view.ray_at(at, self.win);
         let mut best: Option<(f32, u64, Vec2)> = None;
-        for o in scene.objects.iter().filter(|o| o.visible) {
+        for o in scene.objects.iter().filter(|o| scene.shown(o.id)) {
             if !matches!(o.kind, ObjectKind::Terrain(_)) || only.is_some_and(|id| id != o.id) {
                 continue;
             }
+            let world = scene.world_matrix(o.id);
             let hit = match self.live_terrain() {
-                Some((id, h)) if id == o.id => ray_terrain(h, &o.at, &ray),
+                Some((id, h)) if id == o.id => ray_terrain(h, &world, &ray),
                 _ => self
                     .heights_of(o.id)
-                    .and_then(|h| ray_terrain(&h, &o.at, &ray)),
+                    .and_then(|h| ray_terrain(&h, &world, &ray)),
             };
             if let Some((c, t)) = hit
                 && best.is_none_or(|b| t < b.0)
@@ -520,7 +521,7 @@ impl Editor {
     fn brush_pts(&self) -> Option<Vec<(f32, f32)>> {
         let (id, t) = self.selected_terrain()?;
         let (_, centre) = self.terrain_under(self.pointer, Some(id))?;
-        let o = self.selected_object()?;
+        let world = self.scene.as_ref()?.world_matrix(id);
         let kept;
         let h = match self.live_terrain() {
             Some((_, h)) => h,
@@ -529,13 +530,12 @@ impl Editor {
                 &*kept
             }
         };
-        self.circle(h, &o.at, centre, t.brush_size * 2.0)
+        self.circle(h, &world, centre, t.brush_size * 2.0)
     }
 
     /// The screen outline of a circle of radius `r` round object `centre`,
     /// lying on `h`; `None` if any of it is behind the view.
-    fn circle(&self, h: &Heights, at: &Transform, centre: Vec2, r: f32) -> Option<Vec<(f32, f32)>> {
-        let m = at.matrix();
+    fn circle(&self, h: &Heights, m: &Mat4, centre: Vec2, r: f32) -> Option<Vec<(f32, f32)>> {
         (0..=CIRCLE_PTS)
             .map(|k| {
                 let a = std::f32::consts::TAU * k as f32 / CIRCLE_PTS as f32;

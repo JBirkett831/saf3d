@@ -616,3 +616,55 @@ fn set_time_noon_and_sunset() {
     k.set_time(30.0);
     assert_eq!(k.time, Some(24.0));
 }
+
+#[test]
+fn world_matrix_is_bitwise_own_without_parent() {
+    let mut s = new_scene();
+    for (turn, size) in [
+        (Vec3::ZERO, Vec3::ONE),
+        (Vec3::new(0.0, 45.0, 0.0), Vec3::new(2.0, 0.5, 1.0)),
+        (Vec3::new(-30.0, 0.0, 170.0), Vec3::new(-1.0, 3.0, 0.25)),
+        (Vec3::new(0.0, -0.0, 90.0), Vec3::splat(-0.001)),
+    ] {
+        let id = s.add(
+            ObjectKind::Shape(Shape::Torus { minor: 0.3 }),
+            Transform {
+                pos: Vec3::new(-1.5, 0.0, 2.25),
+                turn,
+                size,
+            },
+            Material::default(),
+        );
+        let bits = |m: glam::Mat4| m.to_cols_array().map(f32::to_bits);
+        let own = s.get(id).unwrap().at.matrix();
+        assert_eq!(bits(s.world_matrix(id)), bits(own), "{turn} {size}");
+        assert_eq!(bits(s.parent_matrix(id)), bits(glam::Mat4::IDENTITY));
+    }
+}
+
+#[test]
+fn parent_matrix_and_shown_follow_the_chain() {
+    let mut s = new_scene();
+    let g = s.add(
+        ObjectKind::Group,
+        Transform {
+            pos: Vec3::new(0.0, 2.0, 0.0),
+            turn: Vec3::new(0.0, 30.0, 0.0),
+            size: Vec3::splat(2.0),
+        },
+        Material::default(),
+    );
+    let sub = child(&mut s, g, Vec3::X);
+    s.get_mut(sub).unwrap().kind = ObjectKind::Group;
+    let leaf = child(&mut s, sub, Vec3::Z);
+    assert!(s.parent_matrix(leaf).abs_diff_eq(s.world_matrix(sub), 1e-6));
+    assert!(
+        (s.parent_matrix(leaf) * s.get(leaf).unwrap().at.matrix())
+            .abs_diff_eq(s.world_matrix(leaf), 1e-6)
+    );
+    assert!(s.shown(leaf));
+    s.get_mut(g).unwrap().visible = false;
+    assert!(!s.shown(leaf) && !s.shown(sub) && !s.shown(g));
+    assert!(s.shown(s.objects[1].id));
+    assert!(!s.shown(9999));
+}

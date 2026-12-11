@@ -1,4 +1,4 @@
-//! The editor's own icons (the tools, bulb, scene cube, arrows), drawn from small
+//! The editor's own icons (the tools, bulb, scene cube, group, arrows), drawn from small
 //! built-in SVGs into alpha masks, coloured when drawn.
 
 use super::text::Raster;
@@ -30,6 +30,9 @@ fn body(name: &str) -> Option<&'static str> {
         }
         "scene" => {
             "<path d='M12 3l8 4.5v9L12 21l-8-4.5v-9z'/><path d='M12 12l8-4.5M12 12L4 7.5M12 12v9'/>"
+        }
+        "group" => {
+            "<path d='M3 7.5V3h4.5M16.5 3H21v4.5M21 16.5V21h-4.5M7.5 21H3v-4.5'/><circle cx='9.5' cy='9.5' r='3'/><rect x='11.5' y='11.5' width='6' height='6' rx='1'/>"
         }
         "plus" => "<path d='M12 5v14M5 12h14'/>",
         "mountain" => {
@@ -76,7 +79,7 @@ mod tests {
     fn every_icon_draws() {
         for n in [
             "move", "select", "picture", "plus", "up", "down", "open", "close", "turn", "size",
-            "camera", "sun", "bulb", "scene", "mountain",
+            "camera", "sun", "bulb", "scene", "mountain", "group",
         ] {
             let r = load(n, 32).unwrap_or_else(|| panic!("{n}"));
             assert!(

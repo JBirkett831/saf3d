@@ -556,11 +556,17 @@ fn editing(b: &mut B, win: (f32, f32)) {
     for (t, p) in &tools {
         b.bead(*p, icon_of(*t), Some(*t) == ed.tool, Target::Tool(*t));
     }
-    // Objects, newest on top.
-    let selected = ed
-        .selected
-        .and_then(|id| scene.objects.iter().position(|o| o.id == id));
-    let slots = object_beads(win, scene.objects.len(), selected);
+    // Top-level objects, newest on top; a group is one bead. A selected
+    // thing in a group marks its group's bead. `slots` index the scene.
+    let tops: Vec<usize> = (0..scene.objects.len())
+        .filter(|i| scene.top_level(scene.objects[*i].id) == scene.objects[*i].id)
+        .collect();
+    let marked = ed.selected.map(|id| scene.top_level(id));
+    let selected = marked.and_then(|id| tops.iter().position(|i| scene.objects[*i].id == id));
+    let mut slots = object_beads(win, tops.len(), selected);
+    for (i, _) in &mut slots.beads {
+        *i = tops[*i];
+    }
     for (i, p) in &slots.beads {
         let o = &scene.objects[*i];
         let a = b.fade(*p) * if o.visible { 1.0 } else { 0.4 };
@@ -568,7 +574,7 @@ fn editing(b: &mut B, win: (f32, f32)) {
             x: p.0,
             y: p.1,
             r: BEAD_R,
-            selected: Some(o.id) == ed.selected,
+            selected: Some(o.id) == marked,
             alpha: a,
         });
         match &o.kind {
@@ -590,11 +596,15 @@ fn editing(b: &mut B, win: (f32, f32)) {
                 round: true,
                 alpha: a,
             }),
-            _ => b.s.items.push(Item::Icon {
+            k => b.s.items.push(Item::Icon {
                 x: p.0,
                 y: p.1,
                 size: BEAD_R * 1.15,
-                name: "bulb",
+                name: if *k == ObjectKind::Group {
+                    "group"
+                } else {
+                    "bulb"
+                },
                 grey: 0.07,
                 alpha: a,
             }),

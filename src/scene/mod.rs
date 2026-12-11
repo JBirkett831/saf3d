@@ -262,7 +262,7 @@ impl Scene {
 
     /// `id`, then its parent, and so on up to the top. A missing parent or
     /// a cycle ends the chain there.
-    fn ancestry(&self, id: u64) -> Vec<u64> {
+    pub fn ancestry(&self, id: u64) -> Vec<u64> {
         let mut chain = vec![id];
         while let Some(p) = self.parent_of(*chain.last().expect("not empty")) {
             if chain.contains(&p) {
@@ -273,13 +273,39 @@ impl Scene {
         chain
     }
 
+    /// The product of the chain's matrices, top first. Starting from the
+    /// nearest's own matrix (not identity × it) keeps a top-level object's
+    /// world matrix bit for bit its `at.matrix()`, signed zeros too.
+    fn chain_matrix(&self, chain: &[u64]) -> Mat4 {
+        let mut ms = chain
+            .iter()
+            .filter_map(|a| self.get(*a))
+            .map(|o| o.at.matrix());
+        let Some(first) = ms.next() else {
+            return Mat4::IDENTITY;
+        };
+        ms.fold(first, |m, up| up * m)
+    }
+
     /// Object space to world through every group above `id`. Identity if
     /// `id` is missing.
     pub fn world_matrix(&self, id: u64) -> Mat4 {
-        self.ancestry(id)
-            .iter()
-            .filter_map(|a| self.get(*a))
-            .fold(Mat4::IDENTITY, |m, o| o.at.matrix() * m)
+        self.chain_matrix(&self.ancestry(id))
+    }
+
+    /// The frame `id`'s Transform is in: the world matrix of the groups
+    /// above it (identity at the top).
+    pub fn parent_matrix(&self, id: u64) -> Mat4 {
+        self.chain_matrix(&self.ancestry(id)[1..])
+    }
+
+    /// Whether `id` shows: it and every group above it are visible.
+    pub fn shown(&self, id: u64) -> bool {
+        self.get(id).is_some()
+            && self
+                .ancestry(id)
+                .iter()
+                .all(|a| self.get(*a).is_none_or(|o| o.visible))
     }
 
     /// The group (or object) at the top of `id`'s chain.
