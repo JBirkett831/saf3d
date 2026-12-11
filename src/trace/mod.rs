@@ -63,7 +63,7 @@ impl Tracer {
             match &o.kind {
                 ObjectKind::Shape(s) => objs.push(Obj {
                     p: Prepared::new(o.id, s, &o.at),
-                    shape: s.clone(),
+                    shape: *s,
                     m: o.material.clone(),
                 }),
                 ObjectKind::Light(l) => lamps.push(Lamp {

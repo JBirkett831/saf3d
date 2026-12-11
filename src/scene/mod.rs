@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub use sky::Sky;
 use std::fmt;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Shape {
     Sphere,
     Cube,

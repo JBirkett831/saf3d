@@ -1,0 +1,238 @@
+//! The number rows in pills: what each shows, its range and step, and
+//! setting it exactly (typed) or by nudges (dragged or scrolled).
+
+use super::{Control, Editor, MAX_RENDER, MIN_RENDER, TOO_BIG};
+use crate::scene::{ObjectKind, Shape};
+
+/// A number row: its step and range in the units it shows; the scene keeps
+/// `shown / scale`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Num {
+    pub step: f32,
+    pub lo: f32,
+    pub hi: f32,
+    /// 100 for amounts shown as percent.
+    pub scale: f32,
+}
+
+const fn num(step: f32, lo: f32, hi: f32) -> Num {
+    Num {
+        step,
+        lo,
+        hi,
+        scale: 1.0,
+    }
+}
+
+const PERCENT: Num = Num {
+    step: 1.0,
+    lo: 0.0,
+    hi: 100.0,
+    scale: 100.0,
+};
+
+/// The row for `c`, if `c` is a number.
+pub fn spec(c: Control) -> Option<Num> {
+    use Control::*;
+    Some(match c {
+        PosX | PosY | PosZ => num(0.1, -10_000.0, 10_000.0),
+        TurnX | TurnY | TurnZ => num(1.0, -360.0, 360.0),
+        SizeX | SizeY | SizeZ => num(0.1, 0.001, 10_000.0),
+        Fov => num(1.0, 10.0, 120.0),
+        SunAz => num(1.0, 0.0, 360.0),
+        SunEl => num(1.0, -10.0, 90.0),
+        SunStrength => num(0.1, 0.0, 10.0),
+        Haze | Fog | CloudCover | Ambient | Gloss | Mirror | Clear | Bump => PERCENT,
+        FogHeight => num(1.0, 0.0, 1000.0),
+        CloudHeight => num(1.0, 1.0, 10_000.0),
+        Shine => num(1.0, 1.0, 512.0),
+        Bend => num(0.01, 1.0, 2.5),
+        PatternScale => num(0.1, 0.01, 1000.0),
+        RenderW | RenderH => num(1.0, MIN_RENDER as f32, MAX_RENDER as f32),
+        LightStrength => num(0.1, 0.0, 1000.0),
+        LightRange => num(0.1, 0.1, 10_000.0),
+        TorusMinor => num(0.01, 0.01, 1.0),
+        _ => return None,
+    })
+}
+
+impl Editor {
+    /// What a number row shows now; `None` when it has nothing to show
+    /// (no scene, or no selected object of the right kind).
+    pub fn number(&self, c: Control) -> Option<f32> {
+        use Control::*;
+        let n = spec(c)?;
+        let s = self.scene.as_ref()?;
+        let o = || self.selected.and_then(|id| s.get(id));
+        let m = || {
+            o().filter(|o| matches!(o.kind, ObjectKind::Shape(_)))
+                .map(|o| &o.material)
+        };
+        let l = || match &o()?.kind {
+            ObjectKind::Light(l) => Some(l),
+            ObjectKind::Shape(_) => None,
+        };
+        let v = match c {
+            PosX => o()?.at.pos.x,
+            PosY => o()?.at.pos.y,
+            PosZ => o()?.at.pos.z,
+            TurnX => o()?.at.turn.x,
+            TurnY => o()?.at.turn.y,
+            TurnZ => o()?.at.turn.z,
+            SizeX => o()?.at.size.x,
+            SizeY => o()?.at.size.y,
+            SizeZ => o()?.at.size.z,
+            Fov => s.camera.fov,
+            SunAz => s.sky.sun_azimuth,
+            SunEl => s.sky.sun_elevation,
+            SunStrength => s.sky.sun_strength,
+            Haze => s.sky.haze,
+            Fog => s.sky.fog,
+            FogHeight => s.sky.fog_height,
+            CloudCover => s.sky.cloud_cover,
+            CloudHeight => s.sky.cloud_height,
+            Ambient => s.sky.ambient,
+            Gloss => m()?.gloss,
+            Shine => m()?.shine,
+            Mirror => m()?.mirror,
+            Clear => m()?.clear,
+            Bend => m()?.bend,
+            Bump => m()?.bump,
+            PatternScale => m()?.pattern_scale,
+            RenderW => s.render_size.0 as f32,
+            RenderH => s.render_size.1 as f32,
+            LightStrength => l()?.strength,
+            LightRange => l()?.range,
+            TorusMinor => match o()?.kind {
+                ObjectKind::Shape(Shape::Torus { minor }) => minor,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(v * n.scale)
+    }
+
+    /// Write `v` (shown units, held to the row's range) into the scene,
+    /// with no undo step.
+    pub(super) fn put(&mut self, c: Control, v: f32) {
+        use Control::*;
+        let (Some(n), true) = (spec(c), v.is_finite()) else {
+            return;
+        };
+        let v = if c == SunAz {
+            v.rem_euclid(360.0)
+        } else {
+            v.clamp(n.lo, n.hi)
+        } / n.scale;
+        let sel = self.selected;
+        let Some(s) = &mut self.scene else { return };
+        match c {
+            Fov => {
+                s.camera.fov = v;
+                if self.look_through {
+                    self.view.fov = v;
+                }
+            }
+            SunAz => s.sky.sun_azimuth = v,
+            SunEl => s.sky.sun_elevation = v,
+            SunStrength => s.sky.sun_strength = v,
+            Haze => s.sky.haze = v,
+            Fog => s.sky.fog = v,
+            FogHeight => s.sky.fog_height = v,
+            CloudCover => s.sky.cloud_cover = v,
+            CloudHeight => s.sky.cloud_height = v,
+            Ambient => s.sky.ambient = v,
+            RenderW => s.render_size.0 = v.round() as u32,
+            RenderH => s.render_size.1 = v.round() as u32,
+            _ => {
+                let Some(o) = sel.and_then(|id| s.get_mut(id)) else {
+                    return;
+                };
+                let mut size = o.at.size;
+                match c {
+                    PosX => o.at.pos.x = v,
+                    PosY => o.at.pos.y = v,
+                    PosZ => o.at.pos.z = v,
+                    TurnX => o.at.turn.x = v,
+                    TurnY => o.at.turn.y = v,
+                    TurnZ => o.at.turn.z = v,
+                    SizeX | SizeY | SizeZ => {
+                        let i = match c {
+                            SizeX => 0,
+                            SizeY => 1,
+                            _ => 2,
+                        };
+                        size[i] = v;
+                        o.at.set_size(size);
+                    }
+                    LightStrength | LightRange => {
+                        if let ObjectKind::Light(l) = &mut o.kind {
+                            if c == LightStrength {
+                                l.strength = v;
+                            } else {
+                                l.range = v;
+                            }
+                        }
+                    }
+                    TorusMinor => {
+                        if let ObjectKind::Shape(Shape::Torus { minor }) = &mut o.kind {
+                            *minor = v;
+                        }
+                    }
+                    _ if matches!(o.kind, ObjectKind::Shape(_)) => {
+                        let m = &mut o.material;
+                        match c {
+                            Gloss => m.gloss = v,
+                            Shine => m.shine = v,
+                            Mirror => m.mirror = v,
+                            Clear => m.clear = v,
+                            Bend => m.bend = v,
+                            Bump => m.bump = v,
+                            PatternScale => m.pattern_scale = v,
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Nudge a number by `steps` of its step (scroll notches or drag), with
+    /// no undo step.
+    pub(super) fn nudge(&mut self, c: Control, steps: f32) {
+        let (Some(now), Some(n)) = (self.number(c), spec(c)) else {
+            return;
+        };
+        self.put(c, now + steps * n.step);
+        if self.number(c) != Some(now) {
+            self.dirty();
+        }
+    }
+
+    /// Set a number row to exactly `v` (in the units it shows), as one undo
+    /// step. A render size over the cap is refused with a note.
+    pub fn set_number(&mut self, c: Control, v: f32) {
+        if !v.is_finite() || self.number(c).is_none() {
+            return;
+        }
+        if matches!(c, Control::RenderW | Control::RenderH) && v > MAX_RENDER as f32 {
+            self.say(TOO_BIG);
+            return;
+        }
+        let Some(before) = self.scene.clone() else {
+            return;
+        };
+        self.put(c, v);
+        self.commit(before);
+    }
+
+    /// Finish typing a number in: the value is used if it reads as one.
+    pub(super) fn finish_entering(&mut self) {
+        if let Some((c, text)) = self.entering.take()
+            && let Ok(v) = text.trim().parse::<f32>()
+        {
+            self.set_number(c, v);
+        }
+    }
+}

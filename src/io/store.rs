@@ -59,6 +59,11 @@ impl Store {
         Store { root }
     }
 
+    /// The data folder (scenes and user presets live under it).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     fn dir(&self, id: &Id, suffix: &str) -> PathBuf {
         self.root.join("scenes").join(format!("{}{suffix}", id.0))
     }

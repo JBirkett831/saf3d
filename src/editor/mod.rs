@@ -1,2 +1,1724 @@
+//! The editor: what the owner is doing to the scene, driven by input and
+//! answering with effects the app carries out (renders, pickers, new
+//! drops). No window or GPU here, so it can be tested. The input model,
+//! pills, number rows and colour wheel are Safyre Image's.
+
+pub mod colour;
 pub mod gizmo;
+pub mod numbers;
 pub mod render_job;
+
+use std::{
+    collections::HashMap,
+    io,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    io::{
+        saver::Job,
+        store::{Claim, Id, Recent, Store},
+    },
+    scene::{
+        Material, ObjectKind, Pattern, PointLight, Quality, Rgb, Scene, Shape, Transform, presets,
+    },
+    trace::{Frame, Prepared, bound, first_hit},
+    view::{Quick, View},
+};
+use glam::Vec3;
+use render_job::RenderState;
+
+/// Kept scenes are saved this long after the last change.
+pub const SAVE_AFTER: Duration = Duration::from_secs(2);
+/// How long a note shows.
+pub const NOTE_FOR: Duration = Duration::from_secs(3);
+/// Undo steps kept.
+pub const UNDO_STEPS: usize = 200;
+/// The largest render, each way.
+pub const MAX_RENDER: u32 = 8192;
+/// The smallest render, each way.
+pub const MIN_RENDER: u32 = 16;
+/// Said when a render size is over the cap.
+pub const TOO_BIG: &str = "That's too big to render (largest is 8192 × 8192).";
+/// The render size presets, in pill order.
+pub const RENDER_SIZES: [(u32, u32); 4] = [(1920, 1080), (1280, 720), (1080, 1080), (3840, 2160)];
+/// The colour wheel's radius (logical px).
+pub const WHEEL_R: f32 = 56.0;
+/// The dark-to-bright strip's width (logical px).
+pub const SHADE_W: f32 = 112.0;
+/// How near (screen px) a press must be to a light to pick it.
+const LIGHT_PICK: f32 = 12.0;
+/// Where an added thing goes when the view's centre misses the ground.
+const ADD_AHEAD: f32 = 6.0;
+/// The size framed around an endless plane.
+const PLANE_FRAME: f32 = 5.0;
+/// Degrees of orbit per pixel dragged or scrolled.
+const ORBIT_PX: f32 = 0.4;
+/// Distance kept per mouse-wheel notch (< 1 zooms in).
+const ZOOM_NOTCH: f32 = 0.87;
+/// Pixels dragged per step of a number.
+const NUMBER_PX: f32 = 4.0;
+/// Hue turned per step when scrolling a colour chip.
+const HUE_STEP: f32 = 6.0 / 360.0;
+
+fn is_plane(s: Shape) -> bool {
+    matches!(s, Shape::Ground | Shape::Water)
+}
+
+/// How high a new shape of size 1 sits to rest on y = 0.
+fn rest_height(s: Shape) -> f32 {
+    match s {
+        Shape::Torus { minor } => minor.abs(),
+        Shape::Disc | Shape::Square | Shape::Ground | Shape::Water => 0.0,
+        _ => 1.0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tool {
+    Select,
+    Turn,
+    Size,
+    Add,
+    Camera,
+    Sky,
+}
+
+impl Tool {
+    /// Top to bottom.
+    pub const ALL: [Tool; 6] = [
+        Tool::Select,
+        Tool::Turn,
+        Tool::Size,
+        Tool::Add,
+        Tool::Camera,
+        Tool::Sky,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Turn => "Turn",
+            Tool::Size => "Size",
+            Tool::Add => "Add",
+            Tool::Camera => "Camera",
+            Tool::Sky => "Sky",
+        }
+    }
+
+    /// Its shortcut key (lower case).
+    pub fn key(self) -> char {
+        match self {
+            Tool::Select => 'v',
+            Tool::Turn => 'r',
+            Tool::Size => 's',
+            Tool::Add => 'a',
+            Tool::Camera => 'c',
+            Tool::Sky => 'k',
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// A printable key, lower case.
+    Char(char),
+    Delete,
+    Backspace,
+    Enter,
+    Escape,
+    Space,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Primary,
+    Middle,
+    Secondary,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    Down {
+        at: (f32, f32),
+        button: Button,
+        mods: Mods,
+    },
+    Move {
+        at: (f32, f32),
+    },
+    Up {
+        at: (f32, f32),
+        button: Button,
+    },
+    /// `pixels`: a touchpad (fine) rather than wheel notches.
+    Scroll {
+        at: (f32, f32),
+        delta: (f32, f32),
+        pixels: bool,
+        mods: Mods,
+    },
+    Key {
+        key: Key,
+        mods: Mods,
+        down: bool,
+    },
+    /// Typed characters (for numbers and names).
+    Text(String),
+    Resize((f32, f32)),
+}
+
+/// Things the app does for the editor.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// Start another Saf3D with these arguments (a new drop).
+    Spawn(Vec<String>),
+    /// Ask the Save picker for the last render's PNG.
+    PickSave { name: String },
+    /// Render this scene as render `generation` (stopping any other).
+    StartRender(u64, Scene),
+    /// Stop the running render; its last frame stays up.
+    StopRender,
+    /// Keep the scene now, then call [`Editor::close_scene`]: back to the
+    /// gallery of kept scenes.
+    ToGallery,
+    /// A short message (also kept in [`Editor::note`] for drawing).
+    Note(String),
+}
+
+/// The scene bead's pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SceneAction {
+    Gallery,
+    New,
+    Render,
+    RenderSize,
+    SavePng,
+    Undo,
+    Redo,
+}
+
+impl SceneAction {
+    pub const MENU: [SceneAction; 7] = [
+        SceneAction::Gallery,
+        SceneAction::New,
+        SceneAction::Render,
+        SceneAction::RenderSize,
+        SceneAction::SavePng,
+        SceneAction::Undo,
+        SceneAction::Redo,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SceneAction::Gallery => "Back to gallery",
+            SceneAction::New => "New",
+            SceneAction::Render => "Render",
+            SceneAction::RenderSize => "Render size…",
+            SceneAction::SavePng => "Save PNG…",
+            SceneAction::Undo => "Undo",
+            SceneAction::Redo => "Redo",
+        }
+    }
+}
+
+/// An object bead's menu (right-click).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ObjectAction {
+    Duplicate,
+    Rename,
+    Hide,
+    EditMaterial,
+    Delete,
+}
+
+impl ObjectAction {
+    pub const MENU: [ObjectAction; 5] = [
+        ObjectAction::Duplicate,
+        ObjectAction::Rename,
+        ObjectAction::Hide,
+        ObjectAction::EditMaterial,
+        ObjectAction::Delete,
+    ];
+
+    /// `visible`: whether the object shows now (Hide or Show).
+    pub fn label(self, visible: bool) -> &'static str {
+        match self {
+            ObjectAction::Duplicate => "Duplicate",
+            ObjectAction::Rename => "Rename",
+            ObjectAction::Hide if visible => "Hide",
+            ObjectAction::Hide => "Show",
+            ObjectAction::EditMaterial => "Edit material",
+            ObjectAction::Delete => "Delete",
+        }
+    }
+}
+
+/// An item in the Add pill.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AddItem {
+    Shape(Shape),
+    Light,
+}
+
+impl AddItem {
+    pub const MENU: [AddItem; 11] = [
+        AddItem::Shape(Shape::Sphere),
+        AddItem::Shape(Shape::Cube),
+        AddItem::Shape(Shape::Cylinder),
+        AddItem::Shape(Shape::Cone),
+        AddItem::Shape(Shape::Torus { minor: 0.3 }),
+        AddItem::Shape(Shape::Pyramid),
+        AddItem::Shape(Shape::Disc),
+        AddItem::Shape(Shape::Square),
+        AddItem::Shape(Shape::Ground),
+        AddItem::Shape(Shape::Water),
+        AddItem::Light,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AddItem::Shape(Shape::Sphere) => "Sphere",
+            AddItem::Shape(Shape::Cube) => "Cube",
+            AddItem::Shape(Shape::Cylinder) => "Cylinder",
+            AddItem::Shape(Shape::Cone) => "Cone",
+            AddItem::Shape(Shape::Torus { .. }) => "Torus",
+            AddItem::Shape(Shape::Pyramid) => "Pyramid",
+            AddItem::Shape(Shape::Disc) => "Disc",
+            AddItem::Shape(Shape::Square) => "Square",
+            AddItem::Shape(Shape::Ground) => "Ground",
+            AddItem::Shape(Shape::Water) => "Water",
+            AddItem::Light => "Light",
+        }
+    }
+}
+
+/// The gallery's buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StartAction {
+    New,
+}
+
+/// Which colour a wheel sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColourFor {
+    /// The selected object's colour.
+    Surface,
+    /// Its second (pattern) colour.
+    Surface2,
+    SkyTop,
+    SkyHorizon,
+    Sun,
+    Haze,
+    Fog,
+    Clouds,
+    /// The selected light's colour.
+    Light,
+}
+
+/// The settings in pills: numbers first, then buttons and toggles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Control {
+    PosX,
+    PosY,
+    PosZ,
+    TurnX,
+    TurnY,
+    TurnZ,
+    SizeX,
+    SizeY,
+    SizeZ,
+    Fov,
+    SunAz,
+    SunEl,
+    SunStrength,
+    Haze,
+    Fog,
+    FogHeight,
+    CloudCover,
+    CloudHeight,
+    Ambient,
+    Gloss,
+    Shine,
+    Mirror,
+    Clear,
+    Bend,
+    Bump,
+    PatternScale,
+    RenderW,
+    RenderH,
+    LightStrength,
+    LightRange,
+    TorusMinor,
+    LookThrough,
+    CameraFromView,
+    QuickView(Quick),
+    Pattern(Pattern),
+    /// Built-in presets, then the owner's.
+    Preset(usize),
+    SavePreset,
+    Colour(ColourFor),
+    Quality(Quality),
+    /// An index into [`RENDER_SIZES`].
+    SizePreset(usize),
+    RenderGo,
+    RenderStop,
+    RenderSave,
+    RenderBack,
+}
+
+/// What a click landed on (topmost first in the UI scene).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target {
+    Tool(Tool),
+    SceneBead,
+    SceneMenu(SceneAction),
+    /// An object bead.
+    Object(u64),
+    ObjectMenu(u64, ObjectAction),
+    Add(AddItem),
+    Control(Control),
+    /// The colour wheel, centred here (logical px).
+    Wheel(ColourFor, i32, i32),
+    /// The dark-to-bright strip: its left end and width (logical px).
+    Shade(ColourFor, i32, i32),
+    /// The sun dome: its centre and radius (logical px).
+    SunDome(i32, i32, i32),
+    Start(StartAction),
+    Recent(usize),
+    Forget(usize),
+    /// Inside a pill or menu but on nothing: keeps clicks off the view.
+    Backing,
+}
+
+/// The shortcut keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Tool(Tool),
+    Delete,
+    Duplicate,
+    Undo,
+    Redo,
+    Render,
+    Frame,
+    Escape,
+}
+
+/// The command a key press means, if any.
+pub fn shortcut(key: &Key, m: Mods) -> Option<Command> {
+    use Command as C;
+    Some(match (key, m.ctrl, m.shift) {
+        (Key::Char('z'), true, false) => C::Undo,
+        (Key::Char('z'), true, true) => C::Redo,
+        (Key::Char('y'), true, false) => C::Redo,
+        (Key::Char('d'), true, _) => C::Duplicate,
+        (Key::Char('r'), true, _) => C::Render,
+        (Key::Delete | Key::Backspace, false, _) => C::Delete,
+        (Key::Escape, _, _) => C::Escape,
+        (Key::Char('f'), false, _) => C::Frame,
+        (Key::Char(c), false, _) => C::Tool(Tool::ALL.into_iter().find(|t| t.key() == *c)?),
+        _ => return None,
+    })
+}
+
+/// Where on a sun dome centred at `c` with radius `r` the sun at azimuth
+/// `az` and elevation `el` (degrees) sits. The dome is the sky seen from
+/// above: +x to the right, +z down the screen, the zenith in the middle.
+pub fn dome_point(az: f32, el: f32, c: (f32, f32), r: f32) -> (f32, f32) {
+    let rho = r * (1.0 - el.clamp(0.0, 90.0) / 90.0);
+    let a = az.to_radians();
+    (c.0 + rho * a.sin(), c.1 + rho * a.cos())
+}
+
+/// The sun's (azimuth, elevation) for a press at `at` on the dome.
+pub fn dome_angles(c: (f32, f32), r: f32, at: (f32, f32)) -> (f32, f32) {
+    let (dx, dy) = (at.0 - c.0, at.1 - c.1);
+    let az = dx.atan2(dy).to_degrees().rem_euclid(360.0);
+    let d = (dx * dx + dy * dy).sqrt() / r.max(1.0);
+    (az, 90.0 * (1.0 - d.min(1.0)))
+}
+
+pub struct Editor {
+    pub scene: Option<Scene>,
+    pub id: Option<Id>,
+    pub selected: Option<u64>,
+    /// None: no tool (after Escape); the view only orbits.
+    pub tool: Option<Tool>,
+    /// The chosen tool's pill is showing.
+    pub tool_open: bool,
+    /// The material pill shows instead of the object pill.
+    pub material_open: bool,
+    pub view: View,
+    pub win: (f32, f32),
+    /// The view is the render camera: navigating moves the camera.
+    pub look_through: bool,
+    pub render: RenderState,
+    pub store: Store,
+    pub recent: Vec<Recent>,
+    pub user_presets: Vec<Material>,
+    pub note: Option<(String, Instant)>,
+    pub pointer: (f32, f32),
+    pub hover: Option<Target>,
+    /// The open menu: `SceneBead` or an `Object`.
+    pub menu: Option<Target>,
+    /// The colour wheel is showing for this colour.
+    pub picker: Option<ColourFor>,
+    /// The render size pill is showing.
+    pub sizes_open: bool,
+    /// A number being typed in: which, and the digits so far.
+    pub entering: Option<(Control, String)>,
+    /// An object being renamed, and its name so far.
+    pub renaming: Option<(u64, String)>,
+    /// The name so far of a material being kept as a preset.
+    pub naming_preset: Option<String>,
+    /// Each wheel's colour (hue and saturation kept even at black).
+    hsv: HashMap<ColourFor, [f32; 3]>,
+    gesture: Gesture,
+    undo: Vec<Scene>,
+    redo: Vec<Scene>,
+    /// The last undo step came from a run of scrolls on this.
+    run: Option<Run>,
+    changed_at: Option<Instant>,
+    /// The last finished frame, not yet kept as the thumbnail.
+    thumb: Option<Frame>,
+    /// Effects waiting to go back from [`Editor::on`].
+    out: Vec<Effect>,
+    /// This drop holds the open kept scene.
+    claim: Option<Claim>,
+}
+
+/// What a run of scroll events is changing (one undo step for the run).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Run {
+    Number(Control),
+    Camera,
+}
+
+/// What a press-and-drag is doing.
+enum Gesture {
+    None,
+    Orbit {
+        last: (f32, f32),
+        before: Option<Scene>,
+    },
+    Pan {
+        last: (f32, f32),
+        before: Option<Scene>,
+    },
+    /// Dragging an object or one of its gizmo handles.
+    Object {
+        id: u64,
+        mode: gizmo::Mode,
+        handle: gizmo::Handle,
+        start: crate::scene::Transform,
+        from: (f32, f32),
+        before: Scene,
+    },
+    Number {
+        control: Control,
+        last_x: f32,
+        /// Dragged (rather than clicked).
+        moved: bool,
+        before: Option<Scene>,
+    },
+    Wheel {
+        which: ColourFor,
+        centre: (f32, f32),
+        before: Option<Scene>,
+    },
+    Shade {
+        which: ColourFor,
+        x0: f32,
+        w: f32,
+        before: Option<Scene>,
+    },
+    Dome {
+        c: (f32, f32),
+        r: f32,
+        before: Option<Scene>,
+    },
+}
+
+impl Editor {
+    pub fn new(store: Store) -> Editor {
+        let recent = store.recent();
+        let user_presets = crate::scene::presets::user_presets(store.root());
+        Editor {
+            scene: None,
+            id: None,
+            selected: None,
+            tool: Some(Tool::Select),
+            tool_open: true,
+            material_open: false,
+            view: View::from_camera(&crate::scene::new_scene().camera),
+            win: (960.0, 680.0),
+            look_through: false,
+            render: RenderState::default(),
+            store,
+            recent,
+            user_presets,
+            note: None,
+            pointer: (0.0, 0.0),
+            hover: None,
+            menu: None,
+            picker: None,
+            sizes_open: false,
+            entering: None,
+            renaming: None,
+            naming_preset: None,
+            hsv: HashMap::new(),
+            gesture: Gesture::None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            run: None,
+            changed_at: None,
+            thumb: None,
+            out: Vec::new(),
+            claim: None,
+        }
+    }
+
+    // ---- Scenes in and out ----------------------------------------------
+
+    fn start(&mut self, scene: Scene, id: Id, claim: Option<Claim>) {
+        // Whatever was under way belonged to the old scene.
+        self.end_gestures();
+        self.view = View::from_camera(&scene.camera);
+        self.scene = Some(scene);
+        self.id = Some(id);
+        self.claim = claim;
+        self.selected = None;
+        self.look_through = false;
+        self.undo.clear();
+        self.redo.clear();
+        self.run = None;
+        self.hsv.clear();
+        self.changed_at = None;
+        self.reset_render();
+    }
+
+    /// Start a new scene here (it is kept from now on).
+    pub fn new_scene_here(&mut self) {
+        let id = self.store.create();
+        let claim = self.store.claim(&id).ok();
+        self.start(crate::scene::new_scene(), id, claim);
+        self.changed_at = Some(Instant::now());
+    }
+
+    /// Carry on with kept scene `id`. A scene from a newer version doesn't
+    /// load, so it is never kept over.
+    pub fn open_kept(&mut self, id: Id) -> io::Result<()> {
+        let claim = self
+            .store
+            .claim(&id)
+            .map_err(|_| io::Error::other("it's open in another drop"))?;
+        let scene = self.store.load(&id)?;
+        self.start(scene, id, Some(claim));
+        Ok(())
+    }
+
+    /// Put the scene away (it was kept just before) and show the gallery.
+    pub fn close_scene(&mut self) {
+        self.end_gestures();
+        self.scene = None;
+        self.id = None;
+        self.claim = None;
+        self.selected = None;
+        self.look_through = false;
+        self.undo.clear();
+        self.redo.clear();
+        self.run = None;
+        self.changed_at = None;
+        self.reset_render();
+        self.recent = self.store.recent();
+    }
+
+    /// Drop every press, pill and bit of typing under way.
+    fn end_gestures(&mut self) {
+        self.gesture = Gesture::None;
+        self.menu = None;
+        self.picker = None;
+        self.sizes_open = false;
+        self.material_open = false;
+        self.entering = None;
+        self.renaming = None;
+        self.naming_preset = None;
+    }
+
+    pub fn say(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.note = Some((text.clone(), Instant::now()));
+        self.out.push(Effect::Note(text));
+    }
+
+    /// Effects from calls made outside [`Editor::on`] (they also go out
+    /// with the next `on`).
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.out)
+    }
+
+    /// The kept copy is due: the save to make, when it is (2 s after the
+    /// last change and never mid-drag, or at once when `force`d). It carries
+    /// the last finished render as the thumbnail, once.
+    pub fn due_save(&mut self, force: bool) -> Option<Job> {
+        let at = self.changed_at?;
+        if !force && (at.elapsed() < SAVE_AFTER || self.busy()) {
+            return None;
+        }
+        let (id, scene) = (self.id.clone()?, self.scene.clone()?);
+        self.changed_at = None;
+        Some(Job {
+            id,
+            scene,
+            thumb: self.thumb.take(),
+        })
+    }
+
+    // ---- Undo -----------------------------------------------------------
+
+    /// The scene changed: keep it soon, and stop a render of the old one
+    /// (its last frame stays up).
+    fn dirty(&mut self) {
+        self.changed_at = Some(Instant::now());
+        self.stop_render();
+    }
+
+    /// Record `before` as one undo step if the scene has changed since.
+    fn commit(&mut self, before: Scene) {
+        self.run = None;
+        if self.scene.as_ref().is_none_or(|s| *s == before) {
+            return;
+        }
+        self.undo.push(before);
+        if self.undo.len() > UNDO_STEPS {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.dirty();
+    }
+
+    /// Change the scene with `f`, as one undo step.
+    fn edit(&mut self, f: impl FnOnce(&mut Scene)) {
+        let Some(scene) = &mut self.scene else { return };
+        let before = scene.clone();
+        f(scene);
+        self.commit(before);
+    }
+
+    /// Change the scene with `f` as part of a run of scrolls on the same
+    /// thing: the whole run is one undo step.
+    fn edit_run(&mut self, run: Run, f: impl FnOnce(&mut Editor)) {
+        let Some(before) = self.scene.clone() else {
+            return;
+        };
+        f(self);
+        if self.scene.as_ref() == Some(&before) {
+            return;
+        }
+        if self.run == Some(run) {
+            self.dirty();
+        } else {
+            self.commit(before);
+            self.run = Some(run);
+        }
+    }
+
+    pub fn undo(&mut self) {
+        self.step_history(true);
+    }
+
+    pub fn redo(&mut self) {
+        self.step_history(false);
+    }
+
+    fn step_history(&mut self, back: bool) {
+        let Some(scene) = &mut self.scene else { return };
+        let (from, to) = if back {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        let Some(other) = from.pop() else { return };
+        to.push(std::mem::replace(scene, other));
+        self.run = None;
+        if let Some(id) = self.selected
+            && scene.get(id).is_none()
+        {
+            self.selected = None;
+        }
+        if self.look_through {
+            self.view = View::from_camera(&scene.camera);
+        }
+        self.dirty();
+    }
+
+    // ---- Render ---------------------------------------------------------
+
+    /// Render the scene as a new generation; frames of older ones are refused.
+    fn start_render(&mut self) {
+        let Some(scene) = &self.scene else { return };
+        self.render.generation += 1;
+        self.render.running = true;
+        self.render.showing = true;
+        self.render.latest = None;
+        self.out
+            .push(Effect::StartRender(self.render.generation, scene.clone()));
+    }
+
+    /// Stop a running render. A stopped render sends no last frame, so it is
+    /// marked stopped here, and its generation is retired so a late frame
+    /// can't mark it running again. The last frame stays up.
+    fn stop_render(&mut self) {
+        if self.render.running {
+            self.render.running = false;
+            self.render.generation += 1;
+            self.out.push(Effect::StopRender);
+        }
+    }
+
+    /// Back to editing from the render view; late frames don't reopen it.
+    fn leave_render(&mut self) {
+        self.stop_render();
+        if self.render.showing {
+            self.render.showing = false;
+            self.render.generation += 1;
+        }
+    }
+
+    fn reset_render(&mut self) {
+        self.render.generation += 1;
+        self.render.running = false;
+        self.render.showing = false;
+        self.render.latest = None;
+        self.thumb = None;
+    }
+
+    /// A frame from render `id` (through [`RenderState::accept`]); a
+    /// finished one becomes the scene's thumbnail at the next save.
+    pub fn accept_frame(&mut self, id: u64, f: Frame) -> bool {
+        let done = f.done;
+        if !self.render.accept(id, f) {
+            return false;
+        }
+        if done && self.scene.is_some() {
+            self.thumb = self.render.latest.clone();
+            self.changed_at.get_or_insert_with(Instant::now);
+        }
+        true
+    }
+
+    // ---- Tools, objects, the camera ---------------------------------------
+
+    /// Choose tool `t` (None: no tool) and show its pill.
+    pub fn set_tool(&mut self, t: Option<Tool>) {
+        self.tool = t;
+        self.tool_open = t.is_some();
+        self.picker = None;
+        self.menu = None;
+        self.material_open = false;
+    }
+
+    fn selected_object(&self) -> Option<&crate::scene::Object> {
+        self.scene.as_ref()?.get(self.selected?)
+    }
+
+    /// The selected object's gizmo, as the tool says: Select moves, Turn
+    /// turns, Size sizes. Lights and the endless planes only move.
+    pub fn gizmo_mode(&self) -> Option<gizmo::Mode> {
+        let o = self.selected_object().filter(|o| o.visible)?;
+        let mode = match self.tool? {
+            Tool::Select => gizmo::Mode::Move,
+            Tool::Turn => gizmo::Mode::Turn,
+            Tool::Size => gizmo::Mode::Size,
+            _ => return None,
+        };
+        let only_moves = !matches!(o.kind, ObjectKind::Shape(s) if !is_plane(s));
+        (mode == gizmo::Mode::Move || !only_moves).then_some(mode)
+    }
+
+    /// The selected object's gizmo handles (screen polylines), for drawing.
+    pub fn gizmo(&self) -> Vec<(gizmo::Handle, Vec<(f32, f32)>)> {
+        match (self.gizmo_mode(), self.selected_object()) {
+            (Some(mode), Some(o)) => gizmo::handles(mode, &o.at, &self.view, self.win),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The handle being dragged, or else the one under the pointer.
+    pub fn hot_handle(&self) -> Option<gizmo::Handle> {
+        if let Gesture::Object { handle, .. } = &self.gesture {
+            return Some(*handle);
+        }
+        let mode = self.gizmo_mode()?;
+        gizmo::hit(
+            mode,
+            &self.selected_object()?.at,
+            &self.view,
+            self.win,
+            self.pointer,
+        )
+    }
+
+    /// The nearest visible object under `at`; endless planes count. A
+    /// light is a point, picked when the press is near it on screen.
+    fn pick(&self, at: (f32, f32)) -> Option<u64> {
+        let scene = self.scene.as_ref()?;
+        let ray = self.view.ray_at(at, self.win);
+        let mut best: Option<(f32, u64)> = None;
+        for o in scene.objects.iter().filter(|o| o.visible) {
+            let t = match &o.kind {
+                ObjectKind::Shape(s) => {
+                    let p = Prepared::new(o.id, s, &o.at);
+                    first_hit(&p, s, &ray, 1e-4, f32::INFINITY).map(|(h, _)| h.t)
+                }
+                ObjectKind::Light(_) => self
+                    .view
+                    .to_screen(o.at.pos, self.win)
+                    .filter(|p| (p.0 - at.0).hypot(p.1 - at.1) <= LIGHT_PICK)
+                    .map(|_| (o.at.pos - ray.o).length()),
+            };
+            if let Some(t) = t
+                && best.is_none_or(|(b, _)| t < b)
+            {
+                best = Some((t, o.id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Add `item` where the view's centre ray meets the ground (else 6
+    /// units ahead), resting on y = 0; a light floats 3 up. It's selected.
+    fn add(&mut self, item: AddItem) {
+        if self.scene.is_none() {
+            return;
+        }
+        let ray = self
+            .view
+            .ray_at((self.win.0 / 2.0, self.win.1 / 2.0), self.win);
+        let t = (ray.d.y < -1e-6)
+            .then(|| -ray.o.y / ray.d.y)
+            .filter(|t| *t > 0.0)
+            .unwrap_or(ADD_AHEAD);
+        let p = ray.at(t);
+        let preset = |name| presets::preset(name).expect("built-in preset");
+        let (kind, y, material) = match item {
+            AddItem::Light => (
+                ObjectKind::Light(PointLight {
+                    colour: [1.0; 3],
+                    strength: 1.0,
+                    range: 5.0,
+                }),
+                3.0,
+                preset("Plastic"),
+            ),
+            AddItem::Shape(s) => (
+                ObjectKind::Shape(s),
+                rest_height(s),
+                preset(match s {
+                    Shape::Ground => "Sand",
+                    Shape::Water => "Water",
+                    _ => "Plastic",
+                }),
+            ),
+        };
+        let at = Transform {
+            pos: Vec3::new(p.x, y, p.z),
+            ..Transform::default()
+        };
+        let mut new = None;
+        self.edit(|s| new = Some(s.add(kind, at, material)));
+        self.selected = new;
+    }
+
+    fn object_action(&mut self, id: u64, a: ObjectAction) {
+        self.menu = None;
+        let Some(o) = self.scene.as_ref().and_then(|s| s.get(id)) else {
+            return;
+        };
+        match a {
+            ObjectAction::Duplicate => {
+                let mut new = None;
+                self.edit(|s| new = s.duplicate(id));
+                self.selected = new.or(self.selected);
+            }
+            ObjectAction::Rename => self.renaming = Some((id, o.name.clone())),
+            ObjectAction::Hide => self.edit(|s| {
+                if let Some(o) = s.get_mut(id) {
+                    o.visible = !o.visible;
+                }
+            }),
+            ObjectAction::EditMaterial => {
+                let shape = matches!(o.kind, ObjectKind::Shape(_));
+                self.selected = Some(id);
+                if !matches!(self.tool, Some(Tool::Select | Tool::Turn | Tool::Size)) {
+                    self.set_tool(Some(Tool::Select));
+                }
+                self.tool_open = true;
+                self.picker = None;
+                self.material_open = shape;
+            }
+            ObjectAction::Delete => {
+                self.edit(|s| s.remove(id));
+                if self.selected == Some(id) {
+                    self.selected = None;
+                }
+            }
+        }
+    }
+
+    /// Change the selected shape's material, as one undo step.
+    fn edit_material(&mut self, f: impl FnOnce(&mut Material)) {
+        let Some(id) = self.selected else { return };
+        self.edit(|s| {
+            if let Some(o) = s.get_mut(id)
+                && matches!(o.kind, ObjectKind::Shape(_))
+            {
+                f(&mut o.material);
+            }
+        });
+    }
+
+    /// Built-in presets, then the owner's.
+    fn preset_at(&self, i: usize) -> Option<Material> {
+        let built = presets::builtin_presets();
+        let n = built.len();
+        built
+            .into_iter()
+            .nth(i)
+            .or_else(|| self.user_presets.get(i.checked_sub(n)?).cloned())
+    }
+
+    fn finish_rename(&mut self) {
+        let Some((id, name)) = self.renaming.take() else {
+            return;
+        };
+        let name = name.trim().to_string();
+        if !name.is_empty() {
+            self.edit(|s| {
+                if let Some(o) = s.get_mut(id) {
+                    o.name = name;
+                }
+            });
+        }
+    }
+
+    /// Keep the selected shape's material as a preset under the typed name.
+    fn finish_naming(&mut self) {
+        let Some(name) = self.naming_preset.take() else {
+            return;
+        };
+        let name = name.trim();
+        let Some(o) = self.selected_object() else {
+            return;
+        };
+        if name.is_empty() || !matches!(o.kind, ObjectKind::Shape(_)) {
+            return;
+        }
+        let m = Material {
+            name: name.to_string(),
+            ..o.material.clone()
+        };
+        match presets::save_user_preset(self.store.root(), &m) {
+            Ok(()) => self.user_presets = presets::user_presets(self.store.root()),
+            Err(e) => self.say(format!("That preset couldn't be kept: {e}")),
+        }
+    }
+
+    /// While looking through the camera, the camera follows the view (no
+    /// undo step: the gesture or run records one).
+    fn camera_follows(&mut self) {
+        if !self.look_through {
+            return;
+        }
+        let cam = self.view.to_camera();
+        if let Some(s) = &mut self.scene
+            && s.camera != cam
+        {
+            s.camera = cam;
+            self.dirty();
+        }
+    }
+
+    /// The camera follows a one-off view change, as one undo step.
+    fn camera_step(&mut self) {
+        if self.look_through {
+            let cam = self.view.to_camera();
+            self.edit(|s| s.camera = cam);
+        }
+    }
+
+    /// F: fit the selection (or, with none, every finite object) in the view.
+    fn frame_selection(&mut self) {
+        let Some(s) = &self.scene else { return };
+        let ball = |o: &crate::scene::Object| match &o.kind {
+            ObjectKind::Shape(sh) => match bound(sh) {
+                Some((c, r)) => (
+                    o.at.matrix().transform_point3(c),
+                    r * o.at.size.abs().max_element(),
+                ),
+                None => (o.at.pos, PLANE_FRAME),
+            },
+            ObjectKind::Light(_) => (o.at.pos, 1.0),
+        };
+        let balls: Vec<_> = match self.selected.and_then(|id| s.get(id)) {
+            Some(o) => vec![ball(o)],
+            None => s
+                .objects
+                .iter()
+                .filter(|o| o.visible && !matches!(o.kind, ObjectKind::Shape(s) if is_plane(s)))
+                .map(ball)
+                .collect(),
+        };
+        if balls.is_empty() {
+            return;
+        }
+        let c = balls.iter().map(|b| b.0).sum::<Vec3>() / balls.len() as f32;
+        let r = balls
+            .iter()
+            .map(|b| (b.0 - c).length() + b.1)
+            .fold(0.0, f32::max);
+        self.view.frame(c, r, self.win);
+        self.camera_step();
+    }
+
+    // ---- Colours ----------------------------------------------------------
+
+    fn linear_of(&self, which: ColourFor) -> Option<Rgb> {
+        let s = self.scene.as_ref()?;
+        let o = || self.selected_object();
+        let shape = || o().filter(|o| matches!(o.kind, ObjectKind::Shape(_)));
+        Some(match which {
+            ColourFor::Surface => shape()?.material.colour,
+            ColourFor::Surface2 => shape()?.material.colour2,
+            ColourFor::SkyTop => s.sky.top,
+            ColourFor::SkyHorizon => s.sky.horizon,
+            ColourFor::Sun => s.sky.sun_colour,
+            ColourFor::Haze => s.sky.haze_colour,
+            ColourFor::Fog => s.sky.fog_colour,
+            ColourFor::Clouds => s.sky.cloud_colour,
+            ColourFor::Light => match &o()?.kind {
+                ObjectKind::Light(l) => l.colour,
+                ObjectKind::Shape(_) => return None,
+            },
+        })
+    }
+
+    /// Colour `which` as 8-bit sRGB; `None` when there's nothing to colour.
+    pub fn colour_of(&self, which: ColourFor) -> Option<[u8; 3]> {
+        self.linear_of(which).map(colour::to_srgb8)
+    }
+
+    /// The wheel's hue, saturation and value for `which`: what this
+    /// picker last set while the colour still matches it (so its hue
+    /// survives black), else read from the colour.
+    pub fn hsv_of(&self, which: ColourFor) -> Option<[f32; 3]> {
+        let rgb = self.colour_of(which)?;
+        Some(match self.hsv.get(&which) {
+            Some(h) if colour::hsv_to_rgb(*h) == rgb => *h,
+            _ => colour::rgb_to_hsv(rgb),
+        })
+    }
+
+    /// Set colour `which` (no undo step: the press records one).
+    fn put_colour(&mut self, which: ColourFor, hsv: [f32; 3]) {
+        self.hsv.insert(which, hsv);
+        let c = colour::from_srgb8(colour::hsv_to_rgb(hsv));
+        let sel = self.selected;
+        let Some(s) = &mut self.scene else { return };
+        let slot = match which {
+            ColourFor::SkyTop => Some(&mut s.sky.top),
+            ColourFor::SkyHorizon => Some(&mut s.sky.horizon),
+            ColourFor::Sun => Some(&mut s.sky.sun_colour),
+            ColourFor::Haze => Some(&mut s.sky.haze_colour),
+            ColourFor::Fog => Some(&mut s.sky.fog_colour),
+            ColourFor::Clouds => Some(&mut s.sky.cloud_colour),
+            ColourFor::Surface | ColourFor::Surface2 | ColourFor::Light => sel
+                .and_then(|id| s.get_mut(id))
+                .and_then(|o| match (&mut o.kind, which) {
+                    (ObjectKind::Light(l), ColourFor::Light) => Some(&mut l.colour),
+                    (ObjectKind::Shape(_), ColourFor::Surface) => Some(&mut o.material.colour),
+                    (ObjectKind::Shape(_), ColourFor::Surface2) => Some(&mut o.material.colour2),
+                    _ => None,
+                }),
+        };
+        if let Some(slot) = slot
+            && *slot != c
+        {
+            *slot = c;
+            self.dirty();
+        }
+    }
+
+    /// Set colour `which` from the wheel centred at `c`, pressed at `at`.
+    fn pick_wheel(&mut self, which: ColourFor, c: (f32, f32), at: (f32, f32)) {
+        let Some(mut hsv) = self.hsv_of(which) else {
+            return;
+        };
+        let (h, s) = colour::wheel_at(((at.0 - c.0) / WHEEL_R, (at.1 - c.1) / WHEEL_R));
+        // From black, a hue would stay black: go to full brightness.
+        if hsv[2] < 0.1 {
+            hsv[2] = 1.0;
+        }
+        (hsv[0], hsv[1]) = (h, s);
+        self.put_colour(which, hsv);
+    }
+
+    /// Set colour `which`'s brightness from the strip at `x0`, `w` wide.
+    fn pick_shade(&mut self, which: ColourFor, x0: f32, w: f32, at: (f32, f32)) {
+        let Some(mut hsv) = self.hsv_of(which) else {
+            return;
+        };
+        hsv[2] = ((at.0 - x0) / w.max(1.0)).clamp(0.0, 1.0);
+        self.put_colour(which, hsv);
+    }
+
+    /// Put the sun where the dome at `c` (radius `r`) was pressed.
+    fn set_sun(&mut self, c: (f32, f32), r: f32, at: (f32, f32)) {
+        let (az, el) = dome_angles(c, r, at);
+        if let Some(s) = &mut self.scene
+            && (s.sky.sun_azimuth, s.sky.sun_elevation) != (az, el)
+        {
+            (s.sky.sun_azimuth, s.sky.sun_elevation) = (az, el);
+            self.dirty();
+        }
+    }
+
+    // ---- Pills ------------------------------------------------------------
+
+    fn scene_action(&mut self, a: SceneAction) {
+        self.menu = None;
+        let Some(scene) = &self.scene else {
+            if a == SceneAction::New {
+                self.new_scene_here();
+            }
+            return;
+        };
+        match a {
+            SceneAction::Gallery => {
+                self.stop_render();
+                self.end_gestures();
+                self.out.push(Effect::ToGallery);
+            }
+            SceneAction::New => self.out.push(Effect::Spawn(vec!["--new".into()])),
+            SceneAction::Render => self.start_render(),
+            SceneAction::RenderSize => {
+                self.picker = None;
+                self.sizes_open = true;
+            }
+            SceneAction::SavePng => {
+                if self.render.latest.is_some() {
+                    let name = format!("{}.png", scene.name);
+                    self.out.push(Effect::PickSave { name });
+                } else {
+                    self.say("Render the scene first, then save it as a PNG.");
+                }
+            }
+            SceneAction::Undo => self.undo(),
+            SceneAction::Redo => self.redo(),
+        }
+    }
+
+    fn click_control(&mut self, c: Control) {
+        match c {
+            Control::LookThrough => {
+                self.look_through = !self.look_through;
+                if let (true, Some(s)) = (self.look_through, &self.scene) {
+                    self.view = View::from_camera(&s.camera);
+                }
+            }
+            Control::CameraFromView => {
+                let cam = self.view.to_camera();
+                self.edit(|s| s.camera = cam);
+            }
+            Control::QuickView(q) => {
+                self.view.quick(q);
+                self.camera_step();
+            }
+            Control::Pattern(p) => self.edit_material(|m| m.pattern = p),
+            Control::Preset(i) => {
+                if let Some(p) = self.preset_at(i) {
+                    self.edit_material(|m| *m = p);
+                }
+            }
+            Control::SavePreset => {
+                if self.colour_of(ColourFor::Surface).is_some() {
+                    self.naming_preset = Some(String::new());
+                }
+            }
+            Control::Colour(w) => {
+                if self.picker == Some(w) {
+                    self.picker = None;
+                } else if self.colour_of(w).is_some() {
+                    self.picker = Some(w);
+                }
+            }
+            Control::Quality(q) => self.edit(|s| s.quality = q),
+            Control::SizePreset(i) => {
+                if let Some(&size) = RENDER_SIZES.get(i) {
+                    self.edit(|s| s.render_size = size);
+                }
+            }
+            Control::RenderGo => self.start_render(),
+            Control::RenderStop => self.stop_render(),
+            Control::RenderSave => self.scene_action(SceneAction::SavePng),
+            Control::RenderBack => self.leave_render(),
+            _ => {}
+        }
+    }
+
+    /// Scrolling a colour chip turns its hue (no undo step).
+    fn turn_hue(&mut self, which: ColourFor, steps: f32) {
+        if let Some(mut hsv) = self.hsv_of(which) {
+            hsv[0] = (hsv[0] + steps * HUE_STEP).rem_euclid(1.0);
+            self.put_colour(which, hsv);
+        }
+    }
+
+    // ---- Input --------------------------------------------------------------
+
+    /// Handle `input`; `on` is the bead, pill or menu item under the
+    /// pointer (None: the 3D view or empty space).
+    pub fn on(&mut self, input: Input, on: Option<Target>) -> Vec<Effect> {
+        match input {
+            Input::Resize(w) => self.win = w,
+            Input::Move { at } => {
+                self.pointer = at;
+                self.hover = on;
+                self.drag(at);
+            }
+            Input::Down { at, button, .. } => self.press(at, button, on),
+            Input::Up { at, .. } => {
+                self.pointer = at;
+                self.release();
+            }
+            Input::Scroll {
+                at,
+                delta,
+                pixels,
+                mods,
+            } => self.scroll(at, delta, pixels, mods, on),
+            Input::Key { key, mods, down } => self.key(key, mods, down),
+            Input::Text(s) => self.typed(&s),
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    fn typed(&mut self, s: &str) {
+        let text = s.chars().filter(|c| !c.is_control());
+        if let Some((_, digits)) = &mut self.entering {
+            digits.extend(text.filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-'));
+        } else if let Some((_, name)) = &mut self.renaming {
+            name.extend(text);
+        } else if let Some(name) = &mut self.naming_preset {
+            name.extend(text);
+        }
+    }
+
+    fn key(&mut self, key: Key, mods: Mods, down: bool) {
+        if !down {
+            return;
+        }
+        // Writing takes the keys first.
+        let writing = if let Some((_, t)) = &mut self.entering {
+            Some(t)
+        } else if let Some((_, t)) = &mut self.renaming {
+            Some(t)
+        } else {
+            self.naming_preset.as_mut()
+        };
+        if let Some(text) = writing {
+            match key {
+                Key::Backspace | Key::Delete => {
+                    text.pop();
+                }
+                Key::Enter => {
+                    self.finish_entering();
+                    self.finish_rename();
+                    self.finish_naming();
+                }
+                Key::Escape => {
+                    self.entering = None;
+                    self.renaming = None;
+                    self.naming_preset = None;
+                }
+                _ => {}
+            }
+            return;
+        }
+        // Mid-drag, keys wait: the drag holds on to its object.
+        if let Some(cmd) = shortcut(&key, mods)
+            && !self.busy()
+        {
+            self.command(cmd);
+        }
+    }
+
+    fn command(&mut self, cmd: Command) {
+        match cmd {
+            Command::Tool(t) => self.set_tool(Some(t)),
+            Command::Delete | Command::Duplicate => {
+                if let Some(id) = self.selected {
+                    let a = if cmd == Command::Delete {
+                        ObjectAction::Delete
+                    } else {
+                        ObjectAction::Duplicate
+                    };
+                    self.object_action(id, a);
+                }
+            }
+            Command::Undo => self.undo(),
+            Command::Redo => self.redo(),
+            Command::Render => self.start_render(),
+            Command::Frame => self.frame_selection(),
+            Command::Escape => self.escape(),
+        }
+    }
+
+    /// Esc: closes a pill, else stops a running render, else leaves the
+    /// render view, else puts the tool down.
+    fn escape(&mut self) {
+        let material = self.material_open && self.tool_open;
+        if self.menu.is_some() || self.picker.is_some() || self.sizes_open || material {
+            self.menu = None;
+            self.picker = None;
+            self.sizes_open = false;
+            self.material_open = false;
+        } else if self.render.running {
+            self.stop_render();
+        } else if self.render.showing {
+            self.leave_render();
+        } else {
+            self.set_tool(None);
+        }
+    }
+
+    fn scroll(
+        &mut self,
+        at: (f32, f32),
+        delta: (f32, f32),
+        pixels: bool,
+        mods: Mods,
+        on: Option<Target>,
+    ) {
+        if let Some(Target::Control(c)) = on {
+            let notch = if pixels { delta.1 / 20.0 } else { delta.1 };
+            if notch == 0.0 {
+                return;
+            }
+            let steps = notch.signum() * if mods.shift { 10.0 } else { 1.0 };
+            self.edit_run(Run::Number(c), |e| match c {
+                Control::Colour(w) => e.turn_hue(w, steps),
+                _ => e.nudge(c, steps),
+            });
+            return;
+        }
+        if on.is_some() || self.scene.is_none() {
+            return;
+        }
+        self.edit_run(Run::Camera, |e| {
+            if mods.ctrl || !pixels {
+                // Ctrl+scroll, or a mouse wheel: zoom toward the pointer.
+                let k = if pixels {
+                    (-delta.1 / 200.0).exp()
+                } else {
+                    ZOOM_NOTCH.powf(delta.1)
+                };
+                e.view.zoom_at(k, at, e.win);
+            } else if mods.shift {
+                e.view.pan(delta, e.win);
+            } else {
+                e.view.orbit(delta.0 * ORBIT_PX, -delta.1 * ORBIT_PX);
+            }
+            e.camera_follows();
+        });
+    }
+
+    fn press(&mut self, at: (f32, f32), button: Button, on: Option<Target>) {
+        self.pointer = at;
+        if on != Some(Target::Backing) {
+            self.finish_rename();
+            self.finish_naming();
+        }
+        if let Some((c, _)) = &self.entering
+            && on != Some(Target::Control(*c))
+        {
+            self.finish_entering();
+        }
+        if button == Button::Middle {
+            self.gesture = Gesture::Pan {
+                last: at,
+                before: self.camera_before(),
+            };
+            return;
+        }
+        if let Some(t) = on {
+            return self.press_target(t, at, button);
+        }
+        // On the view: first it closes what's open.
+        if self.menu.is_some() || self.picker.is_some() || self.sizes_open {
+            self.menu = None;
+            self.picker = None;
+            self.sizes_open = false;
+            return;
+        }
+        if self.render.showing {
+            self.leave_render();
+            return;
+        }
+        if self.scene.is_none() {
+            return;
+        }
+        let orbit = Gesture::Orbit {
+            last: at,
+            before: self.camera_before(),
+        };
+        match (button, self.tool) {
+            (Button::Secondary, _) | (Button::Primary, None | Some(Tool::Camera)) => {
+                self.gesture = orbit;
+                return;
+            }
+            (Button::Primary, _) => {}
+            _ => return,
+        }
+        // Gizmo handles come before picking.
+        if let (Some(mode), Some(o)) = (self.gizmo_mode(), self.selected_object())
+            && let Some(handle) = gizmo::hit(mode, &o.at, &self.view, self.win, at)
+        {
+            self.gesture = self.object_drag(o.id, mode, handle, at);
+            return;
+        }
+        let hit = self.pick(at);
+        self.selected = hit;
+        if self.tool == Some(Tool::Select)
+            && let Some(o) = self.selected_object()
+            && !matches!(o.kind, ObjectKind::Shape(s) if is_plane(s))
+        {
+            self.gesture = self.object_drag(o.id, gizmo::Mode::Move, gizmo::Handle::Body, at);
+        }
+    }
+
+    fn object_drag(
+        &self,
+        id: u64,
+        mode: gizmo::Mode,
+        handle: gizmo::Handle,
+        from: (f32, f32),
+    ) -> Gesture {
+        let (Some(s), Some(o)) = (&self.scene, self.scene.as_ref().and_then(|s| s.get(id))) else {
+            return Gesture::None;
+        };
+        Gesture::Object {
+            id,
+            mode,
+            handle,
+            start: o.at.clone(),
+            from,
+            before: s.clone(),
+        }
+    }
+
+    /// What navigation may change: the camera, while looking through it.
+    fn camera_before(&self) -> Option<Scene> {
+        self.look_through.then(|| self.scene.clone()).flatten()
+    }
+
+    fn press_target(&mut self, t: Target, at: (f32, f32), button: Button) {
+        let before = self.scene.clone();
+        match t {
+            Target::Tool(tool) => {
+                // The chosen tool's bead again: its pill closes (or reopens).
+                if self.tool == Some(tool) && self.menu.is_none() {
+                    self.tool_open = !self.tool_open;
+                    self.picker = None;
+                } else {
+                    self.set_tool(Some(tool));
+                }
+            }
+            Target::SceneBead => {
+                self.menu = if self.menu == Some(t) { None } else { Some(t) };
+            }
+            Target::SceneMenu(a) => self.scene_action(a),
+            Target::Object(id) => {
+                if button == Button::Secondary {
+                    self.menu = if self.menu == Some(t) { None } else { Some(t) };
+                } else {
+                    self.menu = None;
+                    self.selected = Some(id);
+                }
+            }
+            Target::ObjectMenu(id, a) => self.object_action(id, a),
+            Target::Add(item) => self.add(item),
+            Target::Control(c) => {
+                if self.number(c).is_some() {
+                    self.gesture = Gesture::Number {
+                        control: c,
+                        last_x: at.0,
+                        moved: false,
+                        before,
+                    };
+                } else {
+                    self.click_control(c);
+                }
+            }
+            Target::Wheel(which, x, y) => {
+                let centre = (x as f32, y as f32);
+                self.pick_wheel(which, centre, at);
+                self.gesture = Gesture::Wheel {
+                    which,
+                    centre,
+                    before,
+                };
+            }
+            Target::Shade(which, x0, w) => {
+                let (x0, w) = (x0 as f32, w as f32);
+                self.pick_shade(which, x0, w, at);
+                self.gesture = Gesture::Shade {
+                    which,
+                    x0,
+                    w,
+                    before,
+                };
+            }
+            Target::SunDome(x, y, r) => {
+                let (c, r) = ((x as f32, y as f32), r as f32);
+                self.set_sun(c, r, at);
+                self.gesture = Gesture::Dome { c, r, before };
+            }
+            Target::Start(StartAction::New) => self.scene_action(SceneAction::New),
+            Target::Recent(n) => {
+                // Only scenes the gallery listed (whole, and not newer).
+                if let Some(r) = self.recent.get(n).cloned()
+                    && let Err(e) = self.open_kept(r.id)
+                {
+                    self.say(format!("That scene couldn't be opened: {e}"));
+                }
+            }
+            Target::Forget(n) => {
+                if let Some(r) = self.recent.get(n).cloned() {
+                    self.store.forget(&r.id);
+                    self.recent = self.store.recent();
+                }
+            }
+            Target::Backing => {}
+        }
+    }
+
+    fn drag(&mut self, at: (f32, f32)) {
+        let win = self.win;
+        match &mut self.gesture {
+            Gesture::None => {}
+            Gesture::Orbit { last, .. } => {
+                let d = (at.0 - last.0, at.1 - last.1);
+                *last = at;
+                self.view.orbit(d.0 * ORBIT_PX, -d.1 * ORBIT_PX);
+                self.camera_follows();
+            }
+            Gesture::Pan { last, .. } => {
+                let d = (at.0 - last.0, at.1 - last.1);
+                *last = at;
+                self.view.pan(d, win);
+                self.camera_follows();
+            }
+            Gesture::Object {
+                id,
+                mode,
+                handle,
+                start,
+                from,
+                ..
+            } => {
+                let t = gizmo::drag(*mode, *handle, start, &self.view, win, *from, at);
+                let id = *id;
+                if let Some(o) = self.scene.as_mut().and_then(|s| s.get_mut(id))
+                    && o.at != t
+                {
+                    o.at = t;
+                    self.dirty();
+                }
+            }
+            Gesture::Number {
+                control,
+                last_x,
+                moved,
+                ..
+            } => {
+                let d = at.0 - *last_x;
+                if d.abs() >= NUMBER_PX {
+                    let c = *control;
+                    *last_x = at.0;
+                    *moved = true;
+                    match c {
+                        Control::Colour(w) => self.turn_hue(w, (d / NUMBER_PX).round()),
+                        _ => self.nudge(c, (d / NUMBER_PX).round()),
+                    }
+                }
+            }
+            Gesture::Wheel { which, centre, .. } => {
+                let (which, centre) = (*which, *centre);
+                self.pick_wheel(which, centre, at);
+            }
+            Gesture::Shade { which, x0, w, .. } => {
+                let (which, x0, w) = (*which, *x0, *w);
+                self.pick_shade(which, x0, w, at);
+            }
+            Gesture::Dome { c, r, .. } => {
+                let (c, r) = (*c, *r);
+                self.set_sun(c, r, at);
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        match std::mem::replace(&mut self.gesture, Gesture::None) {
+            // A number clicked (not dragged): type an exact value in.
+            Gesture::Number {
+                control,
+                moved: false,
+                ..
+            } => self.entering = Some((control, String::new())),
+            Gesture::Object { before, .. } => self.commit(before),
+            Gesture::Orbit {
+                before: Some(b), ..
+            }
+            | Gesture::Pan {
+                before: Some(b), ..
+            }
+            | Gesture::Number {
+                before: Some(b), ..
+            }
+            | Gesture::Wheel {
+                before: Some(b), ..
+            }
+            | Gesture::Shade {
+                before: Some(b), ..
+            }
+            | Gesture::Dome {
+                before: Some(b), ..
+            } => self.commit(b),
+            _ => {}
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        !matches!(self.gesture, Gesture::None)
+    }
+
+    /// A drag in the view is under way (pills step aside).
+    pub fn hides_pills(&self) -> bool {
+        matches!(
+            self.gesture,
+            Gesture::Orbit { .. } | Gesture::Pan { .. } | Gesture::Object { .. }
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests;

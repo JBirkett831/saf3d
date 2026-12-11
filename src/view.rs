@@ -131,10 +131,11 @@ impl View {
         Some(((u + 1.0) * 0.5 * win.0, (1.0 - v) * 0.5 * win.1))
     }
 
-    /// Fit a bounding sphere in the oval's open middle (its inscribed circle,
-    /// for a landscape window), looking at `centre`.
-    pub fn frame(&mut self, centre: Vec3, radius: f32) {
-        let t = (self.fov.to_radians() / 2.0).tan() * FRAME * MIDDLE;
+    /// Fit a bounding sphere in the oval's open middle of a `win` window
+    /// (the circle inside it: the narrower way wins), looking at `centre`.
+    pub fn frame(&mut self, centre: Vec3, radius: f32, win: (f32, f32)) {
+        let aspect = (win.0 / win.1.max(1.0)).max(1e-3);
+        let t = (self.fov.to_radians() / 2.0).tan() * FRAME * MIDDLE * aspect.min(1.0);
         let half = t.atan();
         self.target = centre;
         self.dist = (radius.max(1e-3) / half.sin()).clamp(MIN_DIST, MAX_DIST);
@@ -242,28 +243,34 @@ mod tests {
 
     #[test]
     fn frame_fits_sphere() {
-        let mut v = view();
-        let (c, r) = (Vec3::new(3.0, 1.0, 2.0), 2.5);
-        v.frame(c, r);
-        let (cx, cy) = (WIN.0 / 2.0, WIN.1 / 2.0);
-        let (a, b) = (cx * FRAME * MIDDLE, cy * FRAME * MIDDLE);
-        // Points all around the sphere land inside the open middle's oval,
-        // and the sphere nearly fills it.
-        let (right, up) = (
-            v.cam().ray_basis(1.0).0.normalize(),
-            v.cam().ray_basis(1.0).1.normalize(),
-        );
-        let mut widest = 0.0f32;
-        for i in 0..64 {
-            let t = i as f32 / 64.0 * std::f32::consts::TAU;
-            let q = c + (right * t.cos() + up * t.sin()) * r;
-            let s = v.to_screen(q, WIN).unwrap();
-            let k = ((s.0 - cx) / a).powi(2) + ((s.1 - cy) / b).powi(2);
-            assert!(k <= 1.0 + 1e-3, "outside the oval: {k}");
-            widest = widest.max(k);
+        // Landscape, square and portrait windows.
+        for win in [WIN, (800.0, 800.0), (500.0, 900.0)] {
+            let mut v = view();
+            let (c, r) = (Vec3::new(3.0, 1.0, 2.0), 2.5);
+            v.frame(c, r, win);
+            let (cx, cy) = (win.0 / 2.0, win.1 / 2.0);
+            let (a, b) = (cx * FRAME * MIDDLE, cy * FRAME * MIDDLE);
+            // Points all around the sphere land inside the open middle's oval,
+            // and the sphere nearly fills it the narrower way.
+            let (right, up) = (
+                v.cam().ray_basis(1.0).0.normalize(),
+                v.cam().ray_basis(1.0).1.normalize(),
+            );
+            let mut widest = 0.0f32;
+            for i in 0..64 {
+                let t = i as f32 / 64.0 * std::f32::consts::TAU;
+                let q = c + (right * t.cos() + up * t.sin()) * r;
+                let s = v.to_screen(q, win).unwrap();
+                let k = ((s.0 - cx) / a).powi(2) + ((s.1 - cy) / b).powi(2);
+                assert!(k <= 1.0 + 1e-3, "outside the oval in {win:?}: {k}");
+                widest = widest.max(k);
+            }
+            assert!(
+                widest > 0.8,
+                "does not fill the middle in {win:?}: {widest}"
+            );
+            assert!(near(v.target, c, 1e-6));
         }
-        assert!(widest > 0.8, "does not fill the middle: {widest}");
-        assert!(near(v.target, c, 1e-6));
     }
 
     #[test]
