@@ -630,7 +630,7 @@ mod tests {
         let n = 32usize;
         let mut mesh = Mesh::default();
         for i in 0..n {
-            let x = i as f32 * 2.0;
+            let x = ((i * 7) % 32) as f32 * 2.0;
             let b = mesh.pos.len() as u32;
             mesh.pos.extend([
                 Vec3::new(x, 0.0, 0.0),
@@ -641,9 +641,14 @@ mod tests {
             mesh.tag.push(((i * 7) % 5) as u8);
         }
         let bvh = Bvh::new(&mesh);
+        let identity: Vec<u32> = (0..n as u32).collect();
+        assert_ne!(
+            bvh.order, identity,
+            "leaf order must differ from triangle order"
+        );
         for i in (0..n).rev() {
             let ray = Ray {
-                o: Vec3::new(i as f32 * 2.0 + 0.2, 0.2, 1.0),
+                o: Vec3::new(((i * 7) % 32) as f32 * 2.0 + 0.2, 0.2, 1.0),
                 d: Vec3::NEG_Z,
             };
             let h = bvh.first(&mesh, &ray, 0.0, f32::INFINITY).unwrap().0;
