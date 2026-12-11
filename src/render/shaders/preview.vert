@@ -24,7 +24,7 @@ uniform vec2 uv_per_unit;
 // where the height from `heights` applies and 0 on the base, and a zero
 // `nrm` marks the top, whose normal comes from the heights too.
 uniform highp int terrain;
-uniform sampler2D heights;  // R32F, one texel per grid point
+uniform highp sampler2D heights;  // R32F, one texel per grid point (highp: read at full float)
 
 out vec3 v_world;
 out vec3 v_normal;

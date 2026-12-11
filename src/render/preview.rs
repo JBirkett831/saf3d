@@ -877,6 +877,8 @@ impl Preview {
                     }
                     None => None,
                 };
+                // A stroke grid always fills res² (a bug otherwise).
+                debug_assert!(heights_fit(h), "live terrain grid doesn't fill its res");
                 let t = put_heights(gl, reuse, h)?;
                 self.live = Some(HeightTex {
                     tex: t,
@@ -1472,6 +1474,18 @@ mod tests {
                 }
             }
         }
+        // Samplers default to lowp in the vertex stage (`precision highp
+        // float` doesn't cover them), which may read terrain heights at
+        // fp16: every sampler the vertex shader reads is highp.
+        for (name, v) in decl(PREVIEW_VERT) {
+            if v.contains("sampler") {
+                assert!(
+                    v.starts_with("uniform highp sampler"),
+                    "vertex sampler {name} needs highp"
+                );
+            }
+        }
+        assert!(decl(PREVIEW_VERT).iter().any(|(n, _)| n == "heights"));
         // The sky's own main is only built into the sky pass.
         assert!(SKY_FRAG.contains("#ifdef SKY_MAIN"));
         // Pictures are cut out by their alpha.
