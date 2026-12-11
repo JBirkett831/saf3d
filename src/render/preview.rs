@@ -204,15 +204,6 @@ fn handle_tone(h: Handle) -> [f32; 3] {
     }
 }
 
-/// A content key for a render frame, so it is uploaded only when it changes.
-fn frame_key(f: &Frame) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (u64::from(f.w) << 32 | u64::from(f.h));
-    for c in f.rgba.as_chunks::<8>().0 {
-        h = (h ^ u64::from_ne_bytes(*c)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h ^ u64::from(f.pass) << 1 ^ u64::from(f.done)
-}
-
 struct Prog {
     program: glow::Program,
     names: Vec<&'static str>,
@@ -315,7 +306,7 @@ struct GpuMesh {
     count: i32,
 }
 
-/// The render frame on the GPU, with its content key and size.
+/// The render frame on the GPU, with its frame count and size.
 struct FrameTex {
     key: u64,
     tex: glow::Texture,
@@ -388,7 +379,8 @@ impl Preview {
     /// Draw the 3D view over the whole `win` (logical px, `phys` physical).
     /// `gizmo` comes from `gizmo::handles`; `hovered` is drawn thicker.
     /// `guide` is the render frame guide while looking through the camera.
-    /// With `render`, the finished (or in-progress) render shows instead.
+    /// With `render` (its `RenderState::frames` count and the frame), the
+    /// finished (or in-progress) render shows instead.
     /// Leaves depth testing and culling off for the UI pass.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
@@ -402,7 +394,7 @@ impl Preview {
         gizmo: &[(Handle, Vec<(f32, f32)>)],
         hovered: Option<Handle>,
         guide: Option<(f32, f32, f32, f32)>,
-        render: Option<&Frame>,
+        render: Option<(u64, &Frame)>,
     ) {
         let win = (win.0.max(1.0), win.1.max(1.0));
         // SAFETY: context current.
@@ -414,14 +406,14 @@ impl Preview {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
         let ortho = Mat4::orthographic_rh_gl(0.0, win.0, win.1, 0.0, -1.0, 1.0);
-        if let Some(f) = render {
+        if let Some((key, f)) = render {
             self.line.use_it(gl);
             self.line.mat4(gl, "mvp", &ortho);
             self.line.i32(gl, "textured", 0);
             let mut v = Vec::new();
             rect(0.0, 0.0, win.0, win.1, &mut v);
             self.marks(gl, &v, PAPER, 1.0);
-            self.render_frame(gl, f, win);
+            self.render_frame(gl, key, f, win);
             return;
         }
 
@@ -809,11 +801,11 @@ impl Preview {
     }
 
     /// The render, fitted in the oval's open middle (line program in use).
-    fn render_frame(&mut self, gl: &glow::Context, f: &Frame, win: (f32, f32)) {
+    /// `key` changes whenever the frame does (`RenderState::frames`).
+    fn render_frame(&mut self, gl: &glow::Context, key: u64, f: &Frame, win: (f32, f32)) {
         if f.w == 0 || f.h == 0 || f.rgba.len() != (f.w * f.h * 4) as usize {
             return;
         }
-        let key = frame_key(f);
         // SAFETY: context current; the texture belongs to it and the pixel
         // slice is w*h*4 bytes (checked above).
         unsafe {

@@ -14,6 +14,8 @@ pub struct RenderState {
     pub latest: Option<Frame>,
     pub running: bool,
     pub showing: bool,
+    /// Counts accepted frames: a new count means a new picture to show.
+    pub frames: u64,
 }
 
 impl RenderState {
@@ -27,6 +29,7 @@ impl RenderState {
         self.running = !f.done;
         self.showing = true;
         self.latest = Some(f);
+        self.frames += 1;
         true
     }
 
@@ -157,6 +160,26 @@ mod tests {
             rx.try_iter().all(|(_, f)| !f.done),
             "no done frame after stop"
         );
+    }
+
+    #[test]
+    fn accept_counts_frames() {
+        let f = |done| Frame {
+            w: 1,
+            h: 1,
+            rgba: vec![0; 4],
+            pass: 1,
+            passes: 1,
+            done,
+        };
+        let mut state = RenderState::default();
+        assert_eq!(state.frames, 0);
+        assert!(state.accept(1, f(false)));
+        assert!(state.accept(1, f(true)));
+        assert_eq!(state.frames, 2, "each accepted frame counts");
+        state.generation = 3;
+        assert!(!state.accept(2, f(true)));
+        assert_eq!(state.frames, 2, "a refused frame doesn't");
     }
 
     #[test]

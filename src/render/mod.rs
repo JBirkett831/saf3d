@@ -195,6 +195,12 @@ impl Renderer {
         }
     }
 
+    /// Wait until the GPU has drawn everything asked so far (for timing).
+    pub fn finish(&self) {
+        // SAFETY: context current.
+        unsafe { self.gl.finish() }
+    }
+
     /// Draw `scene` (over whatever is there) on a `w`×`h` logical window of
     /// `phys` pixels.
     pub fn draw<T>(&mut self, scene: &Scene<T>, w: f32, h: f32, phys: (u32, u32)) {

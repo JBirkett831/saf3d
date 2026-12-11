@@ -1,15 +1,41 @@
-//! The window: an event loop that draws the page. Editor and UI come later.
+//! The window: input → editor, the editor's effects → the render thread,
+//! pickers, saves and new drops; then the 3D preview, beads and pills are
+//! drawn.
 
+use std::{
+    collections::{HashSet, VecDeque},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use glam::Vec3;
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::WindowEvent,
-    event_loop::{ActiveEventLoop, EventLoop},
+    event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    keyboard::{Key as WKey, ModifiersState, NamedKey},
     platform::wayland::WindowAttributesExtWayland,
     window::{Window, WindowId},
 };
 
-use crate::render::{Renderer, gpu::Gpu};
+use crate::{
+    editor::{
+        AddItem, Button, Control, Editor, Effect, Input, Key, Mods, ObjectAction, SceneAction,
+        Target, Tool, render_job::RenderThread,
+    },
+    io::{
+        png::{encode_png, write_atomic},
+        portal,
+        saver::Saver,
+        store::{Id, Store},
+    },
+    render::{Renderer, gpu::Gpu, preview::Preview},
+    scene::{ObjectKind, Quality, Scene, Shape, Transform, presets::builtin_presets},
+    trace::Frame,
+    ui::{balls::Balls, build::build, scene::hit, wheel},
+    view::{View, render_frame_guide},
+};
 
 /// How Saf3D was started.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,44 +45,398 @@ pub enum Start {
     Kept(String),
 }
 
-pub fn run(start: Start) -> anyhow::Result<()> {
-    let el = EventLoop::new()?;
+/// Answers coming back from other threads.
+#[derive(Debug)]
+pub enum Msg {
+    /// A frame of render `generation`.
+    Frame(u64, Frame),
+    /// Where the Save picker said to put the PNG (None: cancelled).
+    SaveTo(Option<PathBuf>),
+    SaveFailed(String),
+    /// A material ball is ready: draw again.
+    Wake,
+}
+
+/// How often to look in while idle (notes fading, saving, the demo).
+const TICK: Duration = Duration::from_millis(120);
+/// Degrees the demo's `orbit` turns the view each frame.
+const ORBIT_STEP: f32 = 3.0;
+
+pub fn run(start: Start, demo: Option<String>) -> anyhow::Result<()> {
+    let demo = match demo.as_deref().map(parse_demo) {
+        Some(Ok(steps)) => Some(VecDeque::from(steps)),
+        Some(Err(e)) => anyhow::bail!("demo: {e}"),
+        None => None,
+    };
+    let el = EventLoop::<Msg>::with_user_event().build()?;
+    let mut ed = Editor::new(Store::new(Store::default_root()));
+    match start {
+        Start::Gallery => {}
+        Start::New => ed.new_scene_here(),
+        Start::Kept(id) => {
+            if let Err(e) = ed.open_kept(Id(id)) {
+                ed.say(format!("That scene couldn't be opened: {e}"));
+            }
+        }
+    }
+    let proxy = el.create_proxy();
+    let tell = proxy.clone();
+    let saver = Saver::start(ed.store.clone(), move |e| {
+        eprintln!("saf3d: couldn't keep the scene: {e}");
+        let _ = tell.send_event(Msg::SaveFailed(e));
+    });
+    let wake = proxy.clone();
+    let balls = Balls::new(move || {
+        let _ = wake.send_event(Msg::Wake);
+    });
     let mut app = App {
-        _start: start,
+        ed,
+        saver,
+        proxy,
         gpu: None,
         renderer: None,
+        preview: None,
+        balls,
+        job: None,
+        ui: Default::default(),
+        mods: ModifiersState::empty(),
+        thumbs: HashSet::new(),
+        wake_at: None,
+        demo,
+        waiting: None,
+        bench: None,
+        drawn: false,
         error: None,
     };
-    el.run_app(&mut app)?;
-    // The window goes at once.
+    // Even if the loop fails (the compositor went away), the render stops
+    // and the last changes are kept before leaving; the window goes first.
+    let ran = el.run_app(&mut app);
+    app.stop_render();
+    app.preview = None;
     app.renderer = None;
     app.gpu = None;
-    match app.error {
+    if let Some(job) = app.ed.due_save(true) {
+        app.saver.send(job);
+    }
+    let App { saver, error, .. } = app;
+    saver.finish();
+    ran?;
+    match error {
         Some(e) => Err(e),
         None => Ok(()),
     }
 }
 
+/// What the demo waits for before its next step.
+enum Wait {
+    Until(Instant),
+    /// Since this long.
+    Render(Instant),
+    Orbit,
+}
+
+/// The demo's scripted orbit: frames left, and how long each took (ms).
+struct Bench {
+    left: u32,
+    times: Vec<f32>,
+}
+
 struct App {
-    _start: Start,
+    ed: Editor,
+    saver: Saver,
+    proxy: EventLoopProxy<Msg>,
     gpu: Option<Gpu>,
     renderer: Option<Renderer>,
+    preview: Option<Preview>,
+    balls: Balls,
+    /// The running render.
+    job: Option<RenderThread>,
+    /// The beads and pills last drawn (for hit tests).
+    ui: crate::ui::scene::Scene<Target>,
+    mods: ModifiersState,
+    /// Gallery pictures already handed to the renderer.
+    thumbs: HashSet<String>,
+    /// When the material balls want drawing again.
+    wake_at: Option<Instant>,
+    demo: Option<VecDeque<Step>>,
+    waiting: Option<Wait>,
+    bench: Option<Bench>,
+    /// A frame has been drawn (the demo starts after it).
+    drawn: bool,
     error: Option<anyhow::Error>,
 }
 
-impl App {
-    fn draw(&mut self) {
-        let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) else {
-            return;
-        };
-        let size = gpu.window.inner_size();
-        renderer.set_scale(gpu.window.scale_factor() as f32);
-        renderer.clear((size.width, size.height));
-        gpu.present();
+fn mods(m: ModifiersState) -> Mods {
+    Mods {
+        ctrl: m.control_key(),
+        shift: m.shift_key(),
+        alt: m.alt_key(),
     }
 }
 
-impl ApplicationHandler for App {
+/// The editor key a winit key means, if any.
+fn key_of(k: &WKey) -> Option<Key> {
+    match k {
+        WKey::Named(NamedKey::Delete) => Some(Key::Delete),
+        WKey::Named(NamedKey::Backspace) => Some(Key::Backspace),
+        WKey::Named(NamedKey::Enter) => Some(Key::Enter),
+        WKey::Named(NamedKey::Escape) => Some(Key::Escape),
+        WKey::Named(NamedKey::Space) => Some(Key::Space),
+        WKey::Character(s) => s.chars().next().map(|c| Key::Char(c.to_ascii_lowercase())),
+        _ => None,
+    }
+}
+
+/// What a message from another thread does to the editor.
+fn deliver(ed: &mut Editor, m: Msg) {
+    match m {
+        Msg::Frame(generation, f) => {
+            ed.accept_frame(generation, f);
+        }
+        Msg::SaveTo(Some(path)) => {
+            let Some(f) = &ed.render.latest else { return };
+            match write_atomic(&path, &encode_png(f.w, f.h, &f.rgba)) {
+                Ok(()) => ed.say("Saved"),
+                Err(e) => ed.say(format!("Couldn't save: {e}")),
+            }
+        }
+        Msg::SaveFailed(e) => ed.say(format!("Couldn't keep the scene: {e}")),
+        Msg::SaveTo(None) | Msg::Wake => {}
+    }
+}
+
+impl App {
+    fn window(&self) -> Option<&Window> {
+        self.gpu.as_ref().map(|g| &g.window)
+    }
+
+    fn redraw(&self) {
+        if let Some(w) = self.window() {
+            w.request_redraw();
+        }
+    }
+
+    fn size(&self) -> (f32, f32) {
+        self.window().map_or(self.ed.win, |w| {
+            let s = w.scale_factor() as f32;
+            let p = w.inner_size();
+            (p.width as f32 / s, p.height as f32 / s)
+        })
+    }
+
+    fn target(&mut self, at: (f32, f32)) -> Option<Target> {
+        let win = self.size();
+        self.ui = build(&self.ed, win);
+        hit(&self.ui, at.0, at.1)
+    }
+
+    fn input(&mut self, i: Input, target: Option<Target>) {
+        let fx = self.ed.on(i, target);
+        self.effects(fx);
+        self.redraw();
+    }
+
+    fn stop_render(&mut self) {
+        // The thread ends by itself soon after; frames it still sends are
+        // refused (the editor has moved on a generation).
+        if let Some(job) = self.job.take() {
+            job.stop();
+        }
+    }
+
+    fn effects(&mut self, fx: Vec<Effect>) {
+        for f in fx {
+            match f {
+                Effect::Spawn(args) => {
+                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("saf3d"));
+                    if let Err(e) = std::process::Command::new(exe).args(&args).spawn() {
+                        self.ed.say(format!("Couldn't open another scene: {e}"));
+                    }
+                }
+                Effect::PickSave { name } => {
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let got = portal::save_file("Save PNG", &name, None);
+                        let _ = proxy.send_event(Msg::SaveTo(got));
+                    });
+                }
+                Effect::StartRender(generation, scene) => {
+                    self.stop_render();
+                    let proxy = self.proxy.clone();
+                    self.job = Some(RenderThread::start(generation, scene, move |g, f| {
+                        let _ = proxy.send_event(Msg::Frame(g, f));
+                    }));
+                }
+                Effect::StopRender => self.stop_render(),
+                Effect::ToGallery => {
+                    self.stop_render();
+                    if let Some(job) = self.ed.due_save(true) {
+                        self.saver.send(job);
+                    }
+                    // The gallery reads what was just kept.
+                    self.saver.flush();
+                    self.ed.close_scene();
+                    self.thumbs.clear();
+                }
+                // Drawn from `Editor::note`.
+                Effect::Note(_) => {}
+            }
+        }
+    }
+
+    fn draw(&mut self) {
+        let win = self.size();
+        if self.ed.win != win {
+            self.ed.on(Input::Resize(win), None);
+        }
+        let (Some(gpu), Some(renderer), Some(preview)) =
+            (&self.gpu, &mut self.renderer, &mut self.preview)
+        else {
+            return;
+        };
+        let t0 = Instant::now();
+        let scale = gpu.window.scale_factor() as f32;
+        let size = gpu.window.inner_size();
+        let phys = (size.width, size.height);
+        renderer.set_scale(scale);
+        renderer.clear(phys);
+        let ed = &self.ed;
+        if let Some(scene) = &ed.scene {
+            let render = (ed.render.showing)
+                .then_some(ed.render.latest.as_ref())
+                .flatten()
+                .map(|f| (ed.render.frames, f));
+            let guide = (ed.look_through && render.is_none()).then(|| {
+                let (w, h) = scene.render_size;
+                render_frame_guide(win, w as f32 / h.max(1) as f32)
+            });
+            preview.draw(
+                &renderer.gl,
+                scene,
+                ed.selected,
+                &ed.view,
+                win,
+                phys,
+                &ed.gizmo(),
+                ed.hot_handle(),
+                guide,
+                render,
+            );
+            // Gallery pictures go from the renderer while a scene is open.
+            self.thumbs.clear();
+        }
+        let now = Instant::now();
+        let mut keep = HashSet::new();
+        let pics = self.balls.sync(&self.ed, now);
+        for p in pics.into_iter().chain(wheel::pics(&self.ed, scale)) {
+            renderer.put_image(&p.key, p.version, p.w, p.h, &p.rgba);
+            keep.insert(p.key);
+        }
+        self.wake_at = self.balls.wake_in(now).map(|d| now + d);
+        if self.ed.scene.is_none() {
+            for r in &self.ed.recent {
+                let key = format!("recent:{}", r.id.0);
+                if self.thumbs.insert(key.clone())
+                    && let Some((w, h, px)) = self.ed.store.thumb(&r.id)
+                {
+                    renderer.put_image(&key, 0, w, h, &px);
+                }
+                keep.insert(key);
+            }
+        }
+        renderer.keep_images(&keep);
+        let ui = build(&self.ed, win);
+        renderer.draw(&ui, win.0, win.1, phys);
+        self.ui = ui;
+        if let Some(b) = &mut self.bench {
+            renderer.finish();
+            b.times.push(t0.elapsed().as_secs_f32() * 1000.0);
+            b.left = b.left.saturating_sub(1);
+            if b.left == 0 {
+                log_bench(&b.times);
+                self.bench = None;
+            } else {
+                self.ed.view.orbit(ORBIT_STEP, 0.0);
+                gpu.window.request_redraw();
+            }
+        }
+        gpu.present();
+        self.drawn = true;
+    }
+
+    /// Run demo steps until one has to wait; when the script is done, close.
+    fn step_demo(&mut self, el: &ActiveEventLoop) {
+        if self.demo.is_none() || !self.drawn {
+            return;
+        }
+        loop {
+            match self.waiting {
+                Some(Wait::Until(t)) if Instant::now() < t => return,
+                Some(Wait::Render(_)) if self.ed.render.running => return,
+                Some(Wait::Orbit) if self.bench.is_some() => return,
+                Some(Wait::Render(t)) => eprintln!(
+                    "saf3d: demo: render finished after {:.1} s",
+                    t.elapsed().as_secs_f32()
+                ),
+                _ => {}
+            }
+            self.waiting = None;
+            let Some(step) = self.demo.as_mut().and_then(|d| d.pop_front()) else {
+                eprintln!("saf3d: demo: done");
+                self.demo = None;
+                el.exit();
+                return;
+            };
+            match step {
+                Step::Wait(ms) => {
+                    self.waiting = Some(Wait::Until(Instant::now() + Duration::from_millis(ms)))
+                }
+                Step::WaitRender => self.waiting = Some(Wait::Render(Instant::now())),
+                Step::Orbit(n) => {
+                    self.bench = Some(Bench {
+                        left: n.max(1),
+                        times: Vec::new(),
+                    });
+                    self.waiting = Some(Wait::Orbit);
+                }
+                step => match apply(&mut self.ed, &step) {
+                    Ok(fx) => self.effects(fx),
+                    Err(e) => eprintln!("saf3d: demo: {e}"),
+                },
+            }
+            self.redraw();
+        }
+    }
+}
+
+/// Say how long the orbit's frames took.
+fn log_bench(times: &[f32]) {
+    let mut t = times.to_vec();
+    t.sort_by(f32::total_cmp);
+    let n = t.len().max(1);
+    let mean = t.iter().sum::<f32>() / n as f32;
+    let at = |q: f32| {
+        t.get(((n as f32 * q) as usize).min(n - 1))
+            .copied()
+            .unwrap_or(0.0)
+    };
+    eprintln!(
+        "saf3d: demo: orbit {} frames: mean {mean:.2} ms, median {:.2}, p95 {:.2}, worst {:.2}",
+        t.len(),
+        at(0.5),
+        at(0.95),
+        t.last().copied().unwrap_or(0.0)
+    );
+    let all: Vec<String> = times.iter().map(|x| format!("{x:.2}")).collect();
+    eprintln!("saf3d: demo: frame ms: {}", all.join(" "));
+}
+
+impl ApplicationHandler<Msg> for App {
+    fn user_event(&mut self, _el: &ActiveEventLoop, m: Msg) {
+        deliver(&mut self.ed, m);
+        self.redraw();
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.gpu.is_some() {
             return;
@@ -65,11 +445,16 @@ impl ApplicationHandler for App {
             .with_title("Saf3D")
             .with_name("saf3d", "saf3d")
             .with_inner_size(LogicalSize::new(960.0, 680.0));
-        match Gpu::create(el, attrs).and_then(|(gpu, gl)| Ok((gpu, Renderer::new(gl)?))) {
-            Ok((gpu, renderer)) => {
+        let made = Gpu::create(el, attrs).and_then(|(gpu, gl)| {
+            let preview = Preview::new(&gl)?;
+            Ok((gpu, Renderer::new(gl)?, preview))
+        });
+        match made {
+            Ok((gpu, renderer, preview)) => {
                 gpu.window.request_redraw();
                 self.gpu = Some(gpu);
                 self.renderer = Some(renderer);
+                self.preview = Some(preview);
             }
             Err(e) => {
                 self.error = Some(e);
@@ -78,17 +463,523 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn new_events(&mut self, el: &ActiveEventLoop, cause: StartCause) {
+        if let StartCause::ResumeTimeReached { .. } = cause {
+            if let Some(job) = self.ed.due_save(false) {
+                self.saver.send(job);
+            }
+            let showing = self
+                .ed
+                .note
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() < crate::editor::NOTE_FOR + TICK);
+            let balls = self.wake_at.is_some_and(|t| Instant::now() >= t);
+            if showing || balls {
+                self.redraw();
+            }
+        }
+        self.step_demo(el);
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let mut next = Instant::now() + TICK;
+        if let Some(t) = self.wake_at {
+            next = next.min(t);
+        }
+        el.set_control_flow(ControlFlow::WaitUntil(next));
+    }
+
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let scale = self.window().map_or(1.0, |w| w.scale_factor()) as f32;
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(s) => {
                 if let Some(gpu) = &self.gpu {
                     gpu.resize(s.width, s.height);
-                    gpu.window.request_redraw();
                 }
+                let win = self.size();
+                self.input(Input::Resize(win), None);
             }
             WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::CursorMoved { position, .. } => {
+                let at = (position.x as f32 / scale, position.y as f32 / scale);
+                let t = self.target(at);
+                self.input(Input::Move { at }, t);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => Button::Primary,
+                    MouseButton::Middle => Button::Middle,
+                    MouseButton::Right => Button::Secondary,
+                    _ => return,
+                };
+                let at = self.ed.pointer;
+                match state {
+                    ElementState::Pressed => {
+                        let t = self.target(at);
+                        let mods = mods(self.mods);
+                        self.input(Input::Down { at, button, mods }, t);
+                    }
+                    ElementState::Released => self.input(Input::Up { at, button }, None),
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                // Wheel notches zoom; touchpad pixels orbit (Shift pans,
+                // Ctrl zooms): the editor decides from `pixels` and `mods`.
+                let (delta, pixels) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => ((x, y), false),
+                    MouseScrollDelta::PixelDelta(p) => {
+                        ((p.x as f32 / scale, p.y as f32 / scale), true)
+                    }
+                };
+                let at = self.ed.pointer;
+                let t = self.target(at);
+                let mods = mods(self.mods);
+                self.input(
+                    Input::Scroll {
+                        at,
+                        delta,
+                        pixels,
+                        mods,
+                    },
+                    t,
+                );
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let down = event.state == ElementState::Pressed;
+                let m = mods(self.mods);
+                if let Some(key) = key_of(&event.logical_key) {
+                    self.input(Input::Key { key, mods: m, down }, None);
+                }
+                if down
+                    && !m.ctrl
+                    && let Some(text) = &event.text
+                {
+                    self.input(Input::Text(text.to_string()), None);
+                }
+            }
             _ => {}
+        }
+    }
+}
+
+// ---- The debug demo script ------------------------------------------------
+
+/// One step of a `--demo` script (debug builds, or the `demo` feature).
+#[derive(Debug, Clone, PartialEq)]
+enum Step {
+    /// `add:sphere` (an Add pill item, by name).
+    Add(AddItem),
+    /// `select:N`: the Nth object (from 0).
+    Select(usize),
+    /// `preset:Glass`: a built-in preset on the selected object.
+    Preset(usize),
+    /// `tool:sky` (`tool:none` puts the tool down).
+    Tool(Option<Tool>),
+    /// `material`: the selected shape's material pill.
+    Material,
+    /// `render:draft` (or good, best).
+    Render(Quality),
+    /// `wait-render`: until the render has finished.
+    WaitRender,
+    /// `look`: look through the camera (toggles).
+    Look,
+    /// `ref`: the reference scene.
+    Ref,
+    /// `many:N`: N mixed shapes more.
+    Many(usize),
+    /// `orbit:N`: orbit the view for N frames, timing each.
+    Orbit(u32),
+    /// `wait:MS`.
+    Wait(u64),
+    /// `gallery`: Back to gallery.
+    Gallery,
+}
+
+/// A `;`-separated demo script.
+fn parse_demo(script: &str) -> Result<Vec<Step>, String> {
+    let mut steps = Vec::new();
+    for step in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let (name, arg) = step.split_once(':').unwrap_or((step, ""));
+        let arg = arg.trim();
+        let num = || -> Result<u64, String> {
+            arg.parse()
+                .map_err(|_| format!("{name} needs a number, not {arg:?}"))
+        };
+        steps.push(match name {
+            "add" => Step::Add(
+                AddItem::MENU
+                    .into_iter()
+                    .find(|i| i.label().eq_ignore_ascii_case(arg))
+                    .ok_or(format!("nothing called {arg:?} to add"))?,
+            ),
+            "select" => Step::Select(num()? as usize),
+            "preset" => Step::Preset(
+                builtin_presets()
+                    .iter()
+                    .position(|m| m.name.eq_ignore_ascii_case(arg))
+                    .ok_or(format!("no preset {arg:?}"))?,
+            ),
+            "tool" if arg == "none" => Step::Tool(None),
+            "tool" => Step::Tool(Some(
+                Tool::ALL
+                    .into_iter()
+                    .find(|t| t.name().eq_ignore_ascii_case(arg))
+                    .ok_or(format!("no tool {arg:?}"))?,
+            )),
+            "material" => Step::Material,
+            "render" => Step::Render(match arg {
+                "" | "good" => Quality::Good,
+                "draft" => Quality::Draft,
+                "best" => Quality::Best,
+                _ => return Err(format!("no render quality {arg:?}")),
+            }),
+            "wait-render" => Step::WaitRender,
+            "look" => Step::Look,
+            "ref" => Step::Ref,
+            "many" => Step::Many(num()? as usize),
+            "orbit" => Step::Orbit(num()? as u32),
+            "wait" => Step::Wait(num()?),
+            "gallery" => Step::Gallery,
+            _ => return Err(format!("unknown demo step {step:?}")),
+        });
+    }
+    Ok(steps)
+}
+
+/// A click on `t`, as the editor would get it.
+fn click(ed: &mut Editor, t: Target) -> Vec<Effect> {
+    let at = ed.pointer;
+    let mut fx = ed.on(
+        Input::Down {
+            at,
+            button: Button::Primary,
+            mods: Mods::default(),
+        },
+        Some(t),
+    );
+    fx.extend(ed.on(
+        Input::Up {
+            at,
+            button: Button::Primary,
+        },
+        None,
+    ));
+    fx
+}
+
+/// Carry out a step that takes no time; the editor's effects come back.
+fn apply(ed: &mut Editor, step: &Step) -> Result<Vec<Effect>, String> {
+    if ed.scene.is_none() {
+        ed.new_scene_here();
+    }
+    Ok(match step {
+        Step::Add(item) => click(ed, Target::Add(*item)),
+        Step::Select(n) => {
+            let id = ed
+                .scene
+                .as_ref()
+                .and_then(|s| s.objects.get(*n))
+                .ok_or(format!("no object {n}"))?
+                .id;
+            click(ed, Target::Object(id))
+        }
+        Step::Preset(i) => click(ed, Target::Control(Control::Preset(*i))),
+        Step::Tool(t) => {
+            ed.set_tool(*t);
+            Vec::new()
+        }
+        Step::Material => {
+            let id = ed.selected.ok_or("material: nothing selected")?;
+            click(ed, Target::ObjectMenu(id, ObjectAction::EditMaterial))
+        }
+        Step::Render(q) => {
+            if let Some(s) = &mut ed.scene {
+                s.quality = *q;
+            }
+            ed.on(
+                Input::Key {
+                    key: Key::Char('r'),
+                    mods: Mods {
+                        ctrl: true,
+                        ..Mods::default()
+                    },
+                    down: true,
+                },
+                None,
+            )
+        }
+        Step::Look => click(ed, Target::Control(Control::LookThrough)),
+        Step::Ref => {
+            let scene = crate::trace::reference_scene();
+            ed.view = View::from_camera(&scene.camera);
+            ed.scene = Some(scene);
+            ed.selected = None;
+            Vec::new()
+        }
+        Step::Many(n) => {
+            if let Some(s) = &mut ed.scene {
+                add_many(s, *n);
+            }
+            Vec::new()
+        }
+        Step::Gallery => click(ed, Target::SceneMenu(SceneAction::Gallery)),
+        Step::WaitRender | Step::Orbit(_) | Step::Wait(_) => Vec::new(),
+    })
+}
+
+/// Add `n` mixed shapes with mixed presets in rows (for speed checks).
+fn add_many(scene: &mut Scene, n: usize) {
+    const SHAPES: [Shape; 8] = [
+        Shape::Sphere,
+        Shape::Cube,
+        Shape::Cylinder,
+        Shape::Cone,
+        Shape::Torus { minor: 0.3 },
+        Shape::Pyramid,
+        Shape::Disc,
+        Shape::Square,
+    ];
+    let presets = builtin_presets();
+    for i in 0..n {
+        let (row, col) = ((i / 10) as f32, (i % 10) as f32);
+        let at = Transform {
+            pos: Vec3::new((col - 4.5) * 2.5, 1.0, -row * 2.5),
+            turn: Vec3::new(0.0, i as f32 * 17.0, 0.0),
+            size: Vec3::splat(0.8),
+        };
+        let kind = ObjectKind::Shape(SHAPES[i % SHAPES.len()]);
+        scene.add(kind, at, presets[i % presets.len()].clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        editor::{AddItem, Input, Mods, Target, Tool},
+        io::{png::decode_png, store::Store},
+        scene::{ObjectKind, Shape, presets::builtin_presets},
+    };
+    use winit::keyboard::{NamedKey, SmolStr};
+
+    fn ed() -> (Editor, tempfile::TempDir) {
+        let d = tempfile::tempdir().unwrap();
+        let mut e = Editor::new(Store::new(d.path().join("data")));
+        e.new_scene_here();
+        (e, d)
+    }
+
+    fn frame(done: bool) -> Frame {
+        Frame {
+            w: 4,
+            h: 2,
+            rgba: vec![200; 4 * 2 * 4],
+            pass: 1,
+            passes: 1,
+            done,
+        }
+    }
+
+    fn render(e: &mut Editor) -> u64 {
+        let fx = e.on(
+            Input::Key {
+                key: Key::Char('r'),
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+                down: true,
+            },
+            None,
+        );
+        match fx.iter().find(|f| matches!(f, Effect::StartRender(..))) {
+            Some(Effect::StartRender(g, _)) => *g,
+            _ => panic!("no render started: {fx:?}"),
+        }
+    }
+
+    fn click(e: &mut Editor, t: Target) -> Vec<Effect> {
+        let mut fx = e.on(
+            Input::Down {
+                at: (0.0, 0.0),
+                button: crate::editor::Button::Primary,
+                mods: Mods::default(),
+            },
+            Some(t),
+        );
+        fx.extend(e.on(
+            Input::Up {
+                at: (0.0, 0.0),
+                button: crate::editor::Button::Primary,
+            },
+            None,
+        ));
+        fx
+    }
+
+    #[test]
+    fn winit_keys_map_to_editor_keys() {
+        let ch = |s: &str| WKey::Character(SmolStr::new(s));
+        assert_eq!(key_of(&ch("z")), Some(Key::Char('z')));
+        // Shift gives a capital; shortcuts want lower case.
+        assert_eq!(key_of(&ch("Z")), Some(Key::Char('z')));
+        assert_eq!(key_of(&ch("k")), Some(Key::Char('k')));
+        for (n, k) in [
+            (NamedKey::Delete, Key::Delete),
+            (NamedKey::Backspace, Key::Backspace),
+            (NamedKey::Enter, Key::Enter),
+            (NamedKey::Escape, Key::Escape),
+            (NamedKey::Space, Key::Space),
+        ] {
+            assert_eq!(key_of(&WKey::Named(n)), Some(k));
+        }
+        assert_eq!(key_of(&WKey::Named(NamedKey::F5)), None);
+    }
+
+    #[test]
+    fn msg_frame_routes_through_accept() {
+        let (mut e, _d) = ed();
+        let g = render(&mut e);
+        e.due_save(true);
+        deliver(&mut e, Msg::Frame(g, frame(false)));
+        assert!(e.render.latest.is_some() && e.render.running);
+        assert_eq!(e.render.frames, 1);
+        deliver(&mut e, Msg::Frame(g, frame(true)));
+        assert!(!e.render.running);
+        // Through `accept_frame`: the finished frame is the next save's thumb.
+        let job = e.due_save(true).expect("a finished render is kept");
+        assert_eq!(job.thumb.map(|f| (f.w, f.h)), Some((4, 2)));
+        // A frame of an older render is refused.
+        let g2 = render(&mut e);
+        deliver(&mut e, Msg::Frame(g2 - 1, frame(true)));
+        assert!(e.render.latest.is_none() && e.render.running);
+    }
+
+    #[test]
+    fn pick_save_suggests_scene_name_png() {
+        let (mut e, d) = ed();
+        e.scene.as_mut().unwrap().name = "Beach".into();
+        let g = render(&mut e);
+        deliver(&mut e, Msg::Frame(g, frame(true)));
+        let fx = click(&mut e, Target::SceneMenu(SceneAction::SavePng));
+        assert!(
+            fx.contains(&Effect::PickSave {
+                name: "Beach.png".into()
+            }),
+            "{fx:?}"
+        );
+        // The picker's answer: the last frame's PNG, written whole.
+        let out = d.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let path = out.join("Beach.png");
+        deliver(&mut e, Msg::SaveTo(Some(path.clone())));
+        let (w, h, px) = decode_png(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((w, h, px), (4, 2, frame(true).rgba));
+        let names: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().collect();
+        assert_eq!(names.len(), 1, "no temp file left");
+        // Cancelled: nothing written, nothing said.
+        e.note = None;
+        deliver(&mut e, Msg::SaveTo(None));
+        assert!(e.note.is_none());
+    }
+
+    #[test]
+    fn demo_script_parses() {
+        let glass = builtin_presets()
+            .iter()
+            .position(|m| m.name == "Glass")
+            .unwrap();
+        assert_eq!(
+            parse_demo(
+                "add:sphere; select:2;preset:Glass;tool:sky;material;render:draft;\
+                 wait-render;look;ref;many:100;orbit:120;wait:500;gallery"
+            )
+            .unwrap(),
+            vec![
+                Step::Add(AddItem::Shape(Shape::Sphere)),
+                Step::Select(2),
+                Step::Preset(glass),
+                Step::Tool(Some(Tool::Sky)),
+                Step::Material,
+                Step::Render(Quality::Draft),
+                Step::WaitRender,
+                Step::Look,
+                Step::Ref,
+                Step::Many(100),
+                Step::Orbit(120),
+                Step::Wait(500),
+                Step::Gallery,
+            ]
+        );
+        assert_eq!(
+            parse_demo("add:torus").unwrap(),
+            vec![Step::Add(AddItem::Shape(Shape::Torus { minor: 0.3 }))]
+        );
+        assert!(parse_demo("fly").is_err());
+        assert!(parse_demo("preset:Bryce").is_err());
+        assert!(parse_demo("add:teapot").is_err());
+        assert!(parse_demo("many:x").is_err());
+    }
+
+    #[test]
+    fn demo_steps_drive_the_editor() {
+        let (mut e, _d) = ed();
+        let n = e.scene.as_ref().unwrap().objects.len();
+        apply(&mut e, &Step::Add(AddItem::Shape(Shape::Cube))).unwrap();
+        let s = e.scene.as_ref().unwrap();
+        assert_eq!(s.objects.len(), n + 1);
+        let cube = s.objects[n].id;
+        apply(&mut e, &Step::Select(n)).unwrap();
+        assert_eq!(e.selected, Some(cube));
+        let glass = builtin_presets().iter().position(|m| m.name == "Glass");
+        apply(&mut e, &Step::Preset(glass.unwrap())).unwrap();
+        assert_eq!(e.scene.as_ref().unwrap().objects[n].material.name, "Glass");
+        apply(&mut e, &Step::Material).unwrap();
+        assert!(e.material_open && e.tool_open);
+        apply(&mut e, &Step::Tool(Some(Tool::Sky))).unwrap();
+        assert_eq!(e.tool, Some(Tool::Sky));
+        apply(&mut e, &Step::Look).unwrap();
+        assert!(e.look_through);
+        let fx = apply(&mut e, &Step::Render(Quality::Draft)).unwrap();
+        assert!(fx.iter().any(|f| matches!(f, Effect::StartRender(_, s)
+            if s.quality == Quality::Draft)));
+        apply(&mut e, &Step::Ref).unwrap();
+        assert_eq!(e.scene, Some(crate::trace::reference_scene()));
+        assert!(e.selected.is_none());
+        assert!(apply(&mut e, &Step::Select(999)).is_err());
+        let fx = apply(&mut e, &Step::Gallery).unwrap();
+        assert!(fx.contains(&Effect::ToGallery), "{fx:?}");
+        // Steps that need a scene make one.
+        e.close_scene();
+        apply(&mut e, &Step::Many(100)).unwrap();
+        assert!(e.scene.is_some());
+    }
+
+    #[test]
+    fn many_adds_mixed_shapes() {
+        let mut s = crate::scene::new_scene();
+        let n = s.objects.len();
+        add_many(&mut s, 100);
+        assert_eq!(s.objects.len(), n + 100);
+        let added = &s.objects[n..];
+        let kinds: std::collections::HashSet<_> = added
+            .iter()
+            .map(|o| match o.kind {
+                ObjectKind::Shape(sh) => format!("{sh:?}"),
+                ObjectKind::Light(_) => "light".into(),
+            })
+            .collect();
+        assert!(kinds.len() >= 6, "{kinds:?}");
+        let mats: std::collections::HashSet<_> =
+            added.iter().map(|o| o.material.name.clone()).collect();
+        assert!(mats.len() >= 10);
+        // No two in the same place.
+        for (i, a) in added.iter().enumerate() {
+            for b in &added[i + 1..] {
+                assert!(a.at.pos.distance(b.at.pos) > 1.0);
+            }
         }
     }
 }
