@@ -2974,15 +2974,15 @@ fn shift_click_toggles_the_selection() {
     assert_eq!(e.selection(), vec![g, a]);
     assert!(!e.busy(), "no drag starts");
     assert_eq!(obj(&e, a).at.pos, Vec3::new(0.0, 1.0, 0.0));
-    // A plain click in the view (here on the primary's body) selects
-    // just that.
+    // A plain click (no drag) in the view on a selected thing selects
+    // just that: here on the primary's gizmo body.
     e.lead(a);
     assert_eq!(e.selection(), vec![a, g]);
     let body = (p.0 - 10.0, p.1 - 10.0);
     e.on(down(body), None);
     up(&mut e, body);
     assert_eq!(e.selection(), vec![a]);
-    // Off its gizmo, the same.
+    // Off its gizmo (the pick path), the same.
     e.select(Some(g));
     shift_click(&mut e, Target::Object(a));
     e.lead(a);
@@ -3405,4 +3405,221 @@ fn replicate_and_randomize_pills_open_and_close() {
     e.on(down((5.0, 5.0)), None);
     up(&mut e, (5.0, 5.0));
     assert_eq!(e.scene_tool, None);
+}
+
+// ---- Fix round 1: dragging the selection (R50), exact grouping (R51) --------
+
+/// Press at `from`, drag to `to`, let go.
+fn drag(e: &mut Editor, from: (f32, f32), to: (f32, f32)) {
+    e.on(down(from), None);
+    e.on(Input::Move { at: to }, None);
+    up(e, to);
+}
+
+fn world_pos(e: &Editor, id: u64) -> Vec3 {
+    scene(e).world_matrix(id).w_axis.truncate()
+}
+
+/// Each of `ids` moved by the same world amount since `before`, not zero.
+fn moved_together(e: &Editor, before: &Scene, ids: &[u64]) -> Vec3 {
+    let d = |id| world_pos(e, id) - before.world_matrix(id).w_axis.truncate();
+    let first = d(ids[0]);
+    assert!(first.length() > 0.05, "it moved: {first}");
+    for id in &ids[1..] {
+        assert!(
+            (d(*id) - first).length() < 1e-3,
+            "{id}: {} vs {first}",
+            d(*id)
+        );
+    }
+    first
+}
+
+#[test]
+fn dragging_the_primarys_body_moves_the_selection() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Select));
+    let ids = three(&mut e);
+    let before = scene(&e).clone();
+    let steps = e.undo.len();
+    let p = scr(&e, Vec3::new(0.0, 1.0, 0.0));
+    let body = (p.0 - 10.0, p.1 - 10.0);
+    drag(&mut e, body, (body.0 + 40.0, body.1));
+    moved_together(&e, &before, &ids);
+    assert_eq!(e.undo.len(), steps + 1, "one step");
+    assert_eq!(e.selection(), ids.to_vec(), "a drag keeps the selection");
+    e.undo();
+    assert_eq!(scene(&e), &before);
+}
+
+#[test]
+fn dragging_a_move_arrow_moves_the_selection() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Select));
+    let ids = three(&mut e);
+    let before = scene(&e).clone();
+    let hs = e.gizmo();
+    let (_, x) = hs
+        .iter()
+        .find(|(h, _)| *h == gizmo::Handle::Axis(0))
+        .unwrap();
+    let mid = ((x[0].0 + x[1].0) / 2.0, (x[0].1 + x[1].1) / 2.0);
+    drag(&mut e, mid, (mid.0 + 40.0, mid.1));
+    let d = moved_together(&e, &before, &ids);
+    assert!(d.y.abs() < 1e-4 && d.z.abs() < 1e-4, "along x: {d}");
+    assert_eq!(e.selection(), ids.to_vec());
+}
+
+#[test]
+fn dragging_a_selected_other_moves_them_all() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Select));
+    let [a, b, c] = three(&mut e);
+    let before = scene(&e).clone();
+    let p = scr(&e, Vec3::new(3.0, 1.0, 0.0));
+    drag(&mut e, p, (p.0, p.1 - 30.0));
+    moved_together(&e, &before, &[a, b, c]);
+    assert_eq!(e.selected, Some(b), "it leads");
+    assert_eq!(e.selection().len(), 3);
+}
+
+#[test]
+fn a_child_in_a_scaled_group_moves_by_the_same_world_amount() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Select));
+    let (_, c) = grouped(&mut e);
+    let k = put_shape(
+        &mut e,
+        Shape::Cube,
+        at(Vec3::new(-3.0, 1.0, 0.0), Vec3::ZERO, Vec3::splat(0.5)),
+    );
+    e.selected = Some(k);
+    e.also = vec![c];
+    let before = scene(&e).clone();
+    let p = scr(&e, Vec3::new(-3.0, 1.0, 0.0));
+    let body = (p.0 - 10.0, p.1 - 10.0);
+    drag(&mut e, body, (body.0 + 40.0, body.1 + 10.0));
+    moved_together(&e, &before, &[k, c]);
+}
+
+#[test]
+fn a_click_without_a_drag_selects_only_that() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Select));
+    let [a, b, _] = three(&mut e);
+    let before = scene(&e).clone();
+    let p = scr(&e, Vec3::new(3.0, 1.0, 0.0));
+    drag(&mut e, p, p);
+    assert_eq!(e.selection(), vec![b]);
+    assert_eq!(scene(&e), &before);
+    // The primary's body, the same.
+    e.select_all(&[a, b]);
+    let q = scr(&e, Vec3::new(0.0, 1.0, 0.0));
+    let body = (q.0 - 10.0, q.1 - 10.0);
+    drag(&mut e, body, body);
+    assert_eq!(e.selection(), vec![a]);
+}
+
+/// Just the Ground, then a group sized (2, 1, 0.5) and turned 30° about y
+/// holding a cube turned `z`° about z, and a cube at the top. Returns
+/// (group, child, top).
+fn uneven(e: &mut Editor, z: f32) -> (u64, u64, u64) {
+    let s = e.scene.as_mut().unwrap();
+    s.objects.truncate(1);
+    let g = s.add(
+        ObjectKind::Group,
+        at(
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 30.0, 0.0),
+            Vec3::new(2.0, 1.0, 0.5),
+        ),
+        Material::default(),
+    );
+    let kid = s.add(
+        ObjectKind::Shape(Shape::Cube),
+        at(
+            Vec3::new(0.5, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, z),
+            Vec3::splat(0.5),
+        ),
+        Material::default(),
+    );
+    s.get_mut(kid).unwrap().parent = Some(g);
+    let top = s.add(
+        ObjectKind::Shape(Shape::Cube),
+        at(Vec3::new(-3.0, 1.0, 0.0), Vec3::ZERO, Vec3::ONE),
+        Material::default(),
+    );
+    (g, kid, top)
+}
+
+#[test]
+fn group_and_ungroup_keep_shapes_or_refuse() {
+    for z in [0.0, 90.0, 30.0] {
+        let exact = z != 30.0;
+        // Grouping the child (out of its uneven group) with another.
+        let (mut e, _d) = open();
+        let (_, kid, top) = uneven(&mut e, z);
+        let before = scene(&e).clone();
+        e.select_all(&[top, kid]);
+        let steps = e.undo.len();
+        e.group_selection();
+        if exact {
+            assert_eq!(e.undo.len(), steps + 1, "{z}: grouped");
+            assert_ne!(obj(&e, kid).parent, before.get(kid).unwrap().parent);
+            for id in [kid, top] {
+                assert!(near_m(scene(&e).world_matrix(id), before.world_matrix(id)));
+            }
+        } else {
+            assert_eq!(e.undo.len(), steps, "{z}: refused");
+            assert_eq!(scene(&e), &before);
+            assert_eq!(e.note.as_ref().unwrap().0, scene_tools::CANT_GROUP);
+            assert_eq!(
+                scene_tools::CANT_GROUP,
+                "Those can't be grouped without changing their shape."
+            );
+        }
+        // Ungrouping the uneven group.
+        let (mut e, _d) = open();
+        let (g, kid, _) = uneven(&mut e, z);
+        let before = scene(&e).clone();
+        let steps = e.undo.len();
+        e.ungroup(g);
+        if exact {
+            assert_eq!(e.undo.len(), steps + 1, "{z}: ungrouped");
+            assert!(scene(&e).get(g).is_none());
+            assert!(near_m(
+                scene(&e).world_matrix(kid),
+                before.world_matrix(kid)
+            ));
+        } else {
+            assert_eq!(e.undo.len(), steps, "{z}: refused");
+            assert_eq!(scene(&e), &before);
+            assert_eq!(
+                e.note.as_ref().unwrap().0,
+                "That group can't be ungrouped without changing its parts' shapes."
+            );
+        }
+    }
+}
+
+#[test]
+fn shift_click_with_the_terrain_tool_toggles() {
+    let (mut e, _d) = open();
+    let a = sphere(&e);
+    let g = ground(&e);
+    e.select(Some(g));
+    e.set_tool(Some(Tool::Terrain));
+    let p = scr(&e, Vec3::new(0.0, 1.0, 0.0));
+    e.on(
+        Input::Down {
+            at: p,
+            button: Button::Primary,
+            mods: shift(),
+        },
+        None,
+    );
+    up(&mut e, p);
+    assert_eq!(e.selection(), vec![g, a]);
+    assert!(!e.busy());
 }

@@ -272,7 +272,7 @@ impl B<'_> {
             ));
         }
         // Two or more selected: line them up with this one.
-        let many = ed.selection().len() >= 2;
+        let many = ed.roots().len() >= 2;
         if many {
             rows.push(Row::ChipLines(
                 "Align",

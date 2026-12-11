@@ -791,6 +791,8 @@ enum Gesture {
         mode: gizmo::Mode,
         handle: gizmo::Handle,
         start: crate::scene::Transform,
+        /// The rest of the selection, moving with it, and where each began.
+        others: Vec<(u64, Transform)>,
         from: (f32, f32),
         before: Scene,
     },
@@ -2035,7 +2037,8 @@ impl Editor {
                 self.gesture = orbit;
                 return;
             }
-            (Button::Primary, Some(Tool::Terrain)) => {
+            // Shift+click toggles here too, as everywhere.
+            (Button::Primary, Some(Tool::Terrain)) if !mods.shift => {
                 if !self.press_terrain(at) {
                     self.gesture = orbit;
                 }
@@ -2050,11 +2053,9 @@ impl Editor {
             && let Some(handle) =
                 gizmo::hit(mode, &o.at, &self.frame_of(o.id), &self.view, self.win, at)
         {
+            // The rest of the selection moves with it (a click on its body
+            // without a drag selects it alone: see `release`).
             self.gesture = self.object_drag(o.id, mode, handle, at);
-            // Its body is the thing itself: a plain click on it.
-            if handle == gizmo::Handle::Body {
-                self.also.clear();
-            }
             return;
         }
         // A click takes the whole group; Alt+click the thing itself.
@@ -2070,12 +2071,18 @@ impl Editor {
             }
             return;
         }
-        self.select(hit);
-        if self.tool == Some(Tool::Select)
-            && let Some(o) = self.selected_object()
-            && !matches!(o.kind, ObjectKind::Shape(s) if is_plane(s))
-        {
-            self.gesture = self.object_drag(o.id, gizmo::Mode::Move, gizmo::Handle::Body, at);
+        // With Select, a press on something drags it: on a selected thing,
+        // the whole selection (it leads); else it alone.
+        let drags = self.tool == Some(Tool::Select)
+            && hit
+                .and_then(|id| self.scene.as_ref()?.get(id))
+                .is_some_and(|o| !matches!(o.kind, ObjectKind::Shape(s) if is_plane(s)));
+        match hit {
+            Some(id) if drags && self.is_selected(id) => self.lead(id),
+            _ => self.select(hit),
+        }
+        if drags && let Some(id) = hit {
+            self.gesture = self.object_drag(id, gizmo::Mode::Move, gizmo::Handle::Body, at);
         }
     }
 
@@ -2089,11 +2096,24 @@ impl Editor {
         let (Some(s), Some(o)) = (&self.scene, self.scene.as_ref().and_then(|s| s.get(id))) else {
             return Gesture::None;
         };
+        // A move takes the other selected things along (not one the
+        // dragged thing is inside: that moves it already).
+        let others = if mode == gizmo::Mode::Move {
+            let up = s.ancestry(id);
+            self.roots()
+                .into_iter()
+                .filter(|r| !up.contains(r))
+                .filter_map(|r| Some((r, s.get(r)?.at.clone())))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Gesture::Object {
             id,
             mode,
             handle,
             start: o.at.clone(),
+            others,
             from,
             before: s.clone(),
         }
@@ -2211,19 +2231,33 @@ impl Editor {
                 mode,
                 handle,
                 start,
+                others,
                 from,
                 ..
             } => {
                 let id = *id;
-                let frame = self
-                    .scene
-                    .as_ref()
-                    .map_or(Mat4::IDENTITY, |s| s.parent_matrix(id));
+                let Some(s) = self.scene.as_mut() else { return };
+                let frame = s.parent_matrix(id);
                 let t = gizmo::drag(*mode, *handle, start, &frame, &self.view, win, *from, at);
-                if let Some(o) = self.scene.as_mut().and_then(|s| s.get_mut(id))
+                // The others move by the same amount in the world.
+                let world = frame.transform_vector3(t.pos - start.pos);
+                let mut changed = false;
+                for (r, began) in others.iter() {
+                    let pos = began.pos + s.parent_matrix(*r).inverse().transform_vector3(world);
+                    if let Some(o) = s.get_mut(*r)
+                        && o.at.pos != pos
+                    {
+                        o.at.pos = pos;
+                        changed = true;
+                    }
+                }
+                if let Some(o) = s.get_mut(id)
                     && o.at != t
                 {
                     o.at = t;
+                    changed = true;
+                }
+                if changed {
                     self.dirty();
                 }
             }
@@ -2268,7 +2302,18 @@ impl Editor {
                 moved: false,
                 ..
             } => self.entering = Some((control, String::new())),
-            Gesture::Object { before, .. } => self.commit(before),
+            Gesture::Object {
+                before,
+                handle,
+                from,
+                ..
+            } => {
+                self.commit(before);
+                // A click on a selected thing (no drag) selects it alone.
+                if handle == gizmo::Handle::Body && self.pointer == from {
+                    self.also.clear();
+                }
+            }
             Gesture::Stroke(st) => self.keep_stroke(st),
             Gesture::Orbit {
                 before: Some(b), ..

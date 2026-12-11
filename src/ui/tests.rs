@@ -1651,6 +1651,20 @@ fn align_row_with_two_or_more() {
             assert!(has(&s, Target::Control(Control::AlignTo(axis, edge))));
         }
     }
+    // A group and a thing in it are one root: no Align row.
+    let grp =
+        e.scene
+            .as_mut()
+            .unwrap()
+            .add(ObjectKind::Group, Default::default(), Material::default());
+    e.scene.as_mut().unwrap().get_mut(id).unwrap().parent = Some(grp);
+    e.selected = Some(grp);
+    e.also = vec![id];
+    assert!(!texts(&build(&e, WIN)).iter().any(|t| t == "Align"));
+    e.scene.as_mut().unwrap().get_mut(id).unwrap().parent = None;
+    e.selected = Some(id);
+    e.also = vec![shape_id(&e, Shape::Ground)];
+    let s = build(&e, WIN);
     // Both beads are marked.
     let marked = s
         .items

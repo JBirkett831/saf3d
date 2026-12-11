@@ -76,16 +76,24 @@ pub fn decompose(m: Mat4) -> Transform {
     t
 }
 
-/// What `frame × t` is, as a Transform. A frame that only moves keeps
-/// `t`'s turn and size exactly.
-fn in_frame(frame: Mat4, t: &Transform) -> Transform {
+/// Said when grouping would skew something.
+pub const CANT_GROUP: &str = "Those can't be grouped without changing their shape.";
+/// Said when ungrouping would skew something.
+pub const CANT_UNGROUP: &str = "That group can't be ungrouped without changing its parts' shapes.";
+
+/// What `frame × t` is, as a Transform; `None` if no Transform is (a
+/// turned thing in a frame sized unevenly is skewed). A frame that only
+/// moves keeps `t`'s turn and size exactly.
+fn in_frame(frame: Mat4, t: &Transform) -> Option<Transform> {
     if Mat3::from_mat4(frame) == Mat3::IDENTITY {
-        return Transform {
+        return Some(Transform {
             pos: frame.w_axis.truncate() + t.pos,
             ..t.clone()
-        };
+        });
     }
-    decompose(frame * t.matrix())
+    let m = frame * t.matrix();
+    let d = decompose(m);
+    d.matrix().abs_diff_eq(m, 1e-4).then_some(d)
 }
 
 /// Object `id`'s world box, or its world position for something with none
@@ -111,22 +119,27 @@ fn unit(seed: u32, id: u64, ch: u64) -> f32 {
 }
 
 /// Takes group `id` apart: its things keep their place, now in its
-/// parent; then it goes. Returns its things.
-fn ungroup_in(s: &mut Scene, id: u64) -> Vec<u64> {
+/// parent; then it goes. Returns its things, or `None` (and changes
+/// nothing) if one of them can't keep its shape.
+fn ungroup_in(s: &mut Scene, id: u64) -> Option<Vec<u64>> {
     let Some(g) = s.get(id).filter(|o| o.kind == ObjectKind::Group) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let (frame, up, shown) = (g.at.matrix(), g.parent, g.visible);
     let kids = s.children(id);
-    for k in &kids {
+    let new = kids
+        .iter()
+        .map(|k| in_frame(frame, &s.get(*k)?.at))
+        .collect::<Option<Vec<_>>>()?;
+    for (k, t) in kids.iter().zip(new) {
         if let Some(o) = s.get_mut(*k) {
-            o.at = in_frame(frame, &o.at);
+            o.at = t;
             o.parent = up;
             o.visible &= shown;
         }
     }
     s.objects.retain(|o| o.id != id);
-    kids
+    Some(kids)
 }
 
 /// `copies` deep copies of `id`, copy k stepped k times.
@@ -148,7 +161,8 @@ fn replicate_in(s: &mut Scene, id: u64, copies: u32, step: &Transform) {
 impl Editor {
     /// Put the selection in a new top-level group, where the first of them
     /// was in the scene; its origin is the middle of their bounds. Each
-    /// keeps its place in the world. Needs two or more.
+    /// keeps its place in the world. Needs two or more; refused with a
+    /// note if one would change shape.
     pub fn group_selection(&mut self) {
         let roots = self.roots();
         let Some(s) = &self.scene else { return };
@@ -168,10 +182,16 @@ impl Editor {
             ..Transform::default()
         };
         let back = Mat4::from_translation(-at.pos);
-        let kids: Vec<(u64, Transform)> = roots
+        let kids: Option<Vec<(u64, Transform)>> = roots
             .iter()
-            .filter_map(|id| Some((*id, in_frame(back * s.parent_matrix(*id), &s.get(*id)?.at))))
+            .filter_map(|id| {
+                let at = &s.get(*id)?.at;
+                Some(in_frame(back * s.parent_matrix(*id), at).map(|t| (*id, t)))
+            })
             .collect();
+        let Some(kids) = kids else {
+            return self.say(CANT_GROUP);
+        };
         let first = roots.iter().filter_map(|id| lay.index(*id)).min();
         let mut group = None;
         self.edit(|s| {
@@ -198,7 +218,8 @@ impl Editor {
 
     /// Take apart each of `ids` that is a group, as one step: each thing
     /// in it gets the group's transform baked in and moves to the group's
-    /// parent. The things freed are selected.
+    /// parent. The things freed are selected. Refused with a note (and
+    /// nothing changes) if one would change shape.
     pub(super) fn ungroup_all(&mut self, ids: &[u64]) {
         let Some(s) = &self.scene else { return };
         let groups: Vec<u64> = ids
@@ -209,12 +230,15 @@ impl Editor {
         if groups.is_empty() {
             return;
         }
+        let mut next = s.clone();
         let mut freed = Vec::new();
-        self.edit(|s| {
-            for g in &groups {
-                freed.extend(ungroup_in(s, *g));
-            }
-        });
+        for g in &groups {
+            let Some(kids) = ungroup_in(&mut next, *g) else {
+                return self.say(CANT_UNGROUP);
+            };
+            freed.extend(kids);
+        }
+        self.edit(|s| *s = next);
         self.select_all(&freed);
     }
 
