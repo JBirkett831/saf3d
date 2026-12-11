@@ -14,7 +14,7 @@ use crate::geom::terrain_mesh::terrain_mesh;
 use crate::geom::{Geom, Picture, geom_key, geom_of, texture_of};
 use crate::mesh::{Mesh, mesh_for};
 use crate::scene::{
-    Drive, LampShape, Layout, Mapping, Material, Object, ObjectKind, Pattern, Scene, Shape,
+    Drive, LampShape, Layout, Mapping, Material, Object, ObjectKind, Pattern, Rgb, Scene, Shape,
     TerrainLook,
 };
 use crate::terrain::{self, Heights};
@@ -58,8 +58,9 @@ const SKY_SHARED: [&str; 11] = [
     "rainbow",
 ];
 const SKY_ONLY: [&str; 4] = ["viewport", "cam_right", "cam_up", "cam_fwd"];
-const MESH_ONLY: [&str; 29] = [
+const MESH_ONLY: [&str; 30] = [
     "kind",
+    "opacity",
     "albedo",
     "gloss",
     "shine",
@@ -562,12 +563,14 @@ struct Item<'a> {
     selected: bool,
     /// Distance from the eye, for sorting see-through ones.
     dist: f32,
+    /// A volume's colour and alpha (see [`volume_look`]).
+    vol: Option<(Rgb, f32)>,
 }
 
 impl Item<'_> {
     /// Drawn blended, after the solid ones. Terrains are always solid.
     fn glassy(&self) -> bool {
-        self.terrain.is_none() && see_through(self.m)
+        self.vol.is_some() || (self.terrain.is_none() && see_through(self.m))
     }
 }
 
@@ -739,6 +742,7 @@ impl Preview {
                     ObjectKind::Shape(Shape::Disc | Shape::Square) | ObjectKind::Picture(_)
                 ),
                 selected: chosen.contains(&o.id),
+                vol: volume_look(&o.kind, &o.material),
                 // See-through planes go under everything else see-through.
                 dist: if plane {
                     f32::INFINITY
@@ -1191,6 +1195,14 @@ impl Preview {
             p.f32(gl, "mirror", 0.0);
             p.f32(gl, "clear", 0.0);
             p.f32(gl, "metal", 0.0);
+        } else if let Some((colour, _)) = it.vol {
+            // A volume: its colour, matte, no mirror or glass.
+            p.vec3(gl, "albedo", colour);
+            p.f32(gl, "gloss", 0.0);
+            p.f32(gl, "shine", 1.0);
+            p.f32(gl, "mirror", 0.0);
+            p.f32(gl, "clear", 0.0);
+            p.f32(gl, "metal", 0.0);
         } else {
             p.vec3(gl, "albedo", albedo(m));
             p.f32(gl, "gloss", m.gloss.clamp(0.0, 1.0));
@@ -1199,10 +1211,11 @@ impl Preview {
             p.f32(gl, "clear", m.clear.clamp(0.0, 1.0));
             p.f32(gl, "metal", if m.metal { 1.0 } else { 0.0 });
         }
+        p.f32(gl, "opacity", it.vol.map_or(-1.0, |v| v.1));
         p.f32(gl, "fade_r", if it.plane { reach } else { 0.0 });
         self.texture(gl, gm);
         self.terrain(gl, it);
-        match (it.tex, &m.texture) {
+        match (it.tex.filter(|_| it.vol.is_none()), &m.texture) {
             (Some(tex), Some(t)) => {
                 p.i32(gl, "mapping", mapping_of(t.mapping));
                 p.f32(gl, "tex_scale", t.scale.max(1e-3));
@@ -1384,6 +1397,17 @@ impl Preview {
         // SAFETY: context current.
         unsafe { gl.bind_vertex_array(None) };
     }
+}
+
+/// How the preview shows a volume object (one with a volume that can hold
+/// it): see-through in the volume's colour, alpha `1 − exp(−density·0.5)`.
+/// A terrain keeps its bands.
+fn volume_look(kind: &ObjectKind, m: &Material) -> Option<(Rgb, f32)> {
+    if matches!(kind, ObjectKind::Terrain(_)) || !kind.holds_volume() {
+        return None;
+    }
+    let v = m.volume.as_ref()?;
+    Some((v.colour, 1.0 - (-v.density.max(0.0) * 0.5).exp()))
 }
 
 /// Drawn blended, after the solid shapes.
@@ -1710,6 +1734,30 @@ mod tests {
         assert_eq!(albedo(&m), [0.5, 0.0, 0.5]);
         m.layers.push(layer(Drive::Colour, 0.5));
         assert_eq!(albedo(&m), [0.375, 0.0, 0.625]);
+    }
+
+    #[test]
+    fn volumes_draw_see_through_in_their_colour() {
+        use crate::scene::{ObjectKind, Volume};
+        let m = Material {
+            volume: Some(Volume {
+                density: 2.0,
+                colour: [0.2, 0.4, 0.6],
+                patchiness: 0.5,
+            }),
+            ..Material::default()
+        };
+        let (c, a) = volume_look(&ObjectKind::Shape(Shape::Sphere), &m).unwrap();
+        assert_eq!(c, [0.2, 0.4, 0.6]);
+        assert!((a - (1.0 - (-1.0f32).exp())).abs() < 1e-6, "{a}");
+        // Only closed shapes hold one; a plain material has none.
+        assert_eq!(volume_look(&ObjectKind::Shape(Shape::Disc), &m), None);
+        assert_eq!(volume_look(&ObjectKind::Shape(Shape::Water), &m), None);
+        let plain = Material::default();
+        assert_eq!(volume_look(&ObjectKind::Shape(Shape::Sphere), &plain), None);
+        // The shader takes it as the alpha.
+        assert!(MESH_ONLY.contains(&"opacity"));
+        assert!(PREVIEW_FRAG.contains("if (opacity >= 0.0)"));
     }
 
     #[test]

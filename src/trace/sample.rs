@@ -19,6 +19,8 @@ pub const LENS: u32 = 0x0400_0000;
 pub const SKY: u32 = 0x0500_0000;
 /// The moon's cell `i` (soft shadows): `MOON + i`.
 pub const MOON: u32 = 0x0600_0000;
+/// The jitter of the `i`th volume span a ray marches: `VOLUME + i`.
+pub const VOLUME: u32 = 0x0700_0000;
 
 /// A well-mixed 32-bit hash.
 pub(crate) fn hash(mut v: u32) -> u32 {

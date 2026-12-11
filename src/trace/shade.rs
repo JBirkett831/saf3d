@@ -5,6 +5,7 @@
 use super::pattern::bumped_normal;
 use super::sample::{self, rand2, square_grid};
 use super::sky::MOON_RADIUS_DEG;
+use super::volume::T_STOP;
 use super::{Beam, Ctx, Hit, Lamp, MAX_DEPTH, Ray, Tracer, first_hit};
 use crate::geom::Geom;
 use crate::scene::material::Rgb;
@@ -149,6 +150,10 @@ impl Tracer {
         let mut best = None;
         let mut t_max = f32::INFINITY;
         for (i, o) in self.objs.iter().enumerate() {
+            // A volume has no surface.
+            if o.vol.is_some() {
+                continue;
+            }
             if let Some((h, inside)) = first_hit(&o.p, &o.geom, ray, T_MIN, t_max) {
                 t_max = h.t;
                 best = Some((i, h, inside));
@@ -185,10 +190,21 @@ impl Tracer {
     }
 
     /// How much light gets from the start of `ray` to `dist` along it: opaque
-    /// objects block it, see-through ones pass `clear × colour` each.
-    fn transmit(&self, ray: &Ray, dist: f32) -> Rgb {
+    /// objects block it, see-through ones pass `clear × colour` each, and
+    /// volumes `exp(−optical depth)`.
+    pub(super) fn transmit(&self, ray: &Ray, dist: f32) -> Rgb {
         let mut tr = [1.0f32; 3];
         for o in &self.objs {
+            if let Some(v) = &o.vol {
+                let k = self.volume_transmit(o, v, ray, T_MIN, dist);
+                if k < 1.0 {
+                    tr = scale(tr, k);
+                    if tr.iter().all(|c| *c < 1e-4) {
+                        return [0.0; 3];
+                    }
+                }
+                continue;
+            }
             if let Some((h, _)) = first_hit(&o.p, &o.geom, ray, T_MIN, dist) {
                 let m = o.material(&h);
                 // Only a layer can change the see-through: without one,
@@ -236,11 +252,41 @@ impl Tracer {
     }
 
     /// `shade`, skipping secondary rays that would add less than `MIN_WEIGHT`
-    /// to a pixel already weighted by `weight`.
+    /// to a pixel already weighted by `weight`. Volumes on the way to the
+    /// nearest surface (or the sky) dim what is beyond and add their own
+    /// scattered light.
     fn trace(&self, ray: &Ray, depth: u32, weight: f32, ctx: Ctx) -> Rgb {
-        let Some((i, hit, inside)) = self.nearest(ray) else {
-            return self.miss(ray);
+        let near = self.nearest(ray);
+        if self.vols.is_empty() {
+            return match near {
+                Some(n) => self.surface_light(ray, depth, weight, ctx, n),
+                None => self.miss(ray),
+            };
+        }
+        let t_end = near.as_ref().map_or(f32::INFINITY, |n| n.1.t);
+        let (through, mut c) = self.through_volumes(ray, t_end, depth, ctx);
+        let k = through.iter().fold(0.0f32, |a, b| a.max(*b));
+        if k < T_STOP {
+            return c;
+        }
+        let beyond = match near {
+            Some(n) => self.surface_light(ray, depth, weight * k, ctx, n),
+            None => self.miss(ray),
         };
+        add(&mut c, mul(through, beyond));
+        c
+    }
+
+    /// The light leaving the nearest hit `(i, hit, inside)` of `ray` back
+    /// along it.
+    fn surface_light(
+        &self,
+        ray: &Ray,
+        depth: u32,
+        weight: f32,
+        ctx: Ctx,
+        (i, hit, inside): (usize, Hit, bool),
+    ) -> Rgb {
         let o = &self.objs[i];
         let m = &*o.material(&hit);
         let p = ray.at(hit.t);

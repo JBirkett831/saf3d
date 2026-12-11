@@ -62,7 +62,8 @@ pub fn spec(c: Control) -> Option<Num> {
         GelScale => num(0.05, 0.05, 20.0),
         ReflectionBlur | Aperture | SkyLightAmount => num(0.01, 0.0, 1.0),
         TextureScale | LayerScale(_) => num(0.05, 0.05, 100.0),
-        LayerAmount(_) => num(0.01, 0.0, 1.0),
+        LayerAmount(_) | Patchiness => num(0.01, 0.0, 1.0),
+        VolumeDensity => num(0.05, 0.01, 10.0),
         TimeOfDay => num(0.1, 0.0, 24.0),
         SunGlow | MoonPhase | StarDensity | RainbowStrength => num(0.01, 0.0, 1.0),
         SunSize => num(0.1, 0.1, 10.0),
@@ -181,6 +182,8 @@ impl Editor {
             TextureScale => m()?.texture.as_ref()?.scale,
             LayerAmount(i) => m()?.layers.get(i)?.amount,
             LayerScale(i) => m()?.layers.get(i)?.scale,
+            VolumeDensity => m()?.volume.as_ref()?.density,
+            Patchiness => m()?.volume.as_ref()?.patchiness,
             SunSize => s.effects.sun_size,
             Aperture => s.effects.aperture,
             Focus => s.effects.focus,
@@ -356,6 +359,15 @@ impl Editor {
                                         l.amount = v;
                                     } else {
                                         l.scale = v;
+                                    }
+                                }
+                            }
+                            VolumeDensity | Patchiness => {
+                                if let Some(vol) = &mut m.volume {
+                                    if c == VolumeDensity {
+                                        vol.density = v;
+                                    } else {
+                                        vol.patchiness = v;
                                     }
                                 }
                             }

@@ -18,6 +18,7 @@ uniform float shine;
 uniform float mirror;
 uniform float clear;
 uniform float metal;      // 1: mirror reflections tinted by the colour
+uniform float opacity;    // >= 0: a volume, drawn see-through at this alpha (< 0: not one)
 uniform vec3 ambient;
 uniform int lamps;
 uniform vec3 lamp_pos[8];
@@ -260,6 +261,9 @@ void main() {
     // A lighter tint of the body colour, so glass and water still show it.
     c += base * diffuse * t_amt * 0.3;
     float a = 1.0 - 0.75 * t_amt * (1.0 - fres);
+    if (opacity >= 0.0) {
+        a = opacity;
+    }
 
     c = sky_haze(c, d, t);
     if (fade_r > 0.0) {

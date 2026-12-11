@@ -26,7 +26,8 @@ use crate::{
     },
     scene::{
         Align, BevelStyle, Drive, Gel, Lamp, LampShape, Layer, Layout, MAX_LAYERS, Mapping,
-        Material, ObjectKind, Pattern, Quality, Rgb, Scene, Shape, TextSpec, Transform, presets,
+        Material, ObjectKind, Pattern, Quality, Rgb, Scene, Shape, TextSpec, Transform, Volume,
+        presets,
     },
     terrain,
     trace::{Frame, Prepared, bound, first_hit, shapes::stretch},
@@ -294,6 +295,8 @@ pub enum MaterialSub {
     Picture,
     /// The pattern layers.
     Layers,
+    /// The volume (fog or smoke) filling the shape.
+    Volume,
 }
 
 /// What an Open picker is for.
@@ -547,6 +550,8 @@ pub enum ColourFor {
     Light,
     /// A layer's colour, by index, in the material the pill edits.
     Layer(usize),
+    /// The volume's colour, in the material the pill edits.
+    Volume,
 }
 
 /// Which face of an extruded text or logo a bevel is on.
@@ -616,6 +621,10 @@ pub enum Control {
     LayerRemove(usize),
     LayerPattern(usize, Pattern),
     LayerDrive(usize, Drive),
+    /// The Volume pill: its numbers, then its switch.
+    VolumeDensity,
+    Patchiness,
+    Volume,
     // The Effects pill: each effect's number, then its switch.
     SunSize,
     Aperture,
@@ -1745,6 +1754,7 @@ impl Editor {
                 _ => return None,
             },
             ColourFor::Layer(i) => self.edited_material()?.layers.get(i)?.colour,
+            ColourFor::Volume => self.edited_material()?.volume.as_ref()?.colour,
         })
     }
 
@@ -1777,19 +1787,24 @@ impl Editor {
             ColourFor::Haze => Some(&mut s.sky.haze_colour),
             ColourFor::Fog => Some(&mut s.sky.fog_colour),
             ColourFor::Clouds => Some(&mut s.sky.cloud_colour),
-            ColourFor::Surface | ColourFor::Surface2 | ColourFor::Light | ColourFor::Layer(_) => {
-                sel.and_then(|id| s.get_mut(id)).and_then(|o| match which {
-                    ColourFor::Light => match &mut o.kind {
-                        ObjectKind::Light(l) => Some(&mut l.colour),
-                        _ => None,
-                    },
-                    ColourFor::Surface => terrain_edit::band_mut(o, band).map(|m| &mut m.colour),
-                    ColourFor::Layer(i) => terrain_edit::band_mut(o, band)
-                        .and_then(|m| m.layers.get_mut(i))
-                        .map(|l| &mut l.colour),
-                    _ => terrain_edit::band_mut(o, band).map(|m| &mut m.colour2),
-                })
-            }
+            ColourFor::Surface
+            | ColourFor::Surface2
+            | ColourFor::Light
+            | ColourFor::Layer(_)
+            | ColourFor::Volume => sel.and_then(|id| s.get_mut(id)).and_then(|o| match which {
+                ColourFor::Light => match &mut o.kind {
+                    ObjectKind::Light(l) => Some(&mut l.colour),
+                    _ => None,
+                },
+                ColourFor::Surface => terrain_edit::band_mut(o, band).map(|m| &mut m.colour),
+                ColourFor::Layer(i) => terrain_edit::band_mut(o, band)
+                    .and_then(|m| m.layers.get_mut(i))
+                    .map(|l| &mut l.colour),
+                ColourFor::Volume => terrain_edit::band_mut(o, band)
+                    .and_then(|m| m.volume.as_mut())
+                    .map(|v| &mut v.colour),
+                _ => terrain_edit::band_mut(o, band).map(|m| &mut m.colour2),
+            }),
         };
         if let Some(slot) = slot
             && *slot != c
@@ -1913,6 +1928,23 @@ impl Editor {
                 }
             }
             Control::TextureRemove => self.edit_material(|m| m.texture = None),
+            Control::Volume => {
+                // Off takes the volume, and its wheel, away; on starts a
+                // smoke of the material's colour.
+                if self.picker == Some(ColourFor::Volume) {
+                    self.picker = None;
+                }
+                self.edit_material(|m| {
+                    m.volume = match m.volume {
+                        Some(_) => None,
+                        None => Some(Volume {
+                            density: 1.0,
+                            colour: m.colour,
+                            patchiness: 0.5,
+                        }),
+                    }
+                });
+            }
             Control::LayerAdd
             | Control::LayerRemove(_)
             | Control::LayerPattern(..)

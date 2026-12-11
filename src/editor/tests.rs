@@ -4397,3 +4397,61 @@ fn layer_edits_undo() {
     assert!(look.flats.layers.is_empty() && look.cliffs.layers.is_empty());
     assert!(obj(&e, ter).material.layers.is_empty());
 }
+
+#[test]
+fn volume_edits_undo() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    click(&mut e, Target::ObjectMenu(id, ObjectAction::EditMaterial));
+    press(&mut e, Control::Sub(MaterialSub::Volume));
+    assert_eq!(e.material_sub, Some(MaterialSub::Volume));
+    // Esc goes back to the material pill.
+    e.on(esc(), None);
+    assert!(e.material_open && e.material_sub.is_none());
+    press(&mut e, Control::Sub(MaterialSub::Volume));
+    let before = obj(&e, id).material.clone();
+    let steps = e.undo.len();
+    // Off: no numbers.
+    assert_eq!(e.number(Control::VolumeDensity), None);
+    assert_eq!(e.colour_of(ColourFor::Volume), None);
+    press(&mut e, Control::Volume);
+    let v = obj(&e, id).material.volume.clone().expect("a volume");
+    assert_eq!((v.density, v.patchiness), (1.0, 0.5));
+    assert_eq!(v.colour, before.colour);
+    e.set_number(Control::VolumeDensity, 25.0);
+    e.set_number(Control::Patchiness, 0.3);
+    assert_eq!(e.undo.len(), steps + 3, "each edit is one step");
+    let v = obj(&e, id).material.volume.clone().unwrap();
+    assert_eq!((v.density, v.patchiness), (10.0, 0.3));
+    e.set_number(Control::VolumeDensity, 0.0);
+    assert_eq!(e.number(Control::VolumeDensity), Some(0.01));
+    // The volume's color wheel.
+    press(&mut e, Control::Colour(ColourFor::Volume));
+    assert_eq!(e.picker, Some(ColourFor::Volume));
+    let c = (200, 200);
+    e.on(
+        down((200.0 + WHEEL_R, 200.0)),
+        Some(Target::Wheel(ColourFor::Volume, c.0, c.1)),
+    );
+    up(&mut e, (0.0, 0.0));
+    let red = obj(&e, id).material.volume.as_ref().unwrap().colour;
+    assert!(red[0] > 0.1 && red[1] == 0.0 && red[2] == 0.0, "{red:?}");
+    // Off again takes the volume (and its wheel) away; undo brings it back.
+    press(&mut e, Control::Volume);
+    assert!(obj(&e, id).material.volume.is_none());
+    assert_eq!(e.picker, None);
+    e.undo();
+    assert_eq!(obj(&e, id).material.volume.as_ref().unwrap().colour, red);
+    while e.undo.len() > steps {
+        e.undo();
+    }
+    assert_eq!(obj(&e, id).material, before);
+    // On a terrain, the band the pill edits.
+    let ter = add_terrain(&mut e);
+    press(&mut e, Control::Look(MaterialFor::Flats));
+    press(&mut e, Control::Sub(MaterialSub::Volume));
+    press(&mut e, Control::Volume);
+    let look = &tspec(&e, ter).look;
+    assert!(look.flats.volume.is_some());
+    assert!(look.peaks.volume.is_none() && obj(&e, ter).material.volume.is_none());
+}

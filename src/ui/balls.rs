@@ -86,6 +86,12 @@ pub fn material_key(m: &Material) -> u64 {
             f.to_bits().hash(&mut h);
         }
     }
+    if let Some(v) = &m.volume {
+        "volume".hash(&mut h);
+        for f in v.colour.iter().chain(&[v.density, v.patchiness]) {
+            f.to_bits().hash(&mut h);
+        }
+    }
     h.finish()
 }
 

@@ -245,6 +245,20 @@ fn picture_rows(ed: &Editor, m: &Material) -> Vec<Row> {
     ]
 }
 
+/// The Volume pill: its switch, then (on) Density, Volume color and
+/// Patchiness.
+fn volume_rows(ed: &Editor, m: &Material) -> Vec<Row> {
+    let mut rows = vec![toggle("Volume", Control::Volume, m.volume.is_some())];
+    if m.volume.is_some() {
+        rows.extend([
+            num(ed, Control::VolumeDensity, "Density", ""),
+            Row::Chip("Volume color".into(), ColourFor::Volume),
+            num(ed, Control::Patchiness, "Patchiness", ""),
+        ]);
+    }
+    rows
+}
+
 /// What a layer can change, in chip order.
 const DRIVES: [(Drive, &str); 5] = [
     (Drive::Colour, "Color"),
@@ -793,6 +807,11 @@ impl B<'_> {
                 self.wheel_for(&st);
                 return;
             }
+            Some(MaterialSub::Volume) => {
+                let st = self.stack(Place::Beside(at), 230.0, volume_rows(ed, m));
+                self.wheel_for(&st);
+                return;
+            }
             None => {}
         }
         let mut all = presets::builtin_presets();
@@ -917,8 +936,8 @@ impl B<'_> {
             );
         }
         ry += 5.0 * ROW;
-        // The numbers, with the Picture… and Layers… buttons after
-        // Reflection blur, side by side (R65).
+        // The numbers, with the Picture…, Layers… and Volume… buttons
+        // after Reflection blur, side by side (R65).
         for (k, (control, label, unit)) in [
             (Control::PatternScale, "Pattern size", ""),
             (Control::Gloss, "Gloss", "%"),
@@ -935,14 +954,23 @@ impl B<'_> {
         {
             let at = (x1 + rw / 2.0, ry + ROW / 2.0 + k as f32 * ROW);
             if let Control::Sub(_) = control {
+                // Shares of the row by text width (Inter at 11.5 px:
+                // 51, 68 and 54 px), so each keeps about 4 px a side.
                 let subs = [
-                    (MaterialSub::Picture, label.to_string()),
-                    (MaterialSub::Layers, format!("Layers… ({})", m.layers.len())),
+                    (MaterialSub::Picture, label.to_string(), 0.30),
+                    (
+                        MaterialSub::Layers,
+                        format!("Layers… ({})", m.layers.len()),
+                        0.38,
+                    ),
+                    (MaterialSub::Volume, "Volume…".to_string(), 0.32),
                 ];
-                let cw = rw / subs.len() as f32;
-                for (j, (sub, text)) in subs.into_iter().enumerate() {
-                    let cell = (x1 + cw * (j as f32 + 0.5), at.1);
+                let mut x = x1;
+                for (sub, text, share) in subs {
+                    let cw = rw * share;
+                    let cell = (x + cw / 2.0, at.1);
                     self.row(cell, cw, text, Target::Control(Control::Sub(sub)), false);
+                    x += cw;
                 }
             } else {
                 self.num_cell(at, rw, control, label, unit);

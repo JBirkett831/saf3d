@@ -2161,3 +2161,319 @@ fn gloss_layer_raises_gloss() {
     };
     assert_eq!(at_off(&glossy), at_off(&base));
 }
+
+// ---- Volumes ---------------------------------------------------------------
+
+/// A medium of `density` per unit and `colour` (black: it only absorbs).
+fn fog(density: f32, colour: Rgb, patchiness: f32) -> Material {
+    Material {
+        name: "Fog".into(),
+        volume: Some(crate::scene::Volume {
+            density,
+            colour,
+            patchiness,
+        }),
+        ..matte([0.9, 0.9, 0.9])
+    }
+}
+
+#[test]
+fn fog_sphere_dims_background_by_beer_lambert() {
+    let cam = Vec3::new(0.0, 0.0, 5.0);
+    let plain = empty(Camera::look_at(cam, Vec3::ZERO, 40.0));
+    let density = 0.7;
+    for (shape, inside) in [(Shape::Sphere, false), (Shape::Cube, true)] {
+        let mut s = plain.clone();
+        add(
+            &mut s,
+            shape,
+            place(Vec3::ZERO, 1.0),
+            fog(density, [0.0; 3], 0.0),
+        );
+        let (bare, with) = (Tracer::new(&plain, (64, 48)), Tracer::new(&s, (64, 48)));
+        // Rays from the camera through the solid at a few offsets, and one
+        // from inside it (the camera in the fog).
+        let mut rays: Vec<(Ray, f32)> = [0.0f32, 0.4, 0.7]
+            .into_iter()
+            .map(|y| {
+                let d = (Vec3::new(0.0, y, 0.0) - cam).normalize();
+                let chord = match shape {
+                    Shape::Sphere => {
+                        // From where it enters to where it leaves.
+                        let t0 = ray_sphere(cam, d, Vec3::ZERO, 1.0).unwrap();
+                        ray_sphere(cam + d * t0, d, Vec3::ZERO, 1.0).unwrap()
+                    }
+                    // Into the cube's front face z = 1, out of its back z = -1 or a
+                    // side y = ±1, whichever comes first.
+                    _ => {
+                        let t0 = (1.0 - cam.z) / d.z;
+                        let t_back = (-1.0 - cam.z) / d.z;
+                        let t_side = if d.y.abs() > 1e-6 {
+                            (d.y.signum() - cam.y) / d.y
+                        } else {
+                            f32::INFINITY
+                        };
+                        t_back.min(t_side) - t0
+                    }
+                };
+                (Ray { o: cam, d }, chord)
+            })
+            .collect();
+        if inside {
+            // From the centre straight out of the +x face: one unit.
+            rays.push((
+                Ray {
+                    o: Vec3::ZERO,
+                    d: Vec3::X,
+                },
+                1.0,
+            ));
+        }
+        for (ray, chord) in rays {
+            let (a, b) = (bare.shade(&ray, 0), with.shade(&ray, 0));
+            let want = (-density * chord).exp();
+            for k in 0..3 {
+                let got = b[k] / a[k];
+                assert!(
+                    (got / want - 1.0).abs() < 0.02,
+                    "{shape:?} {ray:?}: {got} vs {want} (chord {chord})"
+                );
+            }
+        }
+    }
+}
+
+/// A dark card behind the origin, facing +z.
+fn dark_backdrop(s: &mut Scene) {
+    add(
+        s,
+        Shape::Square,
+        Transform {
+            pos: Vec3::new(0.0, 0.0, -3.0),
+            turn: Vec3::new(90.0, 0.0, 0.0),
+            size: Vec3::new(6.0, 1.0, 6.0),
+        },
+        matte([0.0; 3]),
+    );
+}
+
+#[test]
+fn lit_smoke_scatters_sun() {
+    let cam = Vec3::new(0.0, 0.0, 5.0);
+    let mut s = empty(Camera::look_at(cam, Vec3::ZERO, 40.0));
+    s.sky.ambient = 0.0;
+    // The sun from in front, so the backdrop doesn't shade the smoke.
+    s.sky.sun_azimuth = 0.0;
+    dark_backdrop(&mut s);
+    add(
+        &mut s,
+        Shape::Sphere,
+        place(Vec3::ZERO, 1.0),
+        fog(2.0, [0.9, 0.9, 0.9], 0.0),
+    );
+    let ray = Ray {
+        o: cam,
+        d: Vec3::NEG_Z,
+    };
+    let lit = Tracer::new(&s, (64, 48)).shade(&ray, 0);
+    let mut dark = s.clone();
+    dark.sky.sun_strength = 0.0;
+    let unlit = Tracer::new(&dark, (64, 48)).shade(&ray, 0);
+    assert!(finite(lit) && finite(unlit));
+    assert!(sum(lit) > 0.1, "lit smoke {lit:?}");
+    assert!(sum(lit) > 4.0 * sum(unlit) + 0.05, "{lit:?} vs {unlit:?}");
+    // Red smoke scatters red.
+    s.objects[1].material = fog(2.0, RED, 0.0);
+    let red = Tracer::new(&s, (64, 48)).shade(&ray, 0);
+    assert!(is_red(red), "{red:?}");
+    // Patchy fog lets different light through along equal chords; even fog
+    // doesn't. (Parallel rays through a black-fog cube, against the sky.)
+    let spread = |patchiness: f32| {
+        let mut s = empty(Camera::look_at(cam, Vec3::ZERO, 40.0));
+        add(
+            &mut s,
+            Shape::Cube,
+            place(Vec3::ZERO, 1.0),
+            fog(1.0, [0.0; 3], patchiness),
+        );
+        let t = Tracer::new(&s, (64, 48));
+        let vals: Vec<f32> = (0..25)
+            .map(|i| {
+                let o = Vec3::new(
+                    -0.8 + 0.4 * (i % 5) as f32,
+                    -0.8 + 0.4 * (i / 5) as f32,
+                    5.0,
+                );
+                sum(t.shade(&Ray { o, d: Vec3::NEG_Z }, 0))
+            })
+            .collect();
+        let (lo, hi) = vals
+            .iter()
+            .fold((f32::INFINITY, 0.0f32), |(a, b), v| (a.min(*v), b.max(*v)));
+        (hi - lo) / hi
+    };
+    let (even, patchy) = (spread(0.0), spread(1.0));
+    assert!(even < 1e-4, "even fog varies: {even}");
+    assert!(patchy > 0.1, "patchy fog is even: {patchy}");
+}
+
+#[test]
+fn volume_casts_soft_shadow() {
+    let cam_pos = Vec3::new(0.0, 2.0, 6.0);
+    let mut s = empty(Camera::look_at(cam_pos, Vec3::ZERO, 45.0));
+    add(&mut s, Shape::Ground, Transform::default(), matte(GREY));
+    let id = add(
+        &mut s,
+        Shape::Sphere,
+        place(Vec3::new(0.0, 1.0, 0.0), 1.0),
+        fog(1.0, [0.9; 3], 0.0),
+    );
+    let sun = sky::SkyShade::new(&s.sky).sun_dir();
+    let on_ground = |p: Vec3| p - sun * (p.y / sun.y);
+    let centre = on_ground(Vec3::new(0.0, 1.0, 0.0));
+    // The sphere's rim, seen from the sun, lands here: a short chord.
+    let side = sun.cross(Vec3::Y).normalize();
+    let edge = on_ground(Vec3::new(0.0, 1.0, 0.0) + side * 0.9);
+    let lit = centre + side * 3.0;
+    let look = |s: &Scene, p: Vec3| {
+        let t = Tracer::new(s, (64, 48));
+        // Straight down onto the ground, from above the sphere's reach.
+        let o = p + Vec3::new(0.0, 0.01, 0.0);
+        sum(t.shade(&Ray { o, d: Vec3::NEG_Y }, 0))
+    };
+    let (c, e, l) = (look(&s, centre), look(&s, edge), look(&s, lit));
+    assert!(c < 0.85 * l, "centre {c} vs lit {l}");
+    assert!(c < e && e < l, "centre {c}, edge {e}, lit {l}");
+    // Lighter than an opaque ball's.
+    s.get_mut(id).unwrap().material = matte([0.6; 3]);
+    let opaque = look(&s, centre);
+    assert!(c > opaque * 1.2, "smoke {c} vs opaque {opaque}");
+}
+
+/// Patchy fog in a sphere, a cube and a text, over water, in the reference sky.
+fn volume_scene() -> Scene {
+    let mut s = reference_scene();
+    s.add(
+        ObjectKind::Shape(Shape::Sphere),
+        place(Vec3::new(0.0, 1.0, 1.5), 0.9),
+        fog(1.2, [0.95, 0.9, 0.85], 0.7),
+    );
+    s.add(
+        ObjectKind::Shape(Shape::Cube),
+        place(Vec3::new(-0.5, 0.6, -1.0), 0.6),
+        fog(3.0, [0.3, 0.5, 0.9], 0.3),
+    );
+    s.add(
+        text("Fog"),
+        place(Vec3::new(0.8, 2.4, 0.0), 0.8),
+        fog(2.0, [0.9, 0.4, 0.2], 0.5),
+    );
+    s
+}
+
+#[test]
+fn volume_deterministic_and_bounded() {
+    let s = volume_scene();
+    let a = quick(&s, (64, 36), Quality::Good);
+    let b = quick(&s, (64, 36), Quality::Good);
+    assert!(a.rgba == b.rgba, "two renders differ");
+    // A different volume changes the picture: the volumes are traced.
+    let plain = quick(&reference_scene(), (64, 36), Quality::Good);
+    assert!(a.rgba != plain.rgba);
+    let img = image(&s, 64, 36);
+    assert!(
+        img.iter()
+            .all(|c| finite(*c) && c.iter().all(|v| *v < 20.0))
+    );
+    // At Best too, and from inside a volume.
+    let mut inside = s.clone();
+    inside.camera = Camera::look_at(Vec3::new(0.0, 1.0, 1.5), Vec3::new(0.0, 1.0, -3.0), 60.0);
+    let t = Tracer::new(&inside, (32, 18));
+    for y in 0..18 {
+        for x in 0..32 {
+            let c = t.pixel(x, y, 16);
+            assert!(finite(c) && c.iter().all(|v| *v < 20.0), "{x},{y}: {c:?}");
+        }
+    }
+}
+
+#[test]
+fn glass_and_fog_mix() {
+    // The camera inside a big fog box; in it a glass ball, and a glass
+    // ball with fog inside it, over water.
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 1.0, 4.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        50.0,
+    ));
+    add(
+        &mut s,
+        Shape::Water,
+        Transform::default(),
+        preset("Water").unwrap(),
+    );
+    add(
+        &mut s,
+        Shape::Cube,
+        place(Vec3::new(0.0, 2.0, 0.0), 6.0),
+        fog(0.15, [0.9; 3], 0.5),
+    );
+    add(
+        &mut s,
+        Shape::Sphere,
+        place(Vec3::new(-1.0, 1.0, 0.0), 0.8),
+        preset("Glass").unwrap(),
+    );
+    add(
+        &mut s,
+        Shape::Sphere,
+        place(Vec3::new(1.0, 1.0, 0.0), 0.8),
+        preset("Glass").unwrap(),
+    );
+    add(
+        &mut s,
+        Shape::Sphere,
+        place(Vec3::new(1.0, 1.0, 0.0), 0.6),
+        fog(2.0, [0.8, 0.3, 0.3], 0.0),
+    );
+    let start = Instant::now();
+    let img = image(&s, 48, 32);
+    let took = start.elapsed();
+    assert!(img.iter().all(|c| finite(*c)), "NaN or negative");
+    let dimmest = img.iter().map(|c| sum(*c)).fold(f32::INFINITY, f32::min);
+    assert!(dimmest > 0.02, "a black hole: {dimmest}");
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+    // The red fog in the glass ball reddens its middle.
+    let mid = |s: &Scene| {
+        let o = Vec3::new(0.0, 1.0, 4.0);
+        let d = (Vec3::new(1.0, 1.0, 0.0) - o).normalize();
+        let c = Tracer::new(s, (48, 32)).shade(&Ray { o, d }, 0);
+        c[0] / c[2]
+    };
+    let mut empty_ball = s.clone();
+    empty_ball.objects.pop();
+    let (red, clear) = (mid(&s), mid(&empty_ball));
+    assert!(
+        red > 1.1 * clear,
+        "red/blue {red} vs {clear} without the fog"
+    );
+}
+
+/// The reference scene with a smoke ball (density 1) in front.
+fn smoke_scene() -> Scene {
+    let mut s = reference_scene();
+    s.add(
+        ObjectKind::Shape(Shape::Sphere),
+        place(Vec3::new(0.0, 1.2, 1.0), 1.0),
+        fog(1.0, [0.9; 3], 0.5),
+    );
+    s
+}
+
+#[test]
+#[ignore]
+fn smoke_scene_speed() {
+    let took = timed(&smoke_scene());
+    eprintln!("reference + smoke ball, 1920x1080 Good: {took:?}");
+    assert!(took <= Duration::from_secs(60), "took {took:?}");
+}

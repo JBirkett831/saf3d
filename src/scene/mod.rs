@@ -67,6 +67,20 @@ impl ObjectKind {
     pub fn is_body(&self) -> bool {
         !matches!(self, ObjectKind::Light(_) | ObjectKind::Group)
     }
+
+    /// A closed solid, so it can be filled with a material's volume: not
+    /// a flat shape, a picture, Ground, Water or a cloud plane.
+    pub fn holds_volume(&self) -> bool {
+        match self {
+            ObjectKind::Shape(s) => !matches!(
+                s,
+                Shape::Disc | Shape::Square | Shape::Ground | Shape::Water | Shape::CloudPlane
+            ),
+            ObjectKind::Text(_) | ObjectKind::Logo(_) | ObjectKind::Terrain(_) => true,
+            ObjectKind::Model(_) => true,
+            ObjectKind::Light(_) | ObjectKind::Group | ObjectKind::Picture(_) => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -232,15 +232,7 @@ pub fn first_hit(p: &Prepared, g: &Geom, ray: &Ray, t_min: f32, t_max: f32) -> O
         }
     };
     let plane = matches!(shape, Shape::Ground | Shape::Water);
-    let local_ray = if plane {
-        Ray {
-            o: ray.o - Vec3::new(0.0, p.m.w_axis.y, 0.0),
-            d: ray.d,
-        }
-    } else {
-        object_ray()
-    };
-    for s in intersect(shape, &local_ray) {
+    for s in intersect(shape, &local_ray(p, shape, ray)) {
         let (h, inside) = if s.enter.t > t_min {
             (s.enter, false)
         } else {
@@ -256,6 +248,48 @@ pub fn first_hit(p: &Prepared, g: &Geom, ray: &Ray, t_min: f32, t_max: f32) -> O
         return Some((Hit { n, ..h }, inside));
     }
     None
+}
+
+/// `ray` in `shape`'s own space, keeping world `t`: through the inverse
+/// placement, or for Ground and Water (which ignore turn and size) just
+/// shifted down by their height.
+fn local_ray(p: &Prepared, shape: &Shape, ray: &Ray) -> Ray {
+    match shape {
+        Shape::Ground | Shape::Water => Ray {
+            o: ray.o - Vec3::new(0.0, p.m.w_axis.y, 0.0),
+            d: ray.d,
+        },
+        _ => Ray {
+            o: p.inv.transform_point3(ray.o),
+            d: p.inv.transform_vector3(ray.d),
+        },
+    }
+}
+
+/// Every stretch of world `ray` inside the placed solid, sorted by `t`
+/// (world, may start behind the ray's origin); `local` and normals stay
+/// in object space. Empty for a picture, and when the ray misses the
+/// bounding sphere. An open mesh can leave its last span without an exit.
+pub fn spans(p: &Prepared, g: &Geom, ray: &Ray) -> Vec<Span> {
+    if let Some((c, r)) = p.world_bound {
+        let oc = ray.o - c;
+        let b = oc.dot(ray.d);
+        let disc = b * b - ray.d.dot(ray.d) * (oc.dot(oc) - r * r * (1.0 + 2e-4));
+        if disc < 0.0 {
+            return Vec::new();
+        }
+    }
+    match g {
+        Geom::Prim(shape) => intersect(shape, &local_ray(p, shape, ray)),
+        Geom::Mesh(mg) => {
+            let r = Ray {
+                o: p.inv.transform_point3(ray.o),
+                d: p.inv.transform_vector3(ray.d),
+            };
+            mg.bvh().spans(&mg.mesh, &r)
+        }
+        Geom::Picture(_) => Vec::new(),
+    }
 }
 
 /// A stretch of a line, `t0..t1`, with the outward normal at each end.

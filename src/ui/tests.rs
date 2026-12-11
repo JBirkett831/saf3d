@@ -1024,6 +1024,27 @@ fn ball_keys_follow_the_look_not_the_name() {
     let mut c = a.clone();
     c.pattern = Pattern::Rust;
     assert_ne!(material_key(&a), material_key(&c));
+    // A volume, and each of its settings, change the ball.
+    let mut v = a.clone();
+    v.volume = Some(crate::scene::Volume {
+        density: 1.0,
+        colour: [1.0; 3],
+        patchiness: 0.5,
+    });
+    let mut keys = vec![material_key(&a), material_key(&v)];
+    for f in [
+        |v: &mut crate::scene::Volume| v.density = 2.0,
+        |v: &mut crate::scene::Volume| v.colour[1] = 0.5,
+        |v: &mut crate::scene::Volume| v.patchiness = 0.1,
+    ] {
+        let mut w = v.clone();
+        f(w.volume.as_mut().unwrap());
+        keys.push(material_key(&w));
+    }
+    let n = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), n, "{keys:?}");
 }
 
 /// A quick stand-in for `material_ball` that notes which thread drew.
@@ -2333,6 +2354,112 @@ fn layers_pill_copy_and_inside_oval() {
                 "{win:?}"
             );
             pills_inside(&s, win, "layers + wheel");
+            e.picker = None;
+        }
+    }
+}
+
+#[test]
+fn volume_pill_copy_and_inside_oval() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    e.selected = Some(id);
+    e.set_tool(Some(Tool::Select));
+    e.material_open = true;
+    // Volume… is the third cell of the row after Reflection blur.
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Reflection blur",
+            "Picture…",
+            "Layers… (0)",
+            "Volume…",
+            "See-through",
+        ],
+    );
+    // The cells share the row, Layers… (n) the widest (its count).
+    let cell = |sub| {
+        s.targets
+            .iter()
+            .find_map(|(a, t)| match (a, t) {
+                (Area::Rect { x, w, .. }, Target::Control(Control::Sub(s))) if *s == sub => {
+                    Some((*x, *w))
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (p, l, v) = (
+        cell(MaterialSub::Picture),
+        cell(MaterialSub::Layers),
+        cell(MaterialSub::Volume),
+    );
+    assert!(l.1 > p.1 && l.1 > v.1 && l.1 >= 76.0, "{p:?} {l:?} {v:?}");
+    assert!((p.0 + p.1 - l.0).abs() < 1e-3 && (l.0 + l.1 - v.0).abs() < 1e-3);
+    // Off: only the toggle.
+    e.material_sub = Some(MaterialSub::Volume);
+    let s = build(&e, WIN);
+    assert_eq!(texts(&s), ["Volume"]);
+    assert!(lit(&s).is_empty());
+    assert!(has(&s, Target::Control(Control::Volume)));
+    // On: Density, Volume color and Patchiness.
+    press(&mut e, Control::Volume);
+    let s = build(&e, WIN);
+    assert_eq!(
+        texts(&s),
+        [
+            "Volume",
+            "Density  1.00",
+            "Volume color",
+            "Patchiness  0.50"
+        ]
+    );
+    assert_eq!(lit(&s), ["Volume"]);
+    for c in [
+        Control::Volume,
+        Control::VolumeDensity,
+        Control::Patchiness,
+        Control::Colour(ColourFor::Volume),
+    ] {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+    // On, with its wheel open, inside the drop at every size; a terrain
+    // band's too.
+    let ter = e.scene.as_mut().unwrap().add(
+        ObjectKind::Terrain(TerrainSpec::new("none.png".into(), 256)),
+        Default::default(),
+        Material::default(),
+    );
+    let vol = e.edited_material().unwrap().volume.clone();
+    if let ObjectKind::Terrain(t) = &mut e.scene.as_mut().unwrap().get_mut(ter).unwrap().kind {
+        t.look.flats.volume = vol;
+    }
+    for win in [(800.0, 600.0), (960.0, 680.0), (1200.0, 800.0)] {
+        e.on(Input::Resize(win), None);
+        for (sel, tool, band) in [
+            (id, Tool::Select, MaterialFor::Object),
+            (ter, Tool::Terrain, MaterialFor::Flats),
+        ] {
+            e.selected = Some(sel);
+            e.set_tool(Some(tool));
+            e.material_open = true;
+            e.material_for = band;
+            e.material_sub = None;
+            pills_inside(&build(&e, win), win, "material");
+            e.material_sub = Some(MaterialSub::Volume);
+            let s = build(&e, win);
+            assert!(texts(&s).iter().any(|t| t == "Volume color"), "{win:?}");
+            pills_inside(&s, win, "volume");
+            e.picker = Some(ColourFor::Volume);
+            let s = build(&e, win);
+            assert!(
+                s.targets
+                    .iter()
+                    .any(|(_, t)| matches!(t, Target::Wheel(ColourFor::Volume, ..))),
+                "{win:?}"
+            );
+            pills_inside(&s, win, "volume + wheel");
             e.picker = None;
         }
     }

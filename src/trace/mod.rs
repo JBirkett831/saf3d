@@ -9,12 +9,13 @@ mod shade;
 pub mod shapes;
 pub mod sky;
 pub mod surface;
+pub mod volume;
 
 pub use ray::{Hit, Ray, Span};
 pub use shapes::{Prepared, bound, first_hit, intersect};
 
 use crate::geom::{Geom, Picture, geom_of, texture_of};
-use crate::scene::material::{Material, Pattern, Rgb};
+use crate::scene::material::{Material, Pattern, Rgb, Volume};
 use crate::scene::presets::preset;
 use crate::scene::{
     Camera, LampShape, ObjectKind, Quality, Scene, Shape, TerrainLook, Transform, band_weights,
@@ -41,6 +42,9 @@ struct Obj {
     /// The picture textures its material (or terrain bands) name that
     /// could be read, by asset name. Empty without a texture.
     texs: Vec<(String, Arc<Picture>)>,
+    /// The medium filling it (a closed shape whose material, or a
+    /// terrain's Flats, has a volume): it has no surface then.
+    vol: Option<Volume>,
 }
 
 impl Obj {
@@ -299,6 +303,8 @@ pub struct Tracer {
     objs: Vec<Obj>,
     /// Indices into `objs` of the Ground and Water half-spaces.
     planes: Vec<usize>,
+    /// Indices into `objs` of the volume objects.
+    vols: Vec<usize>,
     lamps: Vec<Lamp>,
     sky: SkyShade,
     sun_on: bool,
@@ -335,12 +341,18 @@ impl Tracer {
                             ObjectKind::Terrain(t) => Some(t.look.clone()),
                             _ => None,
                         };
+                        // A terrain's own material isn't used: its Flats is.
+                        let vol = kind
+                            .holds_volume()
+                            .then(|| look.as_ref().map_or(&o.material, |l| &l.flats))
+                            .and_then(|m| m.volume.clone());
                         objs.push(Obj {
                             p: Prepared::new(o.id, &geom, world),
                             geom,
                             texs: textures_for(&o.material, look.as_ref()),
                             m: o.material.clone(),
                             look,
+                            vol,
                         });
                     }
                 }
@@ -349,6 +361,7 @@ impl Tracer {
         let planes = (0..objs.len())
             .filter(|&i| matches!(objs[i].geom, Geom::Prim(Shape::Ground | Shape::Water)))
             .collect();
+        let vols = (0..objs.len()).filter(|&i| objs[i].vol.is_some()).collect();
         let sky = SkyShade::new(&scene.sky);
         let sun_on = sky.sun_light().iter().any(|c| *c > 0.0);
         let moon = sky
@@ -360,6 +373,7 @@ impl Tracer {
         Tracer {
             objs,
             planes,
+            vols,
             lamps,
             sky,
             sun_on,
