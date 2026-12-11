@@ -175,4 +175,45 @@ mod tests {
             assert!((r.length() - 1.0).abs() < 1e-4, "{pat:?}");
         }
     }
+
+    #[test]
+    fn patterns_vary() {
+        for pat in ALL.into_iter().filter(|p| *p != Pattern::None) {
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for i in 0..10_000 {
+                let f = i as f32;
+                let p = Vec3::new(
+                    (f * 0.137).sin() * 9.0,
+                    f * 0.003 - 15.0,
+                    (f * 0.071).cos() * 9.0,
+                );
+                let v = pattern_mix(pat, p);
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            assert!(hi - lo > 0.2, "{pat:?} range {lo}..{hi}");
+        }
+    }
+
+    #[test]
+    fn bump_tilts_and_grows_with_bump() {
+        let n = Vec3::new(1.0, 2.0, -0.5).normalize();
+        let angle = |pat, bump, p| {
+            bumped_normal(&mat(pat, bump), p, n)
+                .dot(n)
+                .clamp(-1.0, 1.0)
+                .acos()
+        };
+        for pat in ALL.into_iter().filter(|p| *p != Pattern::None) {
+            let (mut a1, mut a03) = (0.0, 0.0);
+            for i in 0..50 {
+                let f = i as f32;
+                let p = Vec3::new(0.37 + f * 0.173, 0.21 + f * 0.091, 0.93 - f * 0.127);
+                a1 += angle(pat, 1.0, p);
+                a03 += angle(pat, 0.3, p);
+            }
+            assert!(a1 > 1e-3, "{pat:?} bump 1 does not change the normal");
+            assert!(a1 > a03, "{pat:?} angle {a1} not > {a03}");
+        }
+    }
 }

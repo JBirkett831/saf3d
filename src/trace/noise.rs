@@ -122,4 +122,19 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn noise_varies_and_is_zero_at_lattice() {
+        let v: Vec<f32> = pts(10_000).map(noise3).collect();
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / v.len() as f32).sqrt();
+        assert!(sd > 0.1, "sd {sd}");
+        for p in [
+            Vec3::ZERO,
+            Vec3::new(3.0, -2.0, 7.0),
+            Vec3::new(-5.0, 4.0, 1.0),
+        ] {
+            assert_eq!(noise3(p), 0.0);
+        }
+    }
 }
