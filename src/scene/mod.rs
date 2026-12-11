@@ -249,6 +249,7 @@ impl Scene {
         }
         let mut sc: Scene =
             serde_json::from_value(v).map_err(|e| SceneError::Damaged(e.to_string()))?;
+        sc.version = 2;
         let min_next = sc.objects.iter().map(|o| o.id + 1).max().unwrap_or(0);
         sc.next_id = sc.next_id.max(min_next);
         Ok(sc)

@@ -176,18 +176,10 @@ fn presets_all_named_in_order() {
 }
 
 #[test]
-fn v1_scene_still_loads() {
+fn v1_scene_loads_and_is_written_back_as_v2() {
     let s = Scene::from_json(include_str!("../../tests/data/v1.json")).unwrap();
-    assert_eq!(s.version, 1);
+    assert_eq!(s.version, 2);
     assert_eq!(s.objects.len(), 2);
-    let again = Scene::from_json(&new_scene().to_json()).unwrap();
-    assert_eq!(again.version, 2);
-}
-
-#[test]
-fn v1_scene_is_written_back_as_v2() {
-    let mut s = Scene::from_json(include_str!("../../tests/data/v1.json")).unwrap();
-    s.version = 2;
     assert!(s.to_json().contains("\"version\": 2"));
 }
 
