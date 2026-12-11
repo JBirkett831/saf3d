@@ -41,8 +41,8 @@ use crate::{
     },
     render::{Renderer, gpu::Gpu, preview::Preview},
     scene::{
-        Brush, Drive, MAX_LAYERS, Mapping, Material, ObjectKind, Pattern, PictureSpec, Quality,
-        Rgb, Scene, Shape, Style, TerrainSpec, Transform, material::srgb_hex,
+        Brush, Combine, Drive, MAX_LAYERS, Mapping, Material, ObjectKind, Pattern, PictureSpec,
+        Quality, Rgb, Scene, Shape, Style, TerrainSpec, Transform, TreeKind, material::srgb_hex,
         presets::builtin_presets,
     },
     terrain::{self, erode},
@@ -1083,6 +1083,25 @@ enum Step {
     /// `clouds3d:on` (or off): the sky's 3D clouds. (`slab` and `clouds`
     /// are [`Step::Add`].)
     Clouds3d(bool),
+    /// `combine:cuts` (or normal, joins, overlap): that Combine chip on the
+    /// selected thing, which must be in a group and able to take part.
+    Combine(Combine),
+    /// `rock` (or `rock:SEED`): Add, then Rock (then that seed). (`blob` is
+    /// [`Step::Add`].)
+    Rock(Option<u32>),
+    /// `tree:leafy` (conifer or palm; or `tree:KIND:SEED`): Add, then Tree,
+    /// then that Kind chip (then that seed).
+    Tree(TreeKind, Option<u32>),
+    /// `lattice:on` (or off): the selected terrain's Symmetric lattice.
+    Lattice(bool),
+    /// `place:X,Z`: the selected top-level thing goes to world X, Z, raised
+    /// by the top of the highest unturned top-level terrain there (else not
+    /// raised). For a thing just added, which rests on y = 0, so it stands
+    /// on the terrain; each `place` raises it again.
+    Place(Vec2),
+    /// `style:islands` (or any terrain style): that Style chip on the
+    /// selected terrain, then Make new.
+    Style(Style),
 }
 
 /// A sky feature a `sky:` step turns on.
@@ -1292,6 +1311,57 @@ fn parse_demo(script: &str) -> Result<Vec<Step>, String> {
                 "off" => false,
                 _ => return Err(format!("clouds3d needs on or off, not {arg:?}")),
             }),
+            "combine" => Step::Combine(match arg {
+                "normal" => Combine::Normal,
+                "cuts" => Combine::Cuts,
+                "joins" => Combine::Joins,
+                "overlap" => Combine::KeepsOverlap,
+                _ => {
+                    return Err(format!(
+                        "combine needs normal, cuts, joins or overlap, not {arg:?}"
+                    ));
+                }
+            }),
+            "blob" => Step::Add(AddItem::Shape(Shape::Blob { strength: 1.0 })),
+            "rock" if arg.is_empty() => Step::Rock(None),
+            "rock" => Step::Rock(Some(num()? as u32)),
+            "tree" => {
+                let bad = || format!("tree needs leafy, conifer or palm (then :SEED), not {arg:?}");
+                let (k, seed) = match arg.split_once(':') {
+                    Some((k, n)) => (k, Some(n.trim().parse().map_err(|_| bad())?)),
+                    None => (arg, None),
+                };
+                let kind = match k.trim() {
+                    "leafy" => TreeKind::Leafy,
+                    "conifer" => TreeKind::Conifer,
+                    "palm" => TreeKind::Palm,
+                    _ => return Err(bad()),
+                };
+                Step::Tree(kind, seed)
+            }
+            "style" => Step::Style(
+                Style::ALL
+                    .into_iter()
+                    .find(|x| format!("{x:?}").eq_ignore_ascii_case(arg))
+                    .ok_or(format!("no terrain style {arg:?}"))?,
+            ),
+            "lattice" => Step::Lattice(match arg {
+                "on" => true,
+                "off" => false,
+                _ => return Err(format!("lattice needs on or off, not {arg:?}")),
+            }),
+            "place" => {
+                let bad = || format!("place needs X,Z, not {arg:?}");
+                let v: Vec<f32> = arg
+                    .split(',')
+                    .map(|n| n.trim().parse())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| bad())?;
+                match v[..] {
+                    [x, z] => Step::Place(Vec2::new(x, z)),
+                    _ => return Err(bad()),
+                }
+            }
             "export" => Step::Export(PathBuf::from(arg)),
             "logo" => Step::Logo(PathBuf::from(arg)),
             "picture" => Step::Picture(PathBuf::from(arg)),
@@ -1651,8 +1721,74 @@ fn apply(ed: &mut Editor, step: &Step) -> Result<Vec<Effect>, String> {
             ed.scene.as_mut().ok_or("clouds3d: no scene")?.sky.clouds3d = *on;
             Vec::new()
         }
+        Step::Combine(c) => {
+            let id = ed.selected.ok_or("combine: nothing selected")?;
+            let s = ed.scene.as_ref().ok_or("combine: no scene")?;
+            if !crate::trace::csg::combinable(s, id) {
+                return Err("combine: not a part of a group that can take part".into());
+            }
+            click(ed, Target::Control(Control::Combine(*c)))
+        }
+        Step::Rock(seed) => {
+            let fx = click(ed, Target::Add(AddItem::Rock));
+            if let Some(n) = seed {
+                ed.new_rock_with(*n);
+            }
+            fx
+        }
+        Step::Tree(kind, seed) => {
+            let mut fx = click(ed, Target::Add(AddItem::Tree));
+            fx.extend(click(ed, Target::Control(Control::TreeKind(*kind))));
+            if let Some(n) = seed {
+                ed.new_tree_with(*n);
+            }
+            fx
+        }
+        Step::Lattice(on) => {
+            ed.selected_terrain().ok_or("lattice: not a terrain")?;
+            click(ed, Target::Control(Control::Lattice(*on)))
+        }
+        Step::Style(st) => {
+            ed.selected_terrain().ok_or("style: not a terrain")?;
+            let mut fx = click(ed, Target::Control(Control::TerrainStyle(*st)));
+            fx.extend(click(ed, Target::Control(Control::MakeNew)));
+            fx
+        }
+        Step::Place(xz) => {
+            let id = ed.selected.ok_or("place: nothing selected")?;
+            let s = ed.scene.as_mut().ok_or("place: no scene")?;
+            let lift = ground_under(s, *xz, id);
+            let o = s.get_mut(id).ok_or("place: nothing selected")?;
+            if o.parent.is_some() {
+                return Err("place: not a top-level thing".into());
+            }
+            o.at.pos = Vec3::new(xz.x, o.at.pos.y + lift, xz.y);
+            Vec::new()
+        }
         Step::WaitRender | Step::Orbit(_) | Step::Wait(_) => Vec::new(),
     })
+}
+
+/// The top of the highest unturned top-level terrain at world `xz` (not
+/// `except`), else 0 (the ground's height).
+fn ground_under(s: &Scene, xz: Vec2, except: u64) -> f32 {
+    s.objects
+        .iter()
+        .filter(|o| o.id != except && o.parent.is_none() && o.at.turn == Vec3::ZERO)
+        .filter_map(|o| {
+            let ObjectKind::Terrain(t) = &o.kind else {
+                return None;
+            };
+            let m = s.world_matrix(o.id);
+            let p = m.inverse().transform_point3(Vec3::new(xz.x, 0.0, xz.y));
+            if p.x.abs() > 1.0 || p.z.abs() > 1.0 {
+                return None;
+            }
+            let h = terrain::load(&t.heights)?.sample(p.x, p.z);
+            Some(m.transform_point3(Vec3::new(p.x, h, p.z)).y)
+        })
+        .reduce(f32::max)
+        .unwrap_or(0.0)
 }
 
 /// Add `n` mixed shapes with mixed presets in rows (for speed checks).
@@ -2697,6 +2833,142 @@ mod tests {
         assert!(e.scene.as_ref().unwrap().sky.clouds3d);
         apply(&mut e, &Step::Clouds3d(false)).unwrap();
         assert!(!e.scene.as_ref().unwrap().sky.clouds3d);
+    }
+
+    #[test]
+    fn demo_stage4c_steps_parse() {
+        use crate::scene::{Combine, TreeKind};
+        assert_eq!(
+            parse_demo(
+                "combine:normal; combine:cuts; combine:joins; combine:overlap; blob; rock; \
+                 rock:7; tree:leafy; tree:conifer; tree:palm:9; lattice:on; lattice:off; \
+                 place:3,-4.5; style:islands"
+            )
+            .unwrap(),
+            vec![
+                Step::Combine(Combine::Normal),
+                Step::Combine(Combine::Cuts),
+                Step::Combine(Combine::Joins),
+                Step::Combine(Combine::KeepsOverlap),
+                Step::Add(AddItem::Shape(Shape::Blob { strength: 1.0 })),
+                Step::Rock(None),
+                Step::Rock(Some(7)),
+                Step::Tree(TreeKind::Leafy, None),
+                Step::Tree(TreeKind::Conifer, None),
+                Step::Tree(TreeKind::Palm, Some(9)),
+                Step::Lattice(true),
+                Step::Lattice(false),
+                Step::Place(Vec2::new(3.0, -4.5)),
+                Step::Style(Style::Islands),
+            ]
+        );
+        for bad in [
+            "combine:",
+            "combine:minus",
+            "rock:x",
+            "tree",
+            "tree:oak",
+            "tree:palm:x",
+            "tree:palm:1:2",
+            "lattice:yes",
+            "place:1",
+            "place:1,2,3",
+            "style:moon",
+        ] {
+            assert!(parse_demo(bad).is_err(), "{bad} parsed");
+        }
+    }
+
+    #[test]
+    fn demo_stage4c_steps_drive_the_editor() {
+        use crate::scene::{Combine, RockSpec, TreeKind};
+        crate::io::assets::test_dir();
+        let (mut e, _d) = ed();
+        let sel = |e: &Editor| {
+            let s = e.scene.as_ref().unwrap();
+            s.get(e.selected.unwrap()).unwrap().clone()
+        };
+        // The sphere and a cube, grouped: [ground, group, sphere, cube].
+        apply(&mut e, &Step::Add(AddItem::Shape(Shape::Cube))).unwrap();
+        apply(&mut e, &Step::Select(1)).unwrap();
+        apply(&mut e, &Step::ShiftSelect(2)).unwrap();
+        apply(&mut e, &Step::Group).unwrap();
+        assert_eq!(sel(&e).kind, ObjectKind::Group);
+        assert!(
+            apply(&mut e, &Step::Combine(Combine::Cuts)).is_err(),
+            "a top-level group"
+        );
+        apply(&mut e, &Step::Select(3)).unwrap();
+        apply(&mut e, &Step::Combine(Combine::Cuts)).unwrap();
+        assert_eq!(sel(&e).combine, Combine::Cuts);
+        apply(&mut e, &Step::Select(2)).unwrap();
+        apply(&mut e, &Step::Combine(Combine::KeepsOverlap)).unwrap();
+        assert_eq!(sel(&e).combine, Combine::KeepsOverlap);
+        apply(&mut e, &Step::Select(0)).unwrap();
+        assert!(apply(&mut e, &Step::Combine(Combine::Joins)).is_err());
+        // A blob, rocks and trees.
+        apply(&mut e, &parse_demo("blob").unwrap()[0]).unwrap();
+        assert_eq!(
+            sel(&e).kind,
+            ObjectKind::Shape(Shape::Blob { strength: 1.0 })
+        );
+        apply(&mut e, &Step::Rock(None)).unwrap();
+        assert_eq!(sel(&e).kind, ObjectKind::Rock(RockSpec::default()));
+        apply(&mut e, &Step::Rock(Some(7))).unwrap();
+        assert!(matches!(sel(&e).kind, ObjectKind::Rock(r) if r.seed == 7));
+        apply(&mut e, &Step::Tree(TreeKind::Palm, Some(9))).unwrap();
+        let ObjectKind::Tree(t) = sel(&e).kind else {
+            panic!("not a tree")
+        };
+        assert_eq!((t.kind, t.seed), (TreeKind::Palm, 9));
+        apply(&mut e, &Step::Tree(TreeKind::Conifer, None)).unwrap();
+        let ObjectKind::Tree(t) = sel(&e).kind else {
+            panic!("not a tree")
+        };
+        assert_eq!((t.kind, t.seed), (TreeKind::Conifer, 1));
+        assert!(apply(&mut e, &Step::Lattice(true)).is_err(), "a tree");
+        // Standing on the terrain under it.
+        let tree = e.selected.unwrap();
+        let y0 = sel(&e).at.pos.y;
+        apply(&mut e, &Step::Terrain(128)).unwrap();
+        let ObjectKind::Terrain(spec) = sel(&e).kind else {
+            panic!("not a terrain")
+        };
+        assert!(apply(&mut e, &Step::Style(Style::Islands)).is_ok());
+        let ObjectKind::Terrain(isle) = sel(&e).kind else {
+            panic!("not a terrain")
+        };
+        assert_eq!(isle.style, Style::Islands);
+        assert_ne!(isle.heights, spec.heights, "made new");
+        apply(&mut e, &Step::Lattice(true)).unwrap();
+        assert!(matches!(sel(&e).kind, ObjectKind::Terrain(t) if t.symmetric));
+        apply(&mut e, &Step::Lattice(false)).unwrap();
+        assert!(matches!(sel(&e).kind, ObjectKind::Terrain(t) if !t.symmetric));
+        e.selected = Some(tree);
+        let h = |x: f32, z: f32| {
+            terrain::load(&isle.heights)
+                .unwrap()
+                .sample(x / 20.0, z / 20.0)
+                * 4.0
+        };
+        // Off the terrain: not raised. On it: raised by its height there.
+        apply(&mut e, &Step::Place(Vec2::new(30.0, 0.0))).unwrap();
+        assert_eq!(sel(&e).at.pos, Vec3::new(30.0, y0, 0.0));
+        apply(&mut e, &Step::Place(Vec2::new(2.0, 3.0))).unwrap();
+        assert!(h(2.0, 3.0) > 0.01);
+        let p = sel(&e).at.pos;
+        assert!(
+            (p - Vec3::new(2.0, y0 + h(2.0, 3.0), 3.0)).length() < 1e-4,
+            "{p}"
+        );
+        // A terrain below y = 0 lowers it.
+        let land = e.scene.as_ref().unwrap().objects.last().unwrap().id;
+        e.selected = Some(land);
+        apply(&mut e, &Step::Move(Vec3::new(0.0, -10.0, 0.0))).unwrap();
+        e.selected = Some(tree);
+        apply(&mut e, &Step::Place(Vec2::new(2.0, 3.0))).unwrap();
+        let p2 = sel(&e).at.pos;
+        assert!((p2.y - (p.y + h(2.0, 3.0) - 10.0)).abs() < 1e-4, "{p2}");
     }
 
     #[test]

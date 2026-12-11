@@ -1,11 +1,12 @@
 # Saf3D
 
 Saf3D is Safyre's 3D designer. You build a scene from simple shapes, solid
-3D text, logos, pictures, sculpted terrain and imported models, give them
-materials (chrome, glass, water, wood, picture textures, layered patterns,
-smoke and more), light it, and render it into a picture with a ray tracer:
-real mirror reflections, glass that bends light, sharp or soft shadows, and
-3D clouds. Models can be exported for other 3D apps.
+3D text, logos, pictures, sculpted terrain, rocks, trees, blobs and imported
+models, cut and join them, give them materials (chrome, glass, water, wood,
+picture textures, layered patterns, smoke and more), light it, and render
+it into a picture with a ray tracer: real mirror reflections, glass that
+bends light, sharp or soft shadows, and 3D clouds. Models can be exported
+for other 3D apps.
 It follows Safyre's drop look: black and white, with glass beads and pills.
 It never uses the network.
 
@@ -26,9 +27,10 @@ Tools are beads down the edge. Hover one to see its name and key:
 | Camera  | C   |
 | Sky     | K   |
 
-The Add pill has Sphere, Cube, Cylinder, Cone, Torus, Pyramid, Disc, Square,
-Ground, Water, Slab, Clouds, Terrain, Light, Spot light, Square light, Area light, Text,
-Logo…, Picture… and Model…. Right-click an object's bead for Duplicate,
+The Add pill has two columns: Sphere, Cube, Cylinder, Cone, Torus, Pyramid,
+Disc, Square, Blob, Rock, Tree, Ground, Water, Slab, Clouds, Terrain, Light,
+Spot light, Square light, Area light, Text, Logo…, Picture… and Model….
+Right-click an object's bead for Duplicate,
 Group (with two or more selected), Ungroup (on a group), Replicate… and
 Randomize… (all but lights), Rename, Hide/Show, Edit material (not on
 groups), Export… and Delete. The scene bead's pill has Back to gallery, New, Rename,
@@ -240,8 +242,9 @@ preview tints by Color layers' average color and doesn't show the others.
 ### Volumes and clouds
 
 The material pill's **Volume…** button opens the Volume pill, on shapes
-that can hold a volume: Sphere, Cube, Cylinder, Cone, Torus, Pyramid, Text,
-Logo, Terrain (its Flats band), Model, Slab and Clouds. Turn **Volume** on
+that can hold a volume: Sphere, Cube, Cylinder, Cone, Torus, Pyramid, Blob,
+Rock, Tree (its Bark), Text, Logo, Terrain (its Flats band), Model, Slab and
+Clouds. Turn **Volume** on
 and the object has no surface any more; it's filled with smoke or fog that
 light passes into. Its rows are:
 
@@ -279,6 +282,90 @@ ground through its depth and bends light like a real body of water. With
 Glass it's a sheet of glass, and with a volume it's a layer of fog. Like
 Ground and Water, it can't be turned. The preview draws it as a big box.
 
+### Booleans
+
+Things in a group can cut and join each other. Select one thing inside a
+group (Alt+click it in the view) and its pill has a **Combine** row:
+
+- **Normal:** it's just itself. Everything starts Normal.
+- **Joins:** it merges with the group's other joined things into one solid.
+- **Keeps overlap:** the solid keeps only the part inside it. With nothing
+  joined, the first Keeps overlap thing is where the solid starts, so two
+  overlapping glass spheres both set to Keeps overlap make a lens.
+- **Cuts:** it's carved out of the solid. A cube that Joins with three
+  spheres that Cut has three round hollows. A group with only cutters shows
+  nothing.
+
+The renderer works the solid out exactly, so cut glass still bends light,
+cut mirrors still reflect and a cut volume is still smoke. A cut face takes
+the cutter's material. Shadows follow the cut shape too.
+
+- Shapes, text, logos, models, rocks, trees, blobs, terrains (as closed
+  slabs) and slabs can take part. Disc, Square, pictures, Ground, Water and
+  Clouds can't: they have no Combine row and stay Normal.
+- Groups nest: a group inside a group that has its own cuts or joins acts
+  as one solid in the outer group's, with its own Combine row.
+- Grouping things that all share one Combine value keeps the solid's
+  shape: the new group takes that value. Ungrouping sets the freed things
+  back to Normal.
+- A click on the solid selects its group; Alt+click selects the part.
+- The preview draws the parts whole: cutters see-through red, Keeps
+  overlap parts see-through blue. Render to see the result.
+- Export writes the parts whole and separately, not the cut solid.
+
+### Blobs
+
+**Blob** in the Add pill is a soft ball, a metaball. Blobs that touch melt
+into one smooth surface, like drops of mercury. Blobs in the same group, or
+blobs that are all outside groups, melt together, up to 64 at a time (more
+than that melt in sets of 64).
+
+- **Strength** (0.1 to 2, 1 to start): a stronger blob is bigger and pulls
+  harder on its neighbors.
+- Size and Turn stretch a blob into a squashed or stretched ball.
+- A melted set uses its first blob's material all over, and it's a closed
+  shape, so glass and volumes work. In booleans it's one part, with its
+  first blob's Combine value.
+- The preview and Export use a mesh of the surface; the render uses the
+  exact surface.
+
+### Rocks and trees
+
+**Rock** in the Add pill is a boulder in the Rock material. Its pill has:
+
+- **Seed:** which rock. **New rock** picks a fresh one.
+- **Roughness** (0 to 1, 0.6 to start): how lumpy it is.
+- **Sharpness** (0 to 1, 0.4 to start): from rounded to cut into flat
+  faces.
+
+A rock is always a closed shape, so it can be glass or hold a volume.
+
+**Tree** in the Add pill is a leafy tree 6 units tall, with Wood bark and
+dark green leaves. Its pill has:
+
+- **Kind:** Leafy (round clumps of leaves), Conifer (stacked cones) or Palm
+  (a curved trunk with a crown of long fronds).
+- **Seed:** which tree. **New tree** picks a fresh one.
+- **Height**, **Trunk** (how thick it is) and **Branches** (1 to 4: how
+  many times it branches; for a conifer, its tiers, and for a palm, its
+  rings of fronds).
+- **Leaf size** and **Leaf density**.
+- **Bark** and **Leaves:** each opens the material pill for that part.
+  Bark is the tree's own material. Leaves can't hold a volume.
+
+Export writes a tree with two materials, its bark and its leaves.
+
+### Lattices
+
+The Terrain pill's **Symmetric lattice** row (Off or On, after
+Resolution) mirrors a terrain below its base into a closed, floating shape,
+like a crystal: the same heights above and below, joined at the rim, with
+no skirt and no bottom. The bands go by distance from the middle, so both
+tips get snow. A new terrain sits on the ground, so move a lattice up by
+its height to see all of it. The Islands style, whose edges are flat, makes
+a single crystal; flat parts of a terrain stay a thin flat plate. Export
+writes the closed shape.
+
 ### Models
 
 Add, then Model…, opens a 3D model:
@@ -302,10 +389,12 @@ apps; Export… on an object's bead writes just that object (or a group,
 with what shows in it, such as one imported model). Pick glTF binary
 (`.glb`, one file, the default) or OBJ (`.obj`, with its `.mtl` and any
 picture PNGs beside it). The shapes, text, logos, pictures and models go
-out with one flat colour, shine and see-through amount per material; a
-terrain goes out as its mesh with its Flats material. Ground, water, slabs,
-clouds, lights, hidden objects, patterns, picture textures, layers and
-volumes stay behind. In a `.glb`, groups stay groups.
+out with one flat color, shine and see-through amount per material; a
+terrain goes out as its mesh with its Flats material, rocks and melted
+blobs as their meshes, and trees with their bark and leaves. Booleans go
+out as their separate parts, uncut. Ground, water, slabs, clouds, lights,
+hidden objects, patterns, picture textures, layers and volumes stay
+behind. In a `.glb`, groups stay groups.
 
 ### Shortcuts
 
@@ -349,9 +438,10 @@ and sharpens as it goes.
 - Stage 4a: groups, multi-select, Replicate, Randomize and Align; spot,
   square and area lights with gels; render effects; time of day, moon,
   stars, rainbow and sun glow; OBJ and glTF model import.
-- Stage 4b (this one): picture textures, layered materials, volumes (smoke
-  and fog), cloud layers, 3D sky clouds and slabs.
-- Stage 4c: the rest.
+- Stage 4b: picture textures, layered materials, volumes (smoke and fog),
+  cloud layers, 3D sky clouds and slabs.
+- Stage 4c (this one): booleans, blobs, rocks, trees and symmetric
+  lattices.
 
 ## Known limits
 
@@ -374,5 +464,29 @@ and sharpens as it goes.
 - Volumes and clouds more than 1000 units from the camera aren't drawn.
 - Where volumes overlap, each one's smoke is added on top of the other's
   in turn, rather than mixed into one.
+- In a boolean, putting parts with different Combine values into a
+  sub-group, or taking a boolean sub-group apart, can change the solid's
+  shape.
+- A boolean solid that is a volume (fog or smoke) takes its volume from its
+  first part; the other parts' volumes are ignored.
+- Patterns on a blob are laid out in its group's space (or the scene's),
+  so they don't move or turn with that one blob.
+- The preview shows cutters and Keeps overlap parts as tints, not as cut
+  shapes. Render to see the cut.
+- Renders are saved as PNG only; the JPEG option in Saf3D's design isn't
+  built.
+
+## Scope
+
+Stage 4c completes the goals list in Saf3D's design, apart from saving
+renders as JPEG (see Known limits). These are out of scope on purpose:
+
+- animation of any kind;
+- opening Bryce scene files or importing its materials;
+- FBX import or export (OBJ and glTF cover the same uses);
+- physically based path tracing as the main renderer (Saf3D keeps the
+  classic ray-traced look);
+- mesh sculpting, or other Blender-style modeling (polygon editing, UV
+  unwrapping, rigging, physics). Terrains are the only sculpted surfaces.
 
 MIT licensed.
