@@ -76,6 +76,11 @@ fn frame(pass: u32, passes: u32, done: bool) -> Frame {
         rgba: vec![200; 32 * 18 * 4],
         pass,
         passes,
+        progress: if done {
+            1.0
+        } else {
+            pass as f32 / passes as f32
+        },
         done,
     }
 }

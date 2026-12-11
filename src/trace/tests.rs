@@ -570,6 +570,15 @@ fn frames_progress_and_last_is_done() {
     assert!(frames[n - 1].done && last.done);
     assert!(frames[n - 1].rgba == last.rgba);
     assert!(last.rgba.chunks(4).all(|p| p[3] == 255));
+    // Progress by work done: rising, below 1 until the last frame, and the
+    // cheap coarse passes are a small part of a Good render.
+    let prog: Vec<f32> = frames.iter().map(|f| f.progress).collect();
+    assert!(prog.windows(2).all(|p| p[0] <= p[1]), "{prog:?}");
+    assert!(frames[..n - 1].iter().all(|f| f.progress < 1.0), "{prog:?}");
+    assert!(frames[0].progress > 0.0);
+    assert_eq!(last.progress, 1.0);
+    let coarse = frames.iter().find(|f| f.pass == 4).unwrap().progress;
+    assert!(coarse < 0.5, "{prog:?}");
 
     // Pass 1 is ⅛ resolution: each 8×8 block is one colour.
     let f1 = &frames[0];

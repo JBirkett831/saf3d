@@ -33,12 +33,13 @@ impl RenderState {
         true
     }
 
-    /// 0.0 to 1.0: how far the latest frame's passes have got.
+    /// 0.0 to 1.0: how much of the render's work is done; 1.0 only once
+    /// the last frame is in.
     pub fn progress(&self) -> f32 {
         match &self.latest {
             None => 0.0,
             Some(f) if f.done => 1.0,
-            Some(f) => (f.pass as f32 / f.passes.max(1) as f32).min(1.0),
+            Some(f) => f.progress.clamp(0.0, 0.99),
         }
     }
 }
@@ -170,6 +171,7 @@ mod tests {
             rgba: vec![0; 4],
             pass: 1,
             passes: 1,
+            progress: if done { 1.0 } else { 0.5 },
             done,
         };
         let mut state = RenderState::default();
@@ -180,6 +182,55 @@ mod tests {
         state.generation = 3;
         assert!(!state.accept(2, f(true)));
         assert_eq!(state.frames, 2, "a refused frame doesn't");
+    }
+
+    #[test]
+    fn progress_rises_through_final_pass() {
+        // One thread: the final pass goes one tile row per band (4 bands
+        // here), each slow enough in a test build to send its frame.
+        let mut scene = big();
+        scene.render_size = (256, 128);
+        let mut frames = Vec::new();
+        let one = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        one.install(|| {
+            let stop = AtomicBool::new(false);
+            trace::render(&scene, scene.render_size, scene.quality, &stop, |f| {
+                frames.push(f.clone())
+            })
+        });
+        let mut state = RenderState::default();
+        let (mut seen, mut mid_final) = (Vec::new(), 0);
+        for f in frames {
+            let (done, last_pass) = (f.done, f.pass == f.passes);
+            assert!(state.accept(1, f));
+            let p = state.progress();
+            if !done {
+                assert!(p < 1.0, "{p} before done");
+                if last_pass {
+                    mid_final += 1;
+                }
+            }
+            seen.push(p);
+        }
+        assert!(mid_final > 0, "no frame mid final pass: {seen:?}");
+        assert!(seen.windows(2).all(|p| p[0] <= p[1]), "{seen:?}");
+        assert_eq!(seen.last(), Some(&1.0));
+        // Even a frame claiming all the work, not yet done, is below 1.
+        let mut state = RenderState::default();
+        let f = Frame {
+            w: 1,
+            h: 1,
+            rgba: vec![0; 4],
+            pass: 5,
+            passes: 5,
+            progress: 1.0,
+            done: false,
+        };
+        assert!(state.accept(1, f));
+        assert!(state.progress() < 1.0);
     }
 
     #[test]

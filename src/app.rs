@@ -778,6 +778,7 @@ mod tests {
             rgba: vec![200; 4 * 2 * 4],
             pass: 1,
             passes: 1,
+            progress: if done { 1.0 } else { 0.5 },
             done,
         }
     }

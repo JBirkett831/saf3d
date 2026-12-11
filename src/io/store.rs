@@ -300,6 +300,7 @@ mod tests {
             rgba: vec![200; (w * h * 4) as usize],
             pass: 1,
             passes: 1,
+            progress: 1.0,
             done: true,
         }
     }

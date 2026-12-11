@@ -138,6 +138,7 @@ fn frame(done: bool) -> Frame {
         rgba: vec![9; 64],
         pass: 1,
         passes: 4,
+        progress: if done { 1.0 } else { 0.25 },
         done,
     }
 }

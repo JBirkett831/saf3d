@@ -165,6 +165,9 @@ pub struct Frame {
     /// 1-based pass that produced this frame.
     pub pass: u32,
     pub passes: u32,
+    /// Share of the whole render's work done when this frame went out
+    /// (by samples traced); 1.0 only on the last frame.
+    pub progress: f32,
     pub done: bool,
 }
 
@@ -251,8 +254,15 @@ pub fn render(
         rgba: vec![255; (w * h * 4) as usize],
         pass: 0,
         passes,
+        progress: 0.0,
         done: false,
     };
+    // Work by samples per pixel: a pass of `b`×`b` blocks costs 1/b², the
+    // final pass `samples`.
+    let blocks = [8u32, 4, 2, 1];
+    let total = blocks.iter().map(|b| 1.0 / (b * b) as f32).sum::<f32>()
+        + if samples > 1 { samples as f32 } else { 0.0 };
+    let mut work = 0.0;
     let mut tiles = Vec::new();
     for y in (0..h).step_by(TILE as usize) {
         for x in (0..w).step_by(TILE as usize) {
@@ -264,11 +274,13 @@ pub fn render(
             });
         }
     }
-    for (pass, block) in [(1, 8), (2, 4), (3, 2), (4, 1)] {
+    for (pass, block) in (1..).zip(blocks) {
         let data = run_tiles(&tracer, &tiles, block, 1, size, stop)?;
         blit(&mut frame, &tiles, &data);
+        work += 1.0 / (block * block) as f32;
         frame.pass = pass;
         frame.done = pass == passes;
+        frame.progress = if frame.done { 1.0 } else { work / total };
         on_frame(&frame);
     }
     if samples > 1 {
@@ -281,9 +293,12 @@ pub fn render(
         for (i, band) in bands.iter().enumerate() {
             let data = run_tiles(&tracer, band, 1, samples, size, stop)?;
             blit(&mut frame, band, &data);
+            let px: u32 = band.iter().map(|t| t.w * t.h).sum();
+            work += samples as f32 * px as f32 / (w * h) as f32;
             let end = i + 1 == bands.len();
             if end || last.elapsed() >= FRAME_EVERY {
                 frame.done = end;
+                frame.progress = if end { 1.0 } else { (work / total).min(0.999) };
                 on_frame(&frame);
                 last = Instant::now();
             }
@@ -380,7 +395,10 @@ pub fn reference_scene() -> Scene {
         at(Vec3::new(0.0, 0.05, -6.0), Vec3::ZERO, Vec3::ONE),
         p("Water"),
     );
-    s.sky.haze = 0.3;
+    // A little lower and tipped up, so the clouds show above the horizon.
+    s.camera =
+        crate::scene::Camera::look_at(Vec3::new(0.0, 1.6, 7.5), Vec3::new(0.0, 2.0, 0.0), 46.0);
+    s.sky.haze = 0.2;
     s.sky.cloud_cover = 0.4;
     s
 }

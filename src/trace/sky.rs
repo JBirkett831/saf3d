@@ -89,7 +89,10 @@ impl SkyShade {
             let scale = 40.0 * s.cloud_scale.max(1e-3);
             let p = Vec3::new((o.x + d.x * t) / scale, 0.37, (o.z + d.z * t) / scale);
             let density = 0.5 + 0.5 * fbm(p, 5);
-            let a = smoothstep(1.0 - s.cloud_cover, 1.25 - s.cloud_cover, density);
+            // The density sits near 0.5 (about 0.38 to 0.64 for 90 % of the
+            // sky), so this edge leaves about `cloud_cover` of it clouded.
+            let edge = 0.5 + 0.3 * (0.5 - s.cloud_cover);
+            let a = smoothstep(edge - 0.05, edge + 0.05, density);
             let h = s.cloud_height.abs().max(1.0);
             let fade = 1.0 - smoothstep(10.0 * h, 40.0 * h, t);
             let a = a * fade * 0.95;
@@ -306,6 +309,44 @@ mod tests {
                 .count()
         };
         assert!(n(&some) < n(&over));
+    }
+
+    /// Cover is about the share of the sky that is visibly cloudy.
+    #[test]
+    fn cover_is_share_of_sky_clouded() {
+        // A darker sky, sun up: clouds show as clearly lighter.
+        let base = Sky {
+            horizon: [0.3, 0.4, 0.5],
+            top: [0.3, 0.4, 0.5],
+            sun_elevation: 35.0,
+            ..flat()
+        };
+        let clear = SkyShade::new(&base);
+        let share = |cover: f32| {
+            let sh = SkyShade::new(&Sky {
+                cloud_cover: cover,
+                ..base.clone()
+            });
+            let o = Vec3::new(0.0, 1.0, 0.0);
+            let (mut cloudy, mut all) = (0, 0);
+            // Points on the layer (y = 60) near enough not to fade.
+            for i in -40..=40 {
+                for j in -40..=40 {
+                    let p = Vec3::new(i as f32 * 7.3, 60.0, j as f32 * 6.9);
+                    let d = (p - o).normalize();
+                    let (c, b) = (sh.background(o, d), clear.background(o, d));
+                    all += 1;
+                    if c[0] - b[0] > 0.2 {
+                        cloudy += 1;
+                    }
+                }
+            }
+            cloudy as f32 / all as f32
+        };
+        let (s10, s40, s80) = (share(0.1), share(0.4), share(0.8));
+        assert!((0.02..0.2).contains(&s10), "cover 0.1: {s10}");
+        assert!((0.25..0.6).contains(&s40), "cover 0.4: {s40}");
+        assert!(s80 > 0.65, "cover 0.8: {s80}");
     }
 
     #[test]
