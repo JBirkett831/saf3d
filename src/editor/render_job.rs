@@ -75,10 +75,6 @@ impl RenderThread {
         self.stop.store(true, Ordering::Relaxed);
     }
 
-    pub fn is_finished(&self) -> bool {
-        self.handle.as_ref().is_none_or(|h| h.is_finished())
-    }
-
     /// Waits for the thread to end.
     pub fn join(mut self) {
         if let Some(h) = self.handle.take() {
@@ -187,7 +183,7 @@ mod tests {
     #[test]
     fn progress_rises_through_final_pass() {
         // One thread: the final pass goes one tile row per band (4 bands
-        // here), each slow enough in a test build to send its frame.
+        // here), and with no wait between frames each band sends one.
         let mut scene = big();
         scene.render_size = (256, 128);
         let mut frames = Vec::new();
@@ -197,9 +193,14 @@ mod tests {
             .unwrap();
         one.install(|| {
             let stop = AtomicBool::new(false);
-            trace::render(&scene, scene.render_size, scene.quality, &stop, |f| {
-                frames.push(f.clone())
-            })
+            trace::render_every(
+                &scene,
+                scene.render_size,
+                scene.quality,
+                &stop,
+                std::time::Duration::ZERO,
+                |f| frames.push(f.clone()),
+            )
         });
         let mut state = RenderState::default();
         let (mut seen, mut mid_final) = (Vec::new(), 0);
@@ -215,7 +216,7 @@ mod tests {
             }
             seen.push(p);
         }
-        assert!(mid_final > 0, "no frame mid final pass: {seen:?}");
+        assert_eq!(mid_final, 3, "a frame per band but the last: {seen:?}");
         assert!(seen.windows(2).all(|p| p[0] <= p[1]), "{seen:?}");
         assert_eq!(seen.last(), Some(&1.0));
         // Even a frame claiming all the work, not yet done, is below 1.

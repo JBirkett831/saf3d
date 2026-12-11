@@ -238,6 +238,19 @@ pub fn render(
     size: (u32, u32),
     quality: Quality,
     stop: &AtomicBool,
+    on_frame: impl FnMut(&Frame),
+) -> Option<Frame> {
+    render_every(scene, size, quality, stop, FRAME_EVERY, on_frame)
+}
+
+/// [`render`], with final-pass frames at most every `every` (tests pass
+/// zero: a frame per band, however fast the machine).
+pub(crate) fn render_every(
+    scene: &Scene,
+    size: (u32, u32),
+    quality: Quality,
+    stop: &AtomicBool,
+    every: Duration,
     mut on_frame: impl FnMut(&Frame),
 ) -> Option<Frame> {
     let (w, h) = (size.0.max(1), size.1.max(1));
@@ -296,7 +309,7 @@ pub fn render(
             let px: u32 = band.iter().map(|t| t.w * t.h).sum();
             work += samples as f32 * px as f32 / (w * h) as f32;
             let end = i + 1 == bands.len();
-            if end || last.elapsed() >= FRAME_EVERY {
+            if end || last.elapsed() >= every {
                 frame.done = end;
                 frame.progress = if end { 1.0 } else { (work / total).min(0.999) };
                 on_frame(&frame);
