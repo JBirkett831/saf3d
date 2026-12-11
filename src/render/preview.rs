@@ -156,7 +156,7 @@ fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
 
 /// A picture's quad: `half` its half-size, facing +z, with the tracer's
 /// texture coordinates (u across, v down).
-fn picture_quad(half: Vec2) -> Mesh {
+pub(crate) fn picture_quad(half: Vec2) -> Mesh {
     let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
     Mesh {
         pos: corners

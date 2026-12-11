@@ -1,0 +1,483 @@
+//! Model export: Wavefront OBJ (with MTL and picture PNGs) and binary glTF.
+
+use std::fmt::Write as _;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use glam::{Mat3, Mat4, Vec3};
+use serde_json::{Value, json};
+
+use crate::geom::{Geom, geom_of};
+use crate::io::png::write_atomic;
+use crate::mesh::{Mesh, mesh_for};
+use crate::render::preview::picture_quad;
+use crate::scene::{Material, Object, ObjectKind, Scene, Shape};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Obj,
+    Glb,
+}
+
+/// The format and final path for a picked `path`: the extension wins; with
+/// none, the picker's `filter` decides; the default is `.glb`.
+pub fn format_for(path: &Path, filter: Option<&str>) -> (Format, PathBuf) {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(e) if e.eq_ignore_ascii_case("obj") => (Format::Obj, path.to_path_buf()),
+        Some(_) => (Format::Glb, path.to_path_buf()),
+        None => {
+            if filter.is_some_and(|f| f.to_ascii_lowercase().contains("*.obj")) {
+                (Format::Obj, path.with_extension("obj"))
+            } else {
+                (Format::Glb, path.with_extension("glb"))
+            }
+        }
+    }
+}
+
+/// One object ready to write: object-space mesh, its world matrix and
+/// material, and the picture's PNG if it has one.
+struct Item<'a> {
+    obj: &'a Object,
+    mesh: Mesh,
+    png: Option<Vec<u8>>,
+}
+
+fn items(scene: &Scene, only: Option<u64>) -> Vec<Item<'_>> {
+    let mut v = Vec::new();
+    for obj in &scene.objects {
+        if only.is_some_and(|id| id != obj.id) || (only.is_none() && !obj.visible) {
+            continue;
+        }
+        if matches!(
+            obj.kind,
+            ObjectKind::Light(_) | ObjectKind::Shape(Shape::Ground | Shape::Water)
+        ) {
+            continue;
+        }
+        let Some(g) = geom_of(&obj.kind) else {
+            continue;
+        };
+        let (mesh, png) = match g {
+            Geom::Prim(s) => (mesh_for(&s), None),
+            Geom::Mesh(m) => (m.mesh.clone(), None),
+            Geom::Picture(p) => (picture_quad(p.half), Some(p.pic.encode_png())),
+        };
+        v.push(Item { obj, mesh, png });
+    }
+    v
+}
+
+fn clean(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() { "object".into() } else { s }
+}
+
+/// Writes the scene (or just object `only`) to `path` as `f`; returns
+/// every file written.
+pub fn export(
+    scene: &Scene,
+    only: Option<u64>,
+    path: &Path,
+    f: Format,
+) -> io::Result<Vec<PathBuf>> {
+    let items = items(scene, only);
+    if items.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "there's nothing to export",
+        ));
+    }
+    match f {
+        Format::Obj => write_obj(&items, path),
+        Format::Glb => {
+            write_atomic(path, &glb(&items))?;
+            Ok(vec![path.to_path_buf()])
+        }
+    }
+}
+
+fn write_obj(items: &[Item], path: &Path) -> io::Result<Vec<PathBuf>> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model")
+        .to_string();
+    let mtl_path = path.with_extension("mtl");
+    let mtl_name = mtl_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let mut obj = format!("# Saf3D\nmtllib {mtl_name}\n");
+    let mut mtl = String::new();
+    let mut files = Vec::new();
+    let (mut vo, mut to, mut no) = (1usize, 1usize, 1usize);
+    let mut pics = 0;
+    for it in items {
+        let m = it.obj.at.matrix();
+        let nm = Mat3::from_mat4(m).inverse().transpose();
+        let flip = m.determinant() < 0.0;
+        let id = it.obj.id;
+        let _ = writeln!(obj, "o {}\nusemtl m{id}", clean(&it.obj.name));
+        for p in &it.mesh.pos {
+            let w = m.transform_point3(*p);
+            let _ = writeln!(obj, "v {} {} {}", w.x, w.y, w.z);
+        }
+        let uv = it.mesh.uv.len() == it.mesh.pos.len();
+        if uv {
+            for t in &it.mesh.uv {
+                let _ = writeln!(obj, "vt {} {}", t[0], 1.0 - t[1]);
+            }
+        }
+        for n in &it.mesh.normal {
+            let w = (nm * *n).normalize_or_zero();
+            let _ = writeln!(obj, "vn {} {} {}", w.x, w.y, w.z);
+        }
+        for t in &it.mesh.tri {
+            let t = if flip { [t[0], t[2], t[1]] } else { *t };
+            let c = |i: u32| {
+                let i = i as usize;
+                if uv {
+                    format!("{}/{}/{}", vo + i, to + i, no + i)
+                } else {
+                    format!("{}//{}", vo + i, no + i)
+                }
+            };
+            let _ = writeln!(obj, "f {} {} {}", c(t[0]), c(t[1]), c(t[2]));
+        }
+        vo += it.mesh.pos.len();
+        no += it.mesh.normal.len();
+        if uv {
+            to += it.mesh.uv.len();
+        }
+        let mat = &it.obj.material;
+        let _ = writeln!(mtl, "newmtl m{id}");
+        let k = if it.png.is_some() {
+            [1.0; 3]
+        } else {
+            mat.colour
+        };
+        let _ = writeln!(mtl, "Kd {} {} {}", k[0], k[1], k[2]);
+        let _ = writeln!(mtl, "Ks {0} {0} {0}", mat.gloss);
+        let _ = writeln!(mtl, "d {}", 1.0 - mat.clear);
+        if let Some(png) = &it.png {
+            pics += 1;
+            let name = format!("{stem}-{pics}.png");
+            let p = path.with_file_name(&name);
+            write_atomic(&p, png)?;
+            files.push(p);
+            let _ = writeln!(mtl, "map_Kd {name}\nmap_d {name}");
+        }
+        mtl.push('\n');
+    }
+    write_atomic(path, obj.as_bytes())?;
+    write_atomic(&mtl_path, mtl.as_bytes())?;
+    files.insert(0, path.to_path_buf());
+    files.insert(1, mtl_path);
+    Ok(files)
+}
+
+/// Appends `data` to `bin` (4-aligned) and returns its bufferView index.
+fn view(bin: &mut Vec<u8>, views: &mut Vec<Value>, data: &[u8], target: Option<u32>) -> usize {
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let mut v = json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": data.len()});
+    if let Some(t) = target {
+        v["target"] = json!(t);
+    }
+    bin.extend_from_slice(data);
+    views.push(v);
+    views.len() - 1
+}
+
+fn f32s(it: impl Iterator<Item = f32>) -> Vec<u8> {
+    it.flat_map(f32::to_le_bytes).collect()
+}
+
+fn pbr(mat: &Material, picture: bool) -> Value {
+    let c = mat.colour;
+    let alpha = 1.0 - mat.clear;
+    let mut pb = json!({
+        "baseColorFactor": [c[0], c[1], c[2], alpha],
+        "metallicFactor": if mat.metal { 1.0 } else { 0.0 },
+        "roughnessFactor": 1.0 - mat.gloss,
+    });
+    if picture {
+        pb["baseColorFactor"] = json!([1.0, 1.0, 1.0, alpha]);
+    }
+    json!({"pbrMetallicRoughness": pb})
+}
+
+fn glb(items: &[Item]) -> Vec<u8> {
+    let mut bin = Vec::new();
+    let (mut views, mut accs) = (Vec::new(), Vec::new());
+    let (mut meshes, mut nodes, mut mats) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut images, mut textures) = (Vec::new(), Vec::new());
+    for (i, it) in items.iter().enumerate() {
+        let mesh = &it.mesh;
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for p in &mesh.pos {
+            lo = lo.min(*p);
+            hi = hi.max(*p);
+        }
+        let mut attrs = serde_json::Map::new();
+        let mut acc = |bin: &mut Vec<u8>,
+                       views: &mut Vec<Value>,
+                       data: Vec<u8>,
+                       target: u32,
+                       mut a: Value| {
+            let bv = view(bin, views, &data, Some(target));
+            a["bufferView"] = json!(bv);
+            accs.push(a);
+            accs.len() - 1
+        };
+        let n = mesh.pos.len();
+        let a = acc(
+            &mut bin,
+            &mut views,
+            f32s(mesh.pos.iter().flat_map(|p| p.to_array())),
+            34962,
+            json!({"componentType": 5126, "count": n, "type": "VEC3",
+                   "min": lo.to_array(), "max": hi.to_array()}),
+        );
+        attrs.insert("POSITION".into(), json!(a));
+        if mesh.normal.len() == n {
+            let a = acc(
+                &mut bin,
+                &mut views,
+                f32s(mesh.normal.iter().flat_map(|p| p.to_array())),
+                34962,
+                json!({"componentType": 5126, "count": n, "type": "VEC3"}),
+            );
+            attrs.insert("NORMAL".into(), json!(a));
+        }
+        if it.png.is_some() && mesh.uv.len() == n {
+            let a = acc(
+                &mut bin,
+                &mut views,
+                f32s(mesh.uv.iter().flat_map(|t| *t)),
+                34962,
+                json!({"componentType": 5126, "count": n, "type": "VEC2"}),
+            );
+            attrs.insert("TEXCOORD_0".into(), json!(a));
+        }
+        let idx: Vec<u8> = mesh
+            .tri
+            .iter()
+            .flatten()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let ia = acc(
+            &mut bin,
+            &mut views,
+            idx,
+            34963,
+            json!({"componentType": 5125, "count": mesh.tri.len() * 3, "type": "SCALAR"}),
+        );
+        let mut m = pbr(&it.obj.material, it.png.is_some());
+        m["name"] = json!(format!("m{}", it.obj.id));
+        let mut pb = m["pbrMetallicRoughness"].clone();
+        if let Some(png) = &it.png {
+            let bv = view(&mut bin, &mut views, png, None);
+            images.push(json!({"bufferView": bv, "mimeType": "image/png"}));
+            textures.push(json!({"source": images.len() - 1, "sampler": 0}));
+            pb["baseColorTexture"] = json!({"index": textures.len() - 1});
+            m["alphaMode"] = json!("MASK");
+            m["alphaCutoff"] = json!(0.5);
+            m["doubleSided"] = json!(true);
+        } else {
+            if it.obj.material.clear > 0.0 {
+                m["alphaMode"] = json!("BLEND");
+            }
+            if matches!(it.obj.kind, ObjectKind::Shape(Shape::Disc | Shape::Square)) {
+                m["doubleSided"] = json!(true);
+            }
+        }
+        m["pbrMetallicRoughness"] = pb;
+        mats.push(m);
+        meshes.push(json!({"name": clean(&it.obj.name), "primitives": [
+            {"attributes": attrs, "indices": ia, "material": i, "mode": 4}]}));
+        let mat: Mat4 = it.obj.at.matrix();
+        nodes.push(json!({"name": clean(&it.obj.name), "mesh": i,
+                          "matrix": mat.to_cols_array()}));
+    }
+    let mut root = json!({
+        "asset": {"version": "2.0", "generator": "Saf3D"},
+        "scene": 0,
+        "scenes": [{"nodes": (0..nodes.len()).collect::<Vec<_>>()}],
+        "nodes": nodes, "meshes": meshes, "materials": mats,
+        "accessors": accs, "bufferViews": views,
+        "buffers": [{"byteLength": bin.len()}],
+    });
+    if !images.is_empty() {
+        root["images"] = json!(images);
+        root["textures"] = json!(textures);
+        root["samplers"] = json!([{"magFilter": 9729, "minFilter": 9987,
+                                   "wrapS": 33071, "wrapT": 33071}]);
+    }
+    let mut j = serde_json::to_vec(&root).expect("json");
+    while !j.len().is_multiple_of(4) {
+        j.push(b' ');
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let total = 12 + 8 + j.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(j.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&j);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::assets;
+    use crate::scene::{PictureSpec, TextSpec, Transform, new_scene};
+
+    /// Ground + Chrome sphere + Text + Picture; returns the ids of the
+    /// sphere and the picture too.
+    fn scene() -> (Scene, u64, u64) {
+        assets::test_dir();
+        let mut s = new_scene();
+        let sphere = s.objects[1].id;
+        let at = Transform {
+            pos: Vec3::new(2.0, 1.0, 0.0),
+            turn: Vec3::new(0.0, 30.0, 0.0),
+            size: Vec3::new(1.0, 2.0, 1.0),
+        };
+        s.add(
+            ObjectKind::Text(TextSpec::default()),
+            at,
+            Material::default(),
+        );
+        let png = crate::io::png::encode_png(4, 2, &[200u8; 32]);
+        let asset = assets::put(&png, "png").unwrap();
+        let pic = s.add(
+            ObjectKind::Picture(PictureSpec { asset, aspect: 2.0 }),
+            Transform::default(),
+            Material {
+                clear: 0.25,
+                ..Material::default()
+            },
+        );
+        (s, sphere, pic)
+    }
+
+    #[test]
+    fn glb_is_valid_gltf() {
+        let (s, sphere, pic) = scene();
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.glb");
+        export(&s, None, &p, Format::Glb).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        let g = gltf::Gltf::from_slice(&bytes).unwrap();
+        assert_eq!(g.nodes().count(), 3);
+        for m in g.meshes() {
+            for pr in m.primitives() {
+                let a = pr.get(&gltf::Semantic::Positions).unwrap();
+                assert!(a.min().is_some() && a.max().is_some());
+            }
+        }
+        let by = |name: String| g.materials().find(|m| m.name() == Some(&name)).unwrap();
+        let pm = by(format!("m{pic}"));
+        assert_eq!(pm.alpha_mode(), gltf::material::AlphaMode::Mask);
+        assert!(pm.pbr_metallic_roughness().base_color_texture().is_some());
+        assert_eq!(
+            by(format!("m{sphere}"))
+                .pbr_metallic_roughness()
+                .metallic_factor(),
+            1.0
+        );
+    }
+
+    #[test]
+    fn obj_indices_in_range() {
+        let (s, _, _) = scene();
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.obj");
+        let files = export(&s, None, &p, Format::Obj).unwrap();
+        let txt = std::fs::read_to_string(&p).unwrap();
+        let count = |k: &str| txt.lines().filter(|l| l.starts_with(k)).count();
+        assert_eq!(count("o "), 3);
+        let (nv, nt, nn) = (count("v "), count("vt "), count("vn "));
+        for l in txt.lines().filter(|l| l.starts_with("f ")) {
+            for c in l[2..].split(' ') {
+                let mut it = c.split('/');
+                let v: usize = it.next().unwrap().parse().unwrap();
+                let t = it.next().unwrap();
+                let n: usize = it.next().unwrap().parse().unwrap();
+                assert!(v >= 1 && v <= nv && n >= 1 && n <= nn);
+                if !t.is_empty() {
+                    assert!(t.parse::<usize>().unwrap() <= nt);
+                }
+            }
+        }
+        let mtl = std::fs::read_to_string(p.with_extension("mtl")).unwrap();
+        for l in txt.lines().filter(|l| l.starts_with("usemtl ")) {
+            assert!(mtl.contains(&format!("newmtl {}\n", &l[7..])));
+        }
+        assert!(mtl.contains("d 0.75"));
+        let png = d.path().join("a-1.png");
+        assert!(png.exists() && files.contains(&png));
+        assert!(mtl.contains("map_Kd a-1.png"));
+    }
+
+    #[test]
+    fn only_one_object() {
+        let (s, sphere, _) = scene();
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.obj");
+        export(&s, Some(sphere), &p, Format::Obj).unwrap();
+        let txt = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(txt.lines().filter(|l| l.starts_with("o ")).count(), 1);
+    }
+
+    #[test]
+    fn format_by_extension() {
+        let f = |p: &str, fl| format_for(Path::new(p), fl);
+        assert_eq!(f("a.obj", None), (Format::Obj, "a.obj".into()));
+        for e in ["a.glb", "a.gltf", "a.xyz"] {
+            assert_eq!(f(e, None), (Format::Glb, e.into()));
+        }
+        assert_eq!(f("a", Some("OBJ (*.obj)")), (Format::Obj, "a.obj".into()));
+        assert_eq!(f("a", None), (Format::Glb, "a.glb".into()));
+    }
+
+    #[test]
+    fn hidden_lights_planes_left_out() {
+        let (mut s, sphere, pic) = scene();
+        s.objects.iter_mut().find(|o| o.id == pic).unwrap().visible = false;
+        s.add(
+            ObjectKind::Shape(Shape::Water),
+            Transform::default(),
+            Material::default(),
+        );
+        s.add(
+            ObjectKind::Light(crate::scene::PointLight {
+                colour: [1.0; 3],
+                strength: 1.0,
+                range: 5.0,
+            }),
+            Transform::default(),
+            Material::default(),
+        );
+        let ids: Vec<u64> = items(&s, None).iter().map(|i| i.obj.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&sphere) && !ids.contains(&pic));
+    }
+}

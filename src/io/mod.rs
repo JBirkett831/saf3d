@@ -2,6 +2,7 @@
 //! saver, PNG files, and the system's file picker.
 
 pub mod assets;
+pub mod export;
 pub mod png;
 pub mod portal;
 pub mod saver;
