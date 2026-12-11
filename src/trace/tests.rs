@@ -641,10 +641,25 @@ fn material_ball_nonuniform() {
 fn reference_1080p_under_30s() {
     let s = reference_scene();
     let start = Instant::now();
-    let f = quick(&s, (1920, 1080), Quality::Good);
+    let mut first = None;
+    let f = render(
+        &s,
+        (1920, 1080),
+        Quality::Good,
+        &AtomicBool::new(false),
+        |_| {
+            first.get_or_insert_with(|| start.elapsed());
+        },
+    )
+    .expect("not stopped");
     let took = start.elapsed();
-    eprintln!("reference 1920x1080 Good: {took:?}");
+    let first = first.expect("a frame arrived");
+    eprintln!("reference 1920x1080 Good: first frame {first:?}, total {took:?}");
     assert!(f.done);
+    assert!(
+        first <= Duration::from_secs(1),
+        "first frame took {first:?}"
+    );
     assert!(took < Duration::from_secs(30), "took {took:?}");
 }
 
