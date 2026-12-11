@@ -118,7 +118,9 @@ solid.
   its move arrows) moves them all together; the turn and size handles act
   on the leading one only.
 - **Group and Ungroup:** Group (Ctrl+G) puts the selection in a new group,
-  and Ungroup (Ctrl+Shift+G) takes a group apart. Nothing moves in the
+  and Ungroup (Ctrl+Shift+G) takes a group apart. Dragging one object's
+  bead onto another's groups those two, as Group would; let go anywhere
+  else and nothing happens. Nothing moves in the
   world either way. A group shows as one bead with a group icon. Moving,
   turning or sizing it moves its things with it. Groups can hold groups:
   grouping things that are all in one group (two parts of a model, say)
@@ -324,8 +326,8 @@ than that melt in sets of 64).
   harder on its neighbors.
 - Size and Turn stretch a blob into a squashed or stretched ball.
 - A melted set uses its first blob's material all over, and it's a closed
-  shape, so glass and volumes work. In booleans it's one part, with its
-  first blob's Combine value.
+  shape, so glass and volumes work. In booleans it's one part: setting
+  Combine on any of its blobs sets it for all of them.
 - The preview and Export use a mesh of the surface; the render uses the
   exact surface.
 
@@ -357,7 +359,7 @@ Export writes a tree with two materials, its bark and its leaves.
 
 ### Lattices
 
-The Terrain pill's **Symmetric lattice** row (Off or On, after
+The Terrain pill's **Symmetric lattice** switch (lit when on, after
 Resolution) mirrors a terrain below its base into a closed, floating shape,
 like a crystal: the same heights above and below, joined at the rim, with
 no skirt and no bottom. The bands go by distance from the middle, so both
@@ -428,6 +430,9 @@ pixel), Good (4, default) or Best (16). The same scene, size and quality
 always give the same picture. A first rough picture appears within a second
 and sharpens as it goes.
 
+Save PNG… can also save a JPEG: pick the JPEG filter or end the name in
+.jpg (quality 92).
+
 ## Stages
 
 - Stage 1: first pictures. Shapes, materials, sky, camera, rendering, PNG
@@ -473,13 +478,11 @@ and sharpens as it goes.
   so they don't move or turn with that one blob.
 - The preview shows cutters and Keeps overlap parts as tints, not as cut
   shapes. Render to see the cut.
-- Renders are saved as PNG only; the JPEG option in Saf3D's design isn't
-  built.
 
 ## Scope
 
-Stage 4c completes the goals list in Saf3D's design, apart from saving
-renders as JPEG (see Known limits). These are out of scope on purpose:
+Stage 4c completes the goals list in Saf3D's design. These are out of
+scope on purpose:
 
 - animation of any kind;
 - opening Bryce scene files or importing its materials;

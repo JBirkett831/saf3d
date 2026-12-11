@@ -988,6 +988,12 @@ enum Gesture {
     },
     /// Sculpting a terrain (the scene is unchanged until it ends).
     Stroke(TerrainStroke),
+    /// An object bead held: let go on another object bead, the two are
+    /// grouped; anywhere else, nothing.
+    Bead {
+        id: u64,
+        from: (f32, f32),
+    },
 }
 
 impl Editor {
@@ -2195,11 +2201,27 @@ impl Editor {
             }
             Control::Combine(c) => {
                 if let Some(id) = self.selected
-                    && self.scene.as_ref().is_some_and(|s| csg::combinable(s, id))
+                    && let Some(s) = self.scene.as_ref()
+                    && csg::combinable(s, id)
                 {
+                    // A fused set of blobs is one member, with its first
+                    // blob's Combine (R79): any blob sets it for all.
+                    let lay = s.layout();
+                    let ids: Vec<u64> = lay
+                        .index(id)
+                        .and_then(|i| {
+                            blob::sets(s, &lay, |i| lay.shown[i])
+                                .into_iter()
+                                .find(|set| set.members.contains(&i))
+                        })
+                        .map_or(vec![id], |set| {
+                            set.members.iter().map(|&i| s.objects[i].id).collect()
+                        });
                     self.edit(|s| {
-                        if let Some(o) = s.get_mut(id) {
-                            o.combine = c;
+                        for id in &ids {
+                            if let Some(o) = s.get_mut(*id) {
+                                o.combine = c;
+                            }
                         }
                     });
                 }
@@ -2294,7 +2316,7 @@ impl Editor {
             Input::Down { at, button, mods } => self.press(at, button, mods, on),
             Input::Up { at, .. } => {
                 self.pointer = at;
-                self.release();
+                self.release(on);
             }
             Input::Scroll {
                 at,
@@ -2670,6 +2692,7 @@ impl Editor {
                     } else {
                         self.select(Some(id));
                     }
+                    self.gesture = Gesture::Bead { id, from: at };
                 }
             }
             Target::ObjectMenu(id, a) => self.object_action(id, a),
@@ -2733,7 +2756,7 @@ impl Editor {
     fn drag(&mut self, at: (f32, f32)) {
         let win = self.win;
         match &mut self.gesture {
-            Gesture::None => {}
+            Gesture::None | Gesture::Bead { .. } => {}
             Gesture::Orbit { last, .. } => {
                 let d = (at.0 - last.0, at.1 - last.1);
                 *last = at;
@@ -2814,8 +2837,18 @@ impl Editor {
         }
     }
 
-    fn release(&mut self) {
+    /// The pointer let go, over `on`.
+    fn release(&mut self, on: Option<Target>) {
         match std::mem::replace(&mut self.gesture, Gesture::None) {
+            // Dropped on another bead: the two grouped, as Ctrl+G would.
+            Gesture::Bead { id, .. } => {
+                if let Some(Target::Object(onto)) = on
+                    && onto != id
+                {
+                    self.select_all(&[id, onto]);
+                    self.group_selection();
+                }
+            }
             // A number clicked (not dragged): type an exact value in.
             Gesture::Number {
                 control,
@@ -2854,6 +2887,15 @@ impl Editor {
                 before: Some(b), ..
             } => self.commit(b),
             _ => {}
+        }
+    }
+
+    /// The object bead being dragged (to drop onto another, to group),
+    /// and where the press was.
+    pub fn bead_drag(&self) -> Option<(u64, (f32, f32))> {
+        match self.gesture {
+            Gesture::Bead { id, from } => Some((id, from)),
+            _ => None,
         }
     }
 

@@ -5044,6 +5044,47 @@ fn blob_added_strength_and_picked() {
     assert_eq!(e.pick(scr(&e, pos + Vec3::new(1.4, 0.0, 0.0))), Some(b));
 }
 
+/// Combine on any blob of a fused set is the set's (R79): it is written
+/// to every blob in the set, as one undo step.
+#[test]
+fn combine_on_a_blob_is_its_sets() {
+    use crate::scene::Combine;
+    let (mut e, _d) = open();
+    let s = e.scene.as_mut().unwrap();
+    let blob = |s: &mut crate::scene::Scene, x: f32| {
+        s.add(
+            ObjectKind::Shape(Shape::Blob { strength: 1.0 }),
+            crate::scene::Transform {
+                pos: Vec3::new(x, 1.0, 0.0),
+                ..Default::default()
+            },
+            crate::scene::presets::preset("Plastic").unwrap(),
+        )
+    };
+    let (a, b) = (blob(s, 0.0), blob(s, 0.8));
+    let cube = s.add(
+        ObjectKind::Shape(Shape::Cube),
+        Default::default(),
+        crate::scene::presets::preset("Gold").unwrap(),
+    );
+    e.select_all(&[a, b, cube]);
+    e.group_selection();
+    e.selected = Some(b);
+    e.also.clear();
+    let steps = e.undo.len();
+    press(&mut e, Control::Combine(Combine::Cuts));
+    assert_eq!(obj(&e, a).combine, Combine::Cuts);
+    assert_eq!(obj(&e, b).combine, Combine::Cuts);
+    assert_eq!(obj(&e, cube).combine, Combine::Normal);
+    assert_eq!(e.undo.len(), steps + 1, "one step");
+    let s = scene(&e);
+    let first = s.layout().index(a).unwrap();
+    assert_eq!(crate::trace::csg::Plan::new(s).role[first], Combine::Cuts);
+    e.undo();
+    assert_eq!(obj(&e, a).combine, Combine::Normal);
+    assert_eq!(obj(&e, b).combine, Combine::Normal);
+}
+
 /// A rock is added resting on the ground in the Rock preset; its rows
 /// are held to their ranges, and each change (and New rock) is one undo
 /// step; the mesh is cached by its spec and can be a CSG member.
@@ -5184,4 +5225,115 @@ fn tree_added_edited_and_new() {
         _ => panic!("a tree is a mesh"),
     }
     assert!(k.can_combine());
+}
+
+/// The new scene's sphere and a cube beside it, both top level, each its
+/// own bead: (sphere, cube).
+fn two_beads(e: &mut Editor) -> (u64, u64) {
+    let ball = sphere(e);
+    let cube = e.scene.as_mut().unwrap().add(
+        ObjectKind::Shape(Shape::Cube),
+        crate::scene::Transform {
+            pos: Vec3::new(2.0, 0.5, 0.0),
+            ..Default::default()
+        },
+        crate::scene::presets::preset("Gold").unwrap(),
+    );
+    (ball, cube)
+}
+
+/// Press on bead `from`, move to `to`'s spot (`over` under the pointer)
+/// and let go there.
+fn drag_bead(e: &mut Editor, from: u64, over: Option<Target>) -> Vec<Effect> {
+    e.on(down((10.0, 10.0)), Some(Target::Object(from)));
+    e.on(Input::Move { at: (60.0, 40.0) }, over);
+    e.on(
+        Input::Up {
+            at: (60.0, 40.0),
+            button: Button::Primary,
+        },
+        over,
+    )
+}
+
+/// Dragging one object bead onto another groups the two, as Ctrl+G on
+/// them would: one undo step, and undo puts the scene back.
+#[test]
+fn drag_bead_onto_another_groups() {
+    let (mut e, _d) = open();
+    let (a, b) = two_beads(&mut e);
+    let before = scene(&e).clone();
+    let steps = e.undo.len();
+    drag_bead(&mut e, a, Some(Target::Object(b)));
+    let g = obj(&e, a).parent.expect("grouped");
+    assert_eq!(obj(&e, b).parent, Some(g));
+    assert_eq!(obj(&e, g).kind, ObjectKind::Group);
+    assert_eq!(e.selected, Some(g), "the new group is selected, as Ctrl+G");
+    assert_eq!(e.undo.len(), steps + 1, "one step");
+    assert!(!e.busy());
+    for id in [a, b] {
+        assert!(near_m(scene(&e).world_matrix(id), before.world_matrix(id)));
+    }
+    // The same result as Ctrl+G on {A, B}.
+    let (mut by_keys, _d2) = open();
+    assert_eq!(two_beads(&mut by_keys), (a, b));
+    by_keys.select_all(&[a, b]);
+    by_keys.group_selection();
+    assert_eq!(scene(&e).objects, scene(&by_keys).objects);
+    e.undo();
+    assert_eq!(scene(&e), &before);
+}
+
+/// Let go anywhere but another bead: the drag is dropped, nothing changes.
+#[test]
+fn drag_bead_dropped_elsewhere_does_nothing() {
+    let (mut e, _d) = open();
+    let (a, b) = two_beads(&mut e);
+    let before = scene(&e).clone();
+    let steps = e.undo.len();
+    for over in [None, Some(Target::Backing), Some(Target::SceneBead)] {
+        drag_bead(&mut e, a, over);
+        assert_eq!(scene(&e), &before, "{over:?}");
+        assert_eq!(e.undo.len(), steps);
+        assert!(!e.busy());
+    }
+    // A drag that ended elsewhere doesn't group on a later release.
+    e.on(down((10.0, 10.0)), Some(Target::Object(a)));
+    e.on(
+        Input::Up {
+            at: (60.0, 40.0),
+            button: Button::Primary,
+        },
+        None,
+    );
+    e.on(
+        Input::Up {
+            at: (60.0, 40.0),
+            button: Button::Primary,
+        },
+        Some(Target::Object(b)),
+    );
+    assert_eq!(scene(&e), &before);
+}
+
+/// A bead dragged back onto itself is a click: it is selected, nothing
+/// is grouped.
+#[test]
+fn drag_bead_onto_itself_is_a_click() {
+    let (mut e, _d) = open();
+    let (a, b) = two_beads(&mut e);
+    e.selected = Some(b);
+    let before = scene(&e).clone();
+    let steps = e.undo.len();
+    drag_bead(&mut e, a, Some(Target::Object(a)));
+    assert_eq!(e.selected, Some(a));
+    assert!(e.also.is_empty());
+    assert_eq!(scene(&e), &before);
+    assert_eq!(e.undo.len(), steps);
+    assert!(!e.busy());
+    // The bead drag, while held, is known (for its ghost).
+    e.on(down((10.0, 10.0)), Some(Target::Object(b)));
+    assert_eq!(e.bead_drag(), Some((b, (10.0, 10.0))));
+    up(&mut e, (10.0, 10.0));
+    assert_eq!(e.bead_drag(), None);
 }

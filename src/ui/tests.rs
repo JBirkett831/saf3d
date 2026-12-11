@@ -1643,8 +1643,6 @@ fn terrain_pill_rows() {
         "512",
         "1024",
         "Symmetric lattice",
-        "Off",
-        "On",
         "Import heightmap…",
         "Look",
         "Flats",
@@ -1696,7 +1694,20 @@ fn terrain_pill_rows() {
         .iter()
         .filter(|i| matches!(i, Item::Pill { alpha, .. } if *alpha == 0.9))
         .count();
-    assert_eq!(lit, 4, "Raise, Mountains, 256 and lattice Off");
+    assert_eq!(lit, 3, "Raise, Mountains and 256");
+    // Symmetric lattice is one toggle line: unlit and turning it on, then
+    // lit and turning it off.
+    assert!(has(&s, Target::Control(Control::Lattice(true))));
+    assert!(!has(&s, Target::Control(Control::Lattice(false))));
+    assert!(!self::lit(&s).contains(&"Symmetric lattice"));
+    if let Some(ObjectKind::Terrain(t)) = e.scene.as_mut().unwrap().get_mut(id).map(|o| &mut o.kind)
+    {
+        t.symmetric = true;
+    }
+    let on = build(&e, WIN);
+    assert!(has(&on, Target::Control(Control::Lattice(false))));
+    assert!(!has(&on, Target::Control(Control::Lattice(true))));
+    assert!(self::lit(&on).contains(&"Symmetric lattice"));
     // A Look row opens the material pill for that band.
     e.material_open = true;
     e.material_for = MaterialFor::Cliffs;
@@ -2919,4 +2930,77 @@ fn tree_pill_copy_and_inside_oval() {
     e.set_tool(Some(Tool::Select));
     e.selected = Some(sphere(&e));
     assert!(!has(&build(&e, WIN), Target::Control(Control::TreeSeed)));
+}
+
+/// Dragging an object bead: a ghost of it follows the pointer, and the
+/// bead it would drop onto is drawn dark; nothing of the kind otherwise.
+#[test]
+fn bead_drag_ghost_and_drop_ring() {
+    let (mut e, _d) = open();
+    let a = sphere(&e);
+    let b = e.scene.as_mut().unwrap().add(
+        ObjectKind::Shape(Shape::Cube),
+        Default::default(),
+        Material::default(),
+    );
+    let bead_at = |s: &Scene<Target>, id: u64| {
+        s.targets
+            .iter()
+            .find_map(|(area, t)| match (area, t) {
+                (Area::Circle { x, y, .. }, Target::Object(o)) if *o == id => Some((*x, *y)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let beads = |s: &Scene<Target>| {
+        s.items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Bead {
+                    x,
+                    y,
+                    selected,
+                    alpha,
+                    ..
+                } => Some(((*x, *y), *selected, *alpha)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let s = build(&e, WIN);
+    let (pa, pb) = (bead_at(&s, a), bead_at(&s, b));
+    let n = beads(&s).len();
+    e.on(
+        Input::Down {
+            at: pa,
+            button: Button::Primary,
+            mods: Mods::default(),
+        },
+        Some(Target::Object(a)),
+    );
+    // Held without moving: no ghost.
+    assert_eq!(beads(&build(&e, WIN)).len(), n);
+    // Midway, over nothing: a ghost under the pointer, B not dark.
+    let mid = ((pa.0 + pb.0) / 2.0 - 40.0, (pa.1 + pb.1) / 2.0);
+    e.on(Input::Move { at: mid }, None);
+    let s = build(&e, WIN);
+    let got = beads(&s);
+    assert_eq!(got.len(), n + 1);
+    let ghost = got.iter().find(|(p, ..)| *p == mid).expect("a ghost");
+    assert!(ghost.2 < 1.0, "the ghost is faint");
+    assert!(got.iter().any(|(p, sel, _)| *p == pb && !sel));
+    // Over B: B's ring is dark, and B doesn't fade under the pointer.
+    e.on(Input::Move { at: pb }, Some(Target::Object(b)));
+    let s = build(&e, WIN);
+    let (_, sel, alpha) = *beads(&s).iter().find(|(p, ..)| *p == pb).unwrap();
+    assert!(sel && alpha == 1.0, "{sel} {alpha}");
+    // Let go on B: grouped, so the two beads are one.
+    e.on(
+        Input::Up {
+            at: pb,
+            button: Button::Primary,
+        },
+        Some(Target::Object(b)),
+    );
+    assert_eq!(beads(&build(&e, WIN)).len(), n - 1, "grouped: one bead");
 }

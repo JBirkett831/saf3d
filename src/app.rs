@@ -34,7 +34,9 @@ use crate::{
     geom::{geom_of, model},
     io::{
         export::{export, format_for},
-        png::{centre_square, encode_png, write_atomic},
+        png::{
+            PictureFormat, centre_square, encode_jpeg, encode_png, picture_format_for, write_atomic,
+        },
         portal,
         saver::Saver,
         store::{Id, Store},
@@ -124,6 +126,12 @@ const PICTURE_FILTERS: [(&str, &str); 1] = [(
 const HEIGHTMAP_FILTERS: [(&str, &str); 1] =
     [("Images (*.png, *.jpg, *.jpeg)", "*.png *.jpg *.jpeg")];
 const MODEL_FILTERS: [(&str, &str); 1] = [("Models (*.obj, *.glb, *.gltf)", "*.obj *.glb *.gltf")];
+/// The Save PNG… picker's filters: PNG (the suggested name, and main)
+/// first, then JPEG.
+const SAVE_FILTERS: [(&str, &str); 2] = [
+    ("PNG picture (*.png)", "*.png"),
+    ("JPEG picture (*.jpg, *.jpeg)", "*.jpg *.jpeg"),
+];
 /// The export picker's filters; `.glb` (the suggested name) first.
 const EXPORT_FILTERS: [(&str, &str); 2] =
     [("glTF binary (*.glb)", "*.glb"), ("OBJ (*.obj)", "*.obj")];
@@ -515,13 +523,22 @@ fn demo_file(ed: &mut Editor, kind: OpenFor, path: &Path) -> Result<(), String> 
 }
 
 /// On the picker's thread: write `frame` (taken when Save PNG… was
-/// clicked) where the picker said. None if the picker was cancelled.
-fn save_png(picked: Result<Option<PathBuf>, String>, frame: &Frame) -> Option<Result<(), String>> {
-    let path = match picked {
+/// clicked) where the picker said, as a PNG or a JPEG by its extension
+/// (else the chosen filter). None if the picker was cancelled.
+fn save_picture(
+    picked: Result<Option<(PathBuf, Option<String>)>, String>,
+    frame: &Frame,
+) -> Option<Result<(), String>> {
+    let (path, filter) = match picked {
         Ok(p) => p?,
         Err(e) => return Some(Err(e)),
     };
-    Some(write_atomic(&path, &encode_png(frame.w, frame.h, &frame.rgba)).map_err(|e| e.to_string()))
+    let (format, path) = picture_format_for(&path, filter.as_deref());
+    let bytes = match format {
+        PictureFormat::Png => encode_png(frame.w, frame.h, &frame.rgba),
+        PictureFormat::Jpeg => encode_jpeg(frame.w, frame.h, &frame.rgba),
+    };
+    Some(write_atomic(&path, &bytes).map_err(|e| e.to_string()))
 }
 
 impl App {
@@ -583,9 +600,8 @@ impl App {
                     };
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
-                        let picked = portal::save_file("Save PNG", &name, None, &[])
-                            .map(|p| p.map(|(path, _)| path));
-                        let _ = proxy.send_event(Msg::Saved(save_png(picked, &frame)));
+                        let picked = portal::save_file("Save PNG", &name, None, &SAVE_FILTERS);
+                        let _ = proxy.send_event(Msg::Saved(save_picture(picked, &frame)));
                     });
                 }
                 Effect::StartRender(generation, scene) => {
@@ -940,7 +956,11 @@ impl ApplicationHandler<Msg> for App {
                         let mods = mods(self.mods);
                         self.input(Input::Down { at, button, mods }, t);
                     }
-                    ElementState::Released => self.input(Input::Up { at, button }, None),
+                    ElementState::Released => {
+                        // What it's let go over (a bead dropped on a bead).
+                        let t = self.target(at);
+                        self.input(Input::Up { at, button }, t);
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -1943,16 +1963,52 @@ mod tests {
         std::fs::create_dir(&out).unwrap();
         let path = out.join("Beach.png");
         let f = e.render.latest.clone().unwrap();
-        deliver(&mut e, Msg::Saved(save_png(Ok(Some(path.clone())), &f)));
+        let png = Some("PNG picture (*.png)".to_string());
+        deliver(
+            &mut e,
+            Msg::Saved(save_picture(Ok(Some((path.clone(), png))), &f)),
+        );
         assert_eq!(e.note.as_ref().unwrap().0, "Saved");
         let (w, h, px) = decode_png(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!((w, h, px), (4, 2, frame(true).rgba));
         let names: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().collect();
         assert_eq!(names.len(), 1, "no temp file left");
+        // The JPEG filter, chosen, with the suggested name kept: a JPEG,
+        // named `.jpg`.
+        e.note = None;
+        let jpg = Some("JPEG picture (*.jpg, *.jpeg)".to_string());
+        deliver(
+            &mut e,
+            Msg::Saved(save_picture(Ok(Some((path.clone(), jpg))), &f)),
+        );
+        assert_eq!(e.note.as_ref().unwrap().0, "Saved");
+        let bytes = std::fs::read(out.join("Beach.jpg")).unwrap();
+        assert_eq!(&bytes[..3], [0xFF, 0xD8, 0xFF]);
+        let mut dec = zune_jpeg::JpegDecoder::new(&bytes);
+        dec.decode_headers().unwrap();
+        let info = dec.info().unwrap();
+        assert_eq!((info.width, info.height), (4, 2));
+        let names: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().collect();
+        assert_eq!(names.len(), 2, "Beach.png and Beach.jpg, no temp file");
+        // A `.jpg` name with no filter is a JPEG too.
+        let named = out.join("Named.JPG");
+        deliver(
+            &mut e,
+            Msg::Saved(save_picture(Ok(Some((named.clone(), None))), &f)),
+        );
+        assert_eq!(&std::fs::read(&named).unwrap()[..3], [0xFF, 0xD8, 0xFF]);
         // Cancelled: nothing written, nothing said.
         e.note = None;
-        deliver(&mut e, Msg::Saved(save_png(Ok(None), &f)));
+        deliver(&mut e, Msg::Saved(save_picture(Ok(None), &f)));
         assert!(e.note.is_none());
+        // The picker offers PNG (the suggested name) first, then JPEG.
+        assert_eq!(
+            SAVE_FILTERS,
+            [
+                ("PNG picture (*.png)", "*.png"),
+                ("JPEG picture (*.jpg, *.jpeg)", "*.jpg *.jpeg")
+            ]
+        );
     }
 
     #[test]
@@ -1971,13 +2027,13 @@ mod tests {
     }
 
     #[test]
-    fn save_png_failures_are_said() {
+    fn save_picture_failures_are_said() {
         let (mut e, d) = ed();
         let f = frame(true);
         // No picker at all.
         deliver(
             &mut e,
-            Msg::Saved(save_png(Err("there's no file picker".into()), &f)),
+            Msg::Saved(save_picture(Err("there's no file picker".into()), &f)),
         );
         assert_eq!(
             e.note.as_ref().unwrap().0,
@@ -1986,7 +2042,10 @@ mod tests {
         // A folder that isn't there.
         e.note = None;
         let path = d.path().join("gone").join("x.png");
-        deliver(&mut e, Msg::Saved(save_png(Ok(Some(path.clone())), &f)));
+        deliver(
+            &mut e,
+            Msg::Saved(save_picture(Ok(Some((path.clone(), None))), &f)),
+        );
         assert!(
             e.note
                 .as_ref()

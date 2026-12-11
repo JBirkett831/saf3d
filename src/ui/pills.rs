@@ -663,18 +663,10 @@ impl B<'_> {
                     })
                     .collect(),
             ),
-            Row::Chips(
+            toggle(
                 "Symmetric lattice",
-                [("Off", false), ("On", true)]
-                    .iter()
-                    .map(|(n, on)| {
-                        (
-                            n.to_string(),
-                            Target::Control(Control::Lattice(*on)),
-                            t.symmetric == *on,
-                        )
-                    })
-                    .collect(),
+                Control::Lattice(!t.symmetric),
+                t.symmetric,
             ),
             button("Import heightmap…", Control::ImportHeightmap),
             Row::Line("Look".into(), Target::Backing, false),

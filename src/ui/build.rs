@@ -21,6 +21,8 @@ pub(super) const ROW: f32 = 24.0;
 pub(super) const PAD: f32 = 12.0;
 /// Beads this close to the pointer fade while dragging.
 const FADE_NEAR: f32 = 60.0;
+/// A dragged object bead's ghost, under the pointer.
+const GHOST: f32 = 0.5;
 
 fn icon_of(t: Tool) -> &'static str {
     match t {
@@ -95,7 +97,8 @@ pub(super) enum Place {
 impl B<'_> {
     pub fn fade(&self, p: (f32, f32)) -> f32 {
         let d = ((p.0 - self.ed.pointer.0).powi(2) + (p.1 - self.ed.pointer.1).powi(2)).sqrt();
-        if self.ed.busy() && d < FADE_NEAR {
+        // (Not while a bead is dragged: the bead it would drop onto shows.)
+        if self.ed.busy() && self.ed.bead_drag().is_none() && d < FADE_NEAR {
             0.25
         } else {
             1.0
@@ -602,6 +605,13 @@ fn editing(b: &mut B, win: (f32, f32)) {
     for (i, _) in &mut slots.beads {
         *i = tops[*i];
     }
+    // A bead being dragged: the bead under the pointer it would drop
+    // onto is drawn dark.
+    let drag = ed.bead_drag();
+    let onto = match (drag, ed.hover) {
+        (Some((a, _)), Some(Target::Object(o))) if o != a => Some(o),
+        _ => None,
+    };
     for (i, p) in &slots.beads {
         let o = &scene.objects[*i];
         let a = b.fade(*p) * if o.visible { 1.0 } else { 0.4 };
@@ -609,41 +619,10 @@ fn editing(b: &mut B, win: (f32, f32)) {
             x: p.0,
             y: p.1,
             r: BEAD_R,
-            selected: marked.contains(&o.id),
+            selected: marked.contains(&o.id) || onto == Some(o.id),
             alpha: a,
         });
-        match &o.kind {
-            ObjectKind::Picture(pic) => b.s.items.push(Item::Image {
-                x: p.0,
-                y: p.1,
-                w: BEAD_R * 1.7,
-                h: BEAD_R * 1.7,
-                key: pic_key(&pic.asset),
-                round: true,
-                alpha: a,
-            }),
-            k if k.is_body() => b.s.items.push(Item::Image {
-                x: p.0,
-                y: p.1,
-                w: BEAD_R * 1.7,
-                h: BEAD_R * 1.7,
-                key: ball_key(surface(o)),
-                round: true,
-                alpha: a,
-            }),
-            k => b.s.items.push(Item::Icon {
-                x: p.0,
-                y: p.1,
-                size: BEAD_R * 1.15,
-                name: if *k == ObjectKind::Group {
-                    "group"
-                } else {
-                    "bulb"
-                },
-                grey: 0.07,
-                alpha: a,
-            }),
-        }
+        object_bead_face(b, o, *p, a);
         b.s.targets.push((
             Area::Circle {
                 x: p.0,
@@ -652,6 +631,21 @@ fn editing(b: &mut B, win: (f32, f32)) {
             },
             Target::Object(o.id),
         ));
+    }
+    // Its ghost follows the pointer (once it has moved).
+    if let Some((id, from)) = drag
+        && ed.pointer != from
+        && let Some(o) = scene.get(id)
+    {
+        let p = ed.pointer;
+        b.s.items.push(Item::Bead {
+            x: p.0,
+            y: p.1,
+            r: BEAD_R,
+            selected: false,
+            alpha: GHOST,
+        });
+        object_bead_face(b, o, p, GHOST);
     }
     if slots.hidden > 0
         && let Some((_, p)) = slots.beads.last()
@@ -771,5 +765,42 @@ fn editing(b: &mut B, win: (f32, f32)) {
         && let Some((_, at)) = tools.iter().find(|(t, _)| *t == tool)
     {
         b.tool_pill(tool, *at);
+    }
+}
+
+/// What an object bead shows at `p`: a picture's picture, a body's ball,
+/// else its icon (a group's or a light's).
+fn object_bead_face(b: &mut B, o: &crate::scene::Object, p: (f32, f32), a: f32) {
+    match &o.kind {
+        ObjectKind::Picture(pic) => b.s.items.push(Item::Image {
+            x: p.0,
+            y: p.1,
+            w: BEAD_R * 1.7,
+            h: BEAD_R * 1.7,
+            key: pic_key(&pic.asset),
+            round: true,
+            alpha: a,
+        }),
+        k if k.is_body() => b.s.items.push(Item::Image {
+            x: p.0,
+            y: p.1,
+            w: BEAD_R * 1.7,
+            h: BEAD_R * 1.7,
+            key: ball_key(surface(o)),
+            round: true,
+            alpha: a,
+        }),
+        k => b.s.items.push(Item::Icon {
+            x: p.0,
+            y: p.1,
+            size: BEAD_R * 1.15,
+            name: if *k == ObjectKind::Group {
+                "group"
+            } else {
+                "bulb"
+            },
+            grey: 0.07,
+            alpha: a,
+        }),
     }
 }
