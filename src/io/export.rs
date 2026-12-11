@@ -20,13 +20,19 @@ pub enum Format {
 }
 
 /// The format and final path for a picked `path`: the extension wins; with
-/// none, the picker's `filter` decides; the default is `.glb`.
+/// none, the picker's `filter` decides; the default is `.glb`. One
+/// exception (R33): the OBJ filter, chosen, turns the suggested `.glb`
+/// into `.obj`.
 pub fn format_for(path: &Path, filter: Option<&str>) -> (Format, PathBuf) {
+    let obj_filter = filter.is_some_and(|f| f.to_ascii_lowercase().contains("*.obj"));
     match path.extension().and_then(|e| e.to_str()) {
         Some(e) if e.eq_ignore_ascii_case("obj") => (Format::Obj, path.to_path_buf()),
+        Some(e) if obj_filter && e.eq_ignore_ascii_case("glb") => {
+            (Format::Obj, path.with_extension("obj"))
+        }
         Some(_) => (Format::Glb, path.to_path_buf()),
         None => {
-            if filter.is_some_and(|f| f.to_ascii_lowercase().contains("*.obj")) {
+            if obj_filter {
                 (Format::Obj, path.with_extension("obj"))
             } else {
                 (Format::Glb, path.with_extension("glb"))
@@ -467,6 +473,16 @@ mod tests {
         }
         assert_eq!(f("a", Some("OBJ (*.obj)")), (Format::Obj, "a.obj".into()));
         assert_eq!(f("a", None), (Format::Glb, "a.glb".into()));
+        // R33: the OBJ filter, chosen, beats the suggested `.glb`.
+        let obj = Some("OBJ (*.obj)");
+        assert_eq!(f("a.glb", obj), (Format::Obj, "a.obj".into()));
+        assert_eq!(f("a.GLB", obj), (Format::Obj, "a.obj".into()));
+        assert_eq!(f("a.obj", obj), (Format::Obj, "a.obj".into()));
+        // Any other extension keeps the rule.
+        assert_eq!(f("a.xyz", obj), (Format::Glb, "a.xyz".into()));
+        let glb = Some("glTF binary (*.glb)");
+        assert_eq!(f("a.glb", glb), (Format::Glb, "a.glb".into()));
+        assert_eq!(f("a.obj", glb), (Format::Obj, "a.obj".into()));
     }
 
     #[test]

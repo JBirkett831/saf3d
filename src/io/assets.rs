@@ -38,7 +38,14 @@ pub fn put(bytes: &[u8], ext: &str) -> io::Result<String> {
     let dir = dir();
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(&name);
-    if !path.exists() {
+    if path.exists() {
+        // In use again: young again, so a sweep (this drop's or another's)
+        // doesn't take it before the scene that uses it is kept.
+        std::fs::File::options()
+            .append(true)
+            .open(&path)?
+            .set_modified(SystemTime::now())?;
+    } else {
         super::png::write_atomic(&path, bytes)?;
     }
     Ok(name)
@@ -172,6 +179,11 @@ mod tests {
             age(&path(n).unwrap(), 10 * day);
         }
         age(&path(&young).unwrap(), day);
+        // Kept long ago and added again (an unsaved scene uses it now):
+        // putting it again makes it young, so the sweep spares it.
+        let again = put(b"old asset added again", "svg").unwrap();
+        age(&path(&again).unwrap(), 10 * day);
+        assert_eq!(put(b"old asset added again", "svg").unwrap(), again);
         let root = tempfile::tempdir().unwrap();
         let sd = root.path().join("scenes/1abc");
         std::fs::create_dir_all(&sd).unwrap();
@@ -180,6 +192,7 @@ mod tests {
         assert!(n >= 1);
         assert!(path(&kept).is_some());
         assert!(path(&young).is_some());
+        assert!(path(&again).is_some(), "added again: young");
         assert!(path(&gone).is_none());
     }
 }

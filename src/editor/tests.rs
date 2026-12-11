@@ -1560,6 +1560,36 @@ fn add_logo_from_svg() {
 }
 
 #[test]
+fn add_kept_picture_is_one_step() {
+    use crate::editor::text_edit::keep_picture;
+    assets::test_dir();
+    let (mut e, _d) = open();
+    let n = scene(&e).objects.len();
+    let png = crate::io::png::encode_png(4, 2, &[90u8; 4 * 2 * 4]);
+    // The picker's thread: decoded, capped and kept.
+    let (asset, aspect) = keep_picture(&png).unwrap();
+    assert!((aspect - 2.0).abs() < 1e-6);
+    assert!(assets::path(&asset).is_some());
+    assert_eq!(
+        keep_picture(b"not a picture"),
+        Err("Saf3D can't open that picture.".into())
+    );
+    // The window thread only adds it.
+    e.add_kept_picture("wide.png", asset.clone(), aspect);
+    let o = scene(&e).objects.last().unwrap();
+    assert_eq!(o.name, "wide");
+    assert_eq!(e.selected, Some(o.id));
+    assert_eq!(
+        o.kind,
+        ObjectKind::Picture(crate::scene::PictureSpec { asset, aspect })
+    );
+    assert_eq!(o.material.gloss, 0.0);
+    assert!(bottom(o).abs() < 1e-4, "rests on y = 0: {}", bottom(o));
+    e.undo();
+    assert_eq!(scene(&e).objects.len(), n, "one undo step");
+}
+
+#[test]
 fn add_picture() {
     assets::test_dir();
     let (mut e, _d) = open();

@@ -25,8 +25,9 @@ use crate::{
         AddItem, Button, Control, Editor, Effect, Input, Key, Mods, ObjectAction, OpenFor,
         SceneAction, Target, Tool,
         render_job::RenderThread,
-        text_edit::{CANT_OPEN, CANT_OPEN_SVG, FILE_MAX},
+        text_edit::{CANT_OPEN, CANT_OPEN_SVG, FILE_MAX, keep_picture},
     },
+    geom::geom_of,
     io::{
         export::{export, format_for},
         png::{centre_square, encode_png, write_atomic},
@@ -35,7 +36,7 @@ use crate::{
         store::{Id, Store},
     },
     render::{Renderer, gpu::Gpu, preview::Preview},
-    scene::{ObjectKind, Quality, Scene, Shape, Transform, presets::builtin_presets},
+    scene::{ObjectKind, PictureSpec, Quality, Scene, Shape, Transform, presets::builtin_presets},
     trace::Frame,
     ui::{balls::Balls, build::build, scene::hit, wheel},
     view::{View, render_rect},
@@ -57,14 +58,27 @@ pub enum Msg {
     /// How saving the PNG went (None: the picker was cancelled).
     Saved(Option<Result<(), String>>),
     SaveFailed(String),
-    /// A file picked for a logo or picture: its name and bytes, or the
-    /// note to show (None: the picker was cancelled).
-    Opened(OpenFor, Option<Result<(String, Vec<u8>), String>>),
+    /// A file picked for a logo or picture, ready to add, or the note to
+    /// show (None: the picker was cancelled).
+    Opened(Option<Result<Picked, String>>),
     /// How exporting went: the main file's name, or why not (None: the
     /// picker was cancelled).
     Exported(Option<Result<String, String>>),
     /// A material ball is ready: draw again.
     Wake,
+}
+
+/// A picked file, made ready on the picker's thread.
+#[derive(Debug, PartialEq)]
+pub enum Picked {
+    /// An SVG file's name and bytes (outlining it is quick).
+    Logo { name: String, svg: Vec<u8> },
+    /// A picture file's name, already decoded and kept as `asset`.
+    Picture {
+        name: String,
+        asset: String,
+        aspect: f32,
+    },
 }
 
 /// The Open picker's filters: `(name, globs)`.
@@ -215,20 +229,59 @@ fn deliver(ed: &mut Editor, m: Msg) {
         Msg::Saved(Some(Ok(()))) => ed.say("Saved"),
         Msg::Saved(Some(Err(e))) => ed.say(format!("Couldn't save the PNG: {e}.")),
         Msg::SaveFailed(e) => ed.say(format!("Couldn't keep the scene: {e}")),
-        Msg::Opened(kind, Some(Ok((name, bytes)))) => {
-            let added = match kind {
-                OpenFor::Logo => ed.add_logo(&name, &bytes),
-                OpenFor::Picture => ed.add_picture(&name, &bytes),
-            };
-            if let Err(note) = added {
+        Msg::Opened(Some(Ok(picked))) => {
+            if let Err(note) = add_picked(ed, picked) {
                 ed.say(note);
             }
         }
-        Msg::Opened(_, Some(Err(note))) => ed.say(note),
+        Msg::Opened(Some(Err(note))) => ed.say(note),
         Msg::Exported(Some(Ok(file))) => ed.say(format!("Exported {file}.")),
         Msg::Exported(Some(Err(e))) => ed.say(format!("Couldn't export: {e}")),
-        Msg::Saved(None) | Msg::Opened(_, None) | Msg::Exported(None) | Msg::Wake => {}
+        Msg::Saved(None) | Msg::Opened(None) | Msg::Exported(None) | Msg::Wake => {}
     }
+}
+
+/// On the window thread: add a picked file to the open scene (if any).
+fn add_picked(ed: &mut Editor, picked: Picked) -> Result<(), String> {
+    match picked {
+        Picked::Logo { name, svg } => ed.add_logo(&name, &svg),
+        Picked::Picture {
+            name,
+            asset,
+            aspect,
+        } => {
+            ed.add_kept_picture(&name, asset, aspect);
+            Ok(())
+        }
+    }
+}
+
+/// On the picker's thread: make a read file ready to add. A picture is
+/// decoded, kept as an asset and its geometry cached here, so the window
+/// thread doesn't stall on a big photo.
+fn prepare(
+    kind: OpenFor,
+    file: Option<Result<(String, Vec<u8>), String>>,
+) -> Option<Result<Picked, String>> {
+    let (name, bytes) = match file? {
+        Ok(f) => f,
+        Err(note) => return Some(Err(note)),
+    };
+    Some(match kind {
+        OpenFor::Logo => Ok(Picked::Logo { name, svg: bytes }),
+        OpenFor::Picture => keep_picture(&bytes).map(|(asset, aspect)| {
+            let spec = PictureSpec {
+                asset: asset.clone(),
+                aspect,
+            };
+            let _ = geom_of(&ObjectKind::Picture(spec));
+            Picked::Picture {
+                name,
+                asset,
+                aspect,
+            }
+        }),
+    })
 }
 
 /// `path`'s bytes, refused if it's bigger than `max`.
@@ -301,13 +354,13 @@ fn export_to(
 
 /// The file the demo's `logo:` or `picture:` step names, as if picked.
 fn demo_file(ed: &mut Editor, kind: OpenFor, path: &Path) -> Result<(), String> {
-    let Some(file) = read_picked(Ok(Some(path.to_path_buf())), kind, FILE_MAX) else {
-        return Ok(());
-    };
-    let (name, bytes) = file?;
-    match kind {
-        OpenFor::Logo => ed.add_logo(&name, &bytes),
-        OpenFor::Picture => ed.add_picture(&name, &bytes),
+    match prepare(
+        kind,
+        read_picked(Ok(Some(path.to_path_buf())), kind, FILE_MAX),
+    ) {
+        Some(Ok(picked)) => add_picked(ed, picked),
+        Some(Err(note)) => Err(note),
+        None => Ok(()),
     }
 }
 
@@ -414,8 +467,8 @@ impl App {
                                 portal::open_file("Add a picture", &PICTURE_FILTERS)
                             }
                         };
-                        let file = read_picked(picked, kind, FILE_MAX);
-                        let _ = proxy.send_event(Msg::Opened(kind, file));
+                        let file = prepare(kind, read_picked(picked, kind, FILE_MAX));
+                        let _ = proxy.send_event(Msg::Opened(file));
                     });
                 }
                 Effect::PickExport { name, only } => {
@@ -1354,42 +1407,55 @@ mod tests {
         crate::io::assets::test_dir();
         let (mut e, _d) = ed();
         let n = e.scene.as_ref().unwrap().objects.len();
+        let file = |name: &str, b: &[u8]| Some(Ok((name.to_string(), b.to_vec())));
         deliver(
             &mut e,
-            Msg::Opened(OpenFor::Logo, Some(Ok(("Star.svg".into(), SVG.to_vec())))),
+            Msg::Opened(prepare(OpenFor::Logo, file("Star.svg", SVG))),
         );
         let s = e.scene.as_ref().unwrap();
         assert_eq!(s.objects.len(), n + 1);
         assert!(matches!(s.objects[n].kind, ObjectKind::Logo(_)));
         assert_eq!(s.objects[n].name, "Star");
-        // A bad picture: the editor's note.
-        deliver(
-            &mut e,
-            Msg::Opened(
-                OpenFor::Picture,
-                Some(Ok(("x.png".into(), b"nope".to_vec()))),
-            ),
-        );
+        // A picture is decoded and kept on the picker's thread; the window
+        // thread only adds it.
+        let png = crate::io::png::encode_png(3, 2, &[200u8; 3 * 2 * 4]);
+        let ready = prepare(OpenFor::Picture, file("Photo.png", &png));
+        let Some(Ok(Picked::Picture { asset, aspect, .. })) = &ready else {
+            panic!("{ready:?}")
+        };
+        assert!(crate::io::assets::path(asset).is_some());
+        assert!((aspect - 1.5).abs() < 1e-6);
+        deliver(&mut e, Msg::Opened(ready));
+        let s = e.scene.as_ref().unwrap();
+        assert_eq!(s.objects.len(), n + 2);
+        assert!(matches!(s.objects[n + 1].kind, ObjectKind::Picture(_)));
+        assert_eq!(s.objects[n + 1].name, "Photo");
+        // A bad picture: the note, worked out on the picker's thread.
+        let bad = prepare(OpenFor::Picture, file("x.png", b"nope"));
+        assert_eq!(bad, Some(Err("Saf3D can't open that picture.".into())));
+        deliver(&mut e, Msg::Opened(bad));
         assert_eq!(e.note.as_ref().unwrap().0, "Saf3D can't open that picture.");
-        assert_eq!(e.scene.as_ref().unwrap().objects.len(), n + 1);
-        // A note from the picker's thread is said.
+        assert_eq!(e.scene.as_ref().unwrap().objects.len(), n + 2);
+        // A bad logo: the editor's note.
         e.note = None;
         deliver(
             &mut e,
-            Msg::Opened(
-                OpenFor::Logo,
-                Some(Err("Saf3D can't open that SVG.".into())),
-            ),
+            Msg::Opened(prepare(OpenFor::Logo, file("x.svg", b"nope"))),
         );
+        assert_eq!(e.note.as_ref().unwrap().0, "Saf3D can't open that SVG.");
+        // A note from reading is passed on.
+        e.note = None;
+        let note = Some(Err("Saf3D can't open that SVG.".to_string()));
+        deliver(&mut e, Msg::Opened(prepare(OpenFor::Logo, note)));
         assert_eq!(e.note.as_ref().unwrap().0, "Saf3D can't open that SVG.");
         // Cancelled: nothing said. Back at the gallery: nothing added.
         e.note = None;
-        deliver(&mut e, Msg::Opened(OpenFor::Logo, None));
+        deliver(&mut e, Msg::Opened(prepare(OpenFor::Logo, None)));
         assert!(e.note.is_none());
         e.close_scene();
         deliver(
             &mut e,
-            Msg::Opened(OpenFor::Logo, Some(Ok(("Star.svg".into(), SVG.to_vec())))),
+            Msg::Opened(prepare(OpenFor::Logo, file("Star.svg", SVG))),
         );
         assert!(e.scene.is_none() && e.note.is_none());
     }

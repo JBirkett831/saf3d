@@ -93,6 +93,20 @@ fn text_mut(s: &mut Scene, id: u64) -> Option<&mut TextSpec> {
     }
 }
 
+/// Picture file `bytes` (PNG, JPEG or SVG) decoded, scaled to at most
+/// 2048 px a side and kept as a PNG asset: its name and aspect, or the
+/// note to show. Slow for big files, so the app runs it on the picker's
+/// thread and then calls [`Editor::add_kept_picture`].
+pub fn keep_picture(bytes: &[u8]) -> Result<(String, f32), String> {
+    if bytes.len() > FILE_MAX {
+        return Err(CANT_OPEN.into());
+    }
+    let pic = Picture::decode(bytes).ok_or(CANT_OPEN)?;
+    let asset = assets::put(&pic.encode_png(), "png")
+        .map_err(|e| format!("That file couldn't be kept: {e}"))?;
+    Ok((asset, pic.aspect()))
+}
+
 /// A file's name without its folder or extension, for an object's name.
 fn stem(file: &str, or: &str) -> String {
     let stem = Path::new(file)
@@ -371,22 +385,23 @@ impl Editor {
         if self.scene.is_none() {
             return Ok(());
         }
-        if bytes.len() > FILE_MAX {
-            return Err(CANT_OPEN.into());
+        let (asset, aspect) = keep_picture(bytes)?;
+        self.add_kept_picture(name, asset, aspect);
+        Ok(())
+    }
+
+    /// Add picture file `name`, already kept as PNG asset `asset` (see
+    /// [`keep_picture`]), as one undo step, selected. Nothing without a scene.
+    pub fn add_kept_picture(&mut self, name: &str, asset: String, aspect: f32) {
+        if self.scene.is_none() {
+            return;
         }
-        let pic = Picture::decode(bytes).ok_or(CANT_OPEN)?;
-        let asset = assets::put(&pic.encode_png(), "png")
-            .map_err(|e| format!("That file couldn't be kept: {e}"))?;
-        let kind = ObjectKind::Picture(PictureSpec {
-            asset,
-            aspect: pic.aspect(),
-        });
+        let kind = ObjectKind::Picture(PictureSpec { asset, aspect });
         let matte = Material {
             gloss: 0.0,
             ..Material::default()
         };
         self.add_object(kind, matte, Some(stem(name, "Picture")));
-        Ok(())
     }
 
     /// After opening a kept scene: say if a logo or picture file is
