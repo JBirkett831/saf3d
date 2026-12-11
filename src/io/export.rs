@@ -77,6 +77,15 @@ fn items(scene: &Scene, only: Option<u64>) -> Vec<Item<'_>> {
     v
 }
 
+/// The one flat material `o` is written with: a terrain's Flats (its own
+/// material isn't used, R38), else its material.
+fn export_material(o: &Object) -> &Material {
+    match &o.kind {
+        ObjectKind::Terrain(t) => &t.look.flats,
+        _ => &o.material,
+    }
+}
+
 fn clean(name: &str) -> String {
     let s: String = name
         .chars()
@@ -173,7 +182,7 @@ fn write_obj(items: &[Item], path: &Path) -> io::Result<Vec<PathBuf>> {
         if uv {
             to += it.mesh.uv.len();
         }
-        let mat = &it.obj.material;
+        let mat = export_material(it.obj);
         let _ = writeln!(mtl, "newmtl m{id}");
         let k = if it.png.is_some() {
             [1.0; 3]
@@ -298,7 +307,7 @@ fn glb(items: &[Item]) -> Vec<u8> {
             34963,
             json!({"componentType": 5125, "count": mesh.tri.len() * 3, "type": "SCALAR"}),
         );
-        let mut m = pbr(&it.obj.material, it.png.is_some());
+        let mut m = pbr(export_material(it.obj), it.png.is_some());
         m["name"] = json!(format!("m{}", it.obj.id));
         let mut pb = m["pbrMetallicRoughness"].clone();
         if let Some(png) = &it.png {
@@ -310,7 +319,7 @@ fn glb(items: &[Item]) -> Vec<u8> {
             m["alphaCutoff"] = json!(0.5);
             m["doubleSided"] = json!(true);
         } else {
-            if it.obj.material.clear > 0.0 {
+            if export_material(it.obj).clear > 0.0 {
                 m["alphaMode"] = json!("BLEND");
             }
             if matches!(it.obj.kind, ObjectKind::Shape(Shape::Disc | Shape::Square)) {
@@ -609,5 +618,32 @@ mod tests {
             assert!((Vec3::new(nn[0], nn[1], nn[2]) - expect).length() < 1e-4);
             assert!((v[0] + m.pos[i].x).abs() < 1e-4);
         }
+    }
+    #[test]
+    fn terrain_exports_its_flats_colour() {
+        assets::test_dir();
+        let mut s = new_scene();
+        s.objects.clear();
+        let h = crate::terrain::generate::generate(crate::scene::Style::Hills, 128, 0.5, 1);
+        let mut spec = crate::scene::TerrainSpec::new(crate::terrain::keep(&h).unwrap(), 128);
+        spec.look.flats.colour = [0.1, 0.6, 0.2];
+        let own = Material {
+            colour: [0.9, 0.0, 0.9],
+            ..Material::default()
+        };
+        let id = s.add(ObjectKind::Terrain(spec), Transform::default(), own);
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("t.glb");
+        export(&s, None, &p, Format::Glb).unwrap();
+        let g = gltf::Gltf::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        let m = g.materials().find(|m| m.name() == Some(&format!("m{id}")));
+        assert_eq!(
+            m.unwrap().pbr_metallic_roughness().base_color_factor(),
+            [0.1, 0.6, 0.2, 1.0]
+        );
+        let p = d.path().join("t.obj");
+        export(&s, None, &p, Format::Obj).unwrap();
+        let mtl = std::fs::read_to_string(p.with_extension("mtl")).unwrap();
+        assert!(mtl.contains("Kd 0.1 0.6 0.2\n"), "{mtl}");
     }
 }

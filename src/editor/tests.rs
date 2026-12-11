@@ -1972,7 +1972,7 @@ fn add_terrain_defaults() {
         (t.brush, t.brush_size, t.strength, t.erosion),
         (Brush::Raise, 0.15, 0.5, 0.5)
     );
-    assert_eq!(o.at.size, Vec3::new(10.0, 3.0, 10.0));
+    assert_eq!(o.at.size, Vec3::new(10.0, 2.5, 10.0));
     assert_eq!(o.at.turn, Vec3::ZERO);
     assert!((o.at.pos.y - 0.01).abs() < 1e-6, "rests 0.01 above y = 0");
     // Kept, and the load cache holds just what's on disk.

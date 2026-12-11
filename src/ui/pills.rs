@@ -475,10 +475,24 @@ impl B<'_> {
         let w = PAD * 3.0 + lw + rw;
         let left = grid_rows as f32 * PITCH + ROW + 108.0 + ROW;
         let right = ROW * (1.0 + 5.0 + 7.0);
-        let size = (w, left.max(right) + PAD);
+        // A terrain's band is named first, as the object pill names its
+        // object (R42).
+        let band = match ed.selected_terrain() {
+            Some(_) => MaterialFor::LOOK
+                .iter()
+                .find(|(f, _)| *f == ed.material_for)
+                .map_or("Flats", |(_, n)| *n),
+            None => "",
+        };
+        let head = if band.is_empty() { 0.0 } else { ROW };
+        let size = (w, head + left.max(right) + PAD);
         let c = pill_at(at, size, ed.win);
         self.pill(c, size);
-        let (x0, mut y) = (c.0 - w / 2.0 + PAD, c.1 - size.1 / 2.0 + PAD / 2.0);
+        let top = c.1 - size.1 / 2.0 + PAD / 2.0;
+        if !band.is_empty() {
+            self.label(c.0, top + ROW / 2.0, band, 0.07);
+        }
+        let (x0, mut y) = (c.0 - w / 2.0 + PAD, top + head);
         let x1 = x0 + lw + PAD;
 
         // Preset beads.
@@ -559,7 +573,7 @@ impl B<'_> {
         }
 
         // Pattern, then the numbers.
-        let mut ry = c.1 - size.1 / 2.0 + PAD / 2.0;
+        let mut ry = top + head;
         self.label(x1 + rw / 2.0, ry + ROW / 2.0, "Pattern", 0.25);
         ry += ROW;
         for (k, (p, name)) in PATTERNS.iter().enumerate() {

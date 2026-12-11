@@ -1,7 +1,7 @@
 # Saf3D
 
 Saf3D is Safyre's 3D designer. You build a scene from simple shapes, solid
-3D text, logos and pictures, give them materials (chrome, glass, water, wood
+3D text, logos, pictures and sculpted terrain, give them materials (chrome, glass, water, wood
 and more), light it, and render it into a picture with a ray tracer: real
 mirror reflections, glass that bends light, and sharp shadows. Models can
 be exported for other 3D apps. It follows Safyre's drop look: black and
@@ -14,18 +14,20 @@ white, with glass beads and pills. It never uses the network.
 
 Tools are beads down the edge. Hover one to see its name and key:
 
-| Tool   | Key |
-|--------|-----|
-| Select | V   |
-| Turn   | R   |
-| Size   | S   |
-| Add    | A   |
-| Camera | C   |
-| Sky    | K   |
+| Tool    | Key |
+|---------|-----|
+| Select  | V   |
+| Turn    | R   |
+| Size    | S   |
+| Add     | A   |
+| Terrain | T   |
+| Camera  | C   |
+| Sky     | K   |
 
 The Add pill has Sphere, Cube, Cylinder, Cone, Torus, Pyramid, Disc, Square,
-Ground, Water, Light, Text, Logo… and Picture…. Right-click an object's bead
-for Duplicate, Rename, Hide/Show, Edit material, Export… and Delete. The
+Ground, Water, Terrain, Light, Text, Logo… and Picture…. Right-click an
+object's bead for Duplicate, Rename, Hide/Show, Edit material, Export… and
+Delete. The
 scene bead's pill has Back to gallery, New, Rename, Render, Render size…,
 Save PNG…, Export model…, Undo and Redo.
 
@@ -69,14 +71,44 @@ down to 2048 pixels on their longer side.
 Logos and pictures are copied into Saf3D's own folder, so a scene keeps
 working if the original file moves. Files bigger than 32 MB aren't opened.
 
+### Terrain
+
+Add, then Terrain, puts a 10 x 2.5 x 10 Mountains landscape on the ground:
+grass on the flats, rock on the steep slopes and snow on the peaks. Select
+it and choose the Terrain tool (T) to sculpt it; with no terrain selected,
+the tool asks you to pick one. Its pill has:
+
+- **Brush:** Raise, Lower, Smooth, Flatten or Roughen, with **Brush size**
+  (a share of the terrain's width) and **Strength**. Drag on the terrain to
+  paint; the circle shows where. Each stroke is one undo step, and you see
+  it change as you drag. Esc mid-stroke drops it.
+- **Style:** Hills, Mountains, Ridges, Dunes, Islands or Terraces, with
+  **Roughness** and **Seed**. **Make new** makes fresh heights from them
+  (it replaces your sculpting, and can be undone).
+- **Water erosion** carves channels and **Thermal erosion** slumps steep
+  slopes, by **Erosion amount**. They work in the background ("Eroding…")
+  and land as one undo step; press again for more.
+- **Resolution:** 128, 256, 512 or 1024 points a side.
+- **Import heightmap…:** a PNG or JPEG becomes the heights (light is high),
+  at the terrain's resolution. Files bigger than 32 MB aren't opened.
+- **Look:** the Flats, Cliffs and Peaks rows each open the material pill
+  for that band, with the band's name at the top. **Cliff slope** is the
+  steepness (in degrees) where flats turn to cliffs, and **Snow line** the
+  height (0 to 1) where peaks begin.
+
+Heights are kept in Saf3D's own folder like pictures. A terrain renders as
+a closed slab, so it casts and takes shadows and sits in water like any
+solid.
+
 ### Export
 
 Export model… in the scene bead's pill writes the whole scene for other 3D
 apps; Export… on an object's bead writes just that object. Pick glTF binary
 (`.glb`, one file, the default) or OBJ (`.obj`, with its `.mtl` and any
 picture PNGs beside it). The shapes, text, logos and pictures go out with
-one flat colour, shine and see-through amount per material. Ground, water,
-lights, hidden objects and patterns stay behind.
+one flat colour, shine and see-through amount per material; a terrain goes
+out as its mesh with its Flats material. Ground, water, lights, hidden
+objects and patterns stay behind.
 
 ### Shortcuts
 
@@ -111,9 +143,9 @@ and sharpens as it goes.
 
 - Stage 1: first pictures. Shapes, materials, sky, camera, rendering, PNG
   saving, kept scenes.
-- Stage 2 (this one): text, logos and picture objects, plus OBJ and glTF
-  export.
-- Stage 3: terrain.
+- Stage 2: text, logos and picture objects, plus OBJ and glTF export.
+- Stage 3 (this one): terrain, with brushes, styles, erosion, heightmaps
+  and height and slope materials.
 - Stage 4: everything else.
 
 MIT licensed.

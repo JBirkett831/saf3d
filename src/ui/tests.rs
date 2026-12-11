@@ -1405,7 +1405,7 @@ fn terrain_pill_rows() {
     let t = texts(&s);
     assert!(t.contains(&"Brush size  0.15".to_string()), "{t:?}");
     assert!(t.contains(&"Seed  1".to_string()), "{t:?}");
-    assert!(t.contains(&"Cliff slope  35°".to_string()), "{t:?}");
+    assert!(t.contains(&"Cliff slope  60°".to_string()), "{t:?}");
     assert!(t.contains(&"Snow line  0.75".to_string()), "{t:?}");
     for b in Brush::ALL {
         assert!(has(&s, Target::Control(Control::TerrainBrush(b))), "{b:?}");
@@ -1449,6 +1449,10 @@ fn terrain_pill_rows() {
     e.material_for = MaterialFor::Cliffs;
     let s = build(&e, (1200.0, 800.0));
     in_order(&s, &["Color", "Second color", "Pattern", "Save as preset…"]);
+    // It names the band it edits first, as the object pill names its object.
+    in_order(&s, &["Cliffs", "Rock", "Color"]);
+    e.material_for = MaterialFor::Peaks;
+    in_order(&build(&e, (1200.0, 800.0)), &["Peaks", "Snow", "Color"]);
     let _ = id;
 }
 

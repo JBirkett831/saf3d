@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -22,9 +22,10 @@ use winit::{
 
 use crate::{
     editor::{
-        AddItem, Button, Control, Editor, Effect, Input, Key, Mods, ObjectAction, OpenFor,
-        SceneAction, Target, Tool,
+        AddItem, Button, Control, Editor, Effect, ErodeKind, Input, Key, MaterialFor, Mods,
+        ObjectAction, OpenFor, SceneAction, Target, Tool,
         render_job::RenderThread,
+        terrain_edit::{CANT_OPEN_HEIGHTMAP, ERODING, MISSING_TERRAIN},
         text_edit::{CANT_OPEN, CANT_OPEN_SVG, FILE_MAX, keep_picture},
     },
     geom::geom_of,
@@ -37,9 +38,10 @@ use crate::{
     },
     render::{Renderer, gpu::Gpu, preview::Preview},
     scene::{
-        ObjectKind, PictureSpec, Quality, Scene, Shape, Style, TerrainSpec, Transform,
+        Brush, ObjectKind, PictureSpec, Quality, Scene, Shape, Style, TerrainSpec, Transform,
         presets::builtin_presets,
     },
+    terrain::{self, erode},
     trace::Frame,
     ui::{balls::Balls, build::build, scene::hit, wheel},
     view::{View, render_rect},
@@ -67,6 +69,13 @@ pub enum Msg {
     /// How exporting went: the main file's name, or why not (None: the
     /// picker was cancelled).
     Exported(Option<Result<String, String>>),
+    /// An erosion of terrain `id`'s heights `from` is done: kept as the
+    /// asset named, or the note to show.
+    Eroded {
+        id: u64,
+        from: String,
+        result: Result<String, String>,
+    },
     /// A material ball is ready: draw again.
     Wake,
 }
@@ -82,6 +91,9 @@ pub enum Picked {
         asset: String,
         aspect: f32,
     },
+    /// A heightmap for terrain `id`, already decoded, resampled to its
+    /// resolution and kept as `asset`.
+    Heightmap { id: u64, asset: String },
 }
 
 /// The Open picker's filters: `(name, globs)`.
@@ -90,6 +102,8 @@ const PICTURE_FILTERS: [(&str, &str); 1] = [(
     "Pictures (*.png, *.jpg, *.jpeg, *.svg)",
     "*.png *.jpg *.jpeg *.svg",
 )];
+const HEIGHTMAP_FILTERS: [(&str, &str); 1] =
+    [("Images (*.png, *.jpg, *.jpeg)", "*.png *.jpg *.jpeg")];
 /// The export picker's filters; `.glb` (the suggested name) first.
 const EXPORT_FILTERS: [(&str, &str); 2] =
     [("glTF binary (*.glb)", "*.glb"), ("OBJ (*.obj)", "*.obj")];
@@ -240,6 +254,10 @@ fn deliver(ed: &mut Editor, m: Msg) {
         Msg::Opened(Some(Err(note))) => ed.say(note),
         Msg::Exported(Some(Ok(file))) => ed.say(format!("Exported {file}.")),
         Msg::Exported(Some(Err(e))) => ed.say(format!("Couldn't export: {e}")),
+        Msg::Eroded { id, from, result } => match result {
+            Ok(asset) => ed.apply_erosion(id, &from, asset),
+            Err(note) => ed.say(note),
+        },
         Msg::Saved(None) | Msg::Opened(None) | Msg::Exported(None) | Msg::Wake => {}
     }
 }
@@ -256,7 +274,53 @@ fn add_picked(ed: &mut Editor, picked: Picked) -> Result<(), String> {
             ed.add_kept_picture(&name, asset, aspect);
             Ok(())
         }
+        Picked::Heightmap { id, asset } => {
+            ed.add_heightmap(id, asset);
+            Ok(())
+        }
     }
+}
+
+/// On a worker thread: erode a copy of heights `from` (terrain `id`'s when
+/// asked) and keep it; the answer for the window thread.
+fn erode_job(id: u64, from: String, kind: ErodeKind, amount: f32, seed: u32) -> Msg {
+    let result = match terrain::load(&from) {
+        None => Err(MISSING_TERRAIN.to_string()),
+        Some(h) => {
+            let mut h = (*h).clone();
+            match kind {
+                ErodeKind::Water => erode::water(&mut h, amount, seed),
+                ErodeKind::Thermal => erode::thermal(&mut h, amount),
+            }
+            terrain::keep_and_remember(h)
+                .map(|(name, _)| name)
+                .map_err(|e| format!("That terrain couldn't be kept: {e}"))
+        }
+    };
+    Msg::Eroded { id, from, result }
+}
+
+/// On the picker's thread: a read heightmap for terrain `id` of resolution
+/// `res`, decoded, resampled to `res` and kept, or the heightmap note.
+fn prepare_heightmap(
+    (id, res): (u64, u32),
+    file: Option<Result<(String, Vec<u8>), String>>,
+) -> Option<Result<Picked, String>> {
+    let bytes = match file? {
+        Ok((_, b)) => b,
+        Err(note) => return Some(Err(note)),
+    };
+    let Some(h) = terrain::Heights::from_image(&bytes) else {
+        return Some(Err(CANT_OPEN_HEIGHTMAP.into()));
+    };
+    let h = if h.res == res { h } else { h.resample(res) };
+    Some(match terrain::keep_and_remember(h) {
+        Ok((asset, _)) => Ok(Picked::Heightmap { id, asset }),
+        Err(e) => {
+            eprintln!("saf3d: couldn't keep a heightmap: {e}");
+            Err(CANT_OPEN_HEIGHTMAP.into())
+        }
+    })
 }
 
 /// On the picker's thread: make a read file ready to add. A picture is
@@ -272,8 +336,8 @@ fn prepare(
     };
     Some(match kind {
         OpenFor::Logo => Ok(Picked::Logo { name, svg: bytes }),
-        // Wired with the erosion worker (Task 7).
-        OpenFor::Heightmap => Err(crate::editor::terrain_edit::CANT_OPEN_HEIGHTMAP.into()),
+        // Needs its terrain: see `prepare_heightmap`.
+        OpenFor::Heightmap => Err(CANT_OPEN_HEIGHTMAP.into()),
         OpenFor::Picture => keep_picture(&bytes).map(|(asset, aspect)| {
             let spec = PictureSpec {
                 asset: asset.clone(),
@@ -322,7 +386,7 @@ fn read_picked(
     let cant = match kind {
         OpenFor::Logo => CANT_OPEN_SVG,
         OpenFor::Picture => CANT_OPEN,
-        OpenFor::Heightmap => crate::editor::terrain_edit::CANT_OPEN_HEIGHTMAP,
+        OpenFor::Heightmap => CANT_OPEN_HEIGHTMAP,
     };
     let name = path
         .file_name()
@@ -465,8 +529,32 @@ impl App {
                 }
                 // Drawn from `Editor::note`.
                 Effect::Note(_) => {}
-                // The erosion worker and the heightmap picker come in Task 7.
-                Effect::Erode { .. } | Effect::PickOpen(OpenFor::Heightmap) => {}
+                Effect::Erode {
+                    id,
+                    from,
+                    kind,
+                    amount,
+                    seed,
+                } => {
+                    self.ed.say(ERODING);
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let _ = proxy.send_event(erode_job(id, from, kind, amount, seed));
+                    });
+                }
+                Effect::PickOpen(OpenFor::Heightmap) => {
+                    // For the terrain selected now, at its resolution now.
+                    let Some(target) = self.ed.selected_terrain().map(|(id, t)| (id, t.res)) else {
+                        continue;
+                    };
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let kind = OpenFor::Heightmap;
+                        let picked = portal::open_file("Import a heightmap", &HEIGHTMAP_FILTERS);
+                        let file = prepare_heightmap(target, read_picked(picked, kind, FILE_MAX));
+                        let _ = proxy.send_event(Msg::Opened(file));
+                    });
+                }
                 Effect::PickOpen(kind) => {
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
@@ -508,6 +596,14 @@ impl App {
             return;
         };
         let t0 = Instant::now();
+        // The demo's orbit strokes a live terrain each frame, round a circle.
+        if let Some(b) = &self.bench
+            && self.ed.live_terrain().is_some()
+        {
+            let a = b.times.len() as f32 * 0.1;
+            self.ed
+                .stroke_at(Vec2::new(a.cos(), a.sin()) * 0.5, 1.0 / 60.0);
+        }
         let scale = gpu.window.scale_factor() as f32;
         let size = gpu.window.inner_size();
         let phys = (size.width, size.height);
@@ -829,8 +925,16 @@ enum Step {
     /// 20 at the origin, selected.
     Terrain(u32),
     /// `stroke`: the selected terrain's heights as a stroke under way, so
-    /// the preview uploads them every frame.
+    /// the preview uploads them every frame (and the orbit strokes it).
     Stroke,
+    /// `stroke:raise:X,Z:N`: a whole stroke with this brush on the selected
+    /// terrain, N steps of 1/60 s at object (X, Z), then kept.
+    StrokeAt { brush: Brush, at: Vec2, n: u32 },
+    /// `erode:water` (or thermal): press that erosion button.
+    Erode(ErodeKind),
+    /// `band:peaks` (or flats, cliffs): that Look row of the selected
+    /// terrain.
+    Band(MaterialFor),
 }
 
 /// A `;`-separated demo script.
@@ -879,8 +983,22 @@ fn parse_demo(script: &str) -> Result<Vec<Step>, String> {
             "wait" => Step::Wait(num()?),
             "gallery" => Step::Gallery,
             "delete" => Step::Delete,
+            "terrain" if arg.is_empty() => Step::Add(AddItem::Terrain),
             "terrain" => Step::Terrain(num()? as u32),
-            "stroke" => Step::Stroke,
+            "stroke" if arg.is_empty() => Step::Stroke,
+            "stroke" => parse_stroke(arg)?,
+            "band" => Step::Band(
+                MaterialFor::LOOK
+                    .into_iter()
+                    .find(|(_, n)| n.eq_ignore_ascii_case(arg))
+                    .ok_or(format!("no band {arg:?}"))?
+                    .0,
+            ),
+            "erode" => Step::Erode(match arg {
+                "water" => ErodeKind::Water,
+                "thermal" => ErodeKind::Thermal,
+                _ => return Err(format!("erode needs water or thermal, not {arg:?}")),
+            }),
             "text" => Step::Text(arg.to_string()),
             "font" => Step::Font(arg.to_string()),
             "logo" | "picture" | "export" if arg.is_empty() => {
@@ -904,6 +1022,28 @@ fn parse_demo(script: &str) -> Result<Vec<Step>, String> {
         });
     }
     Ok(steps)
+}
+
+/// `brush:X,Z:N` of a `stroke:` step.
+fn parse_stroke(arg: &str) -> Result<Step, String> {
+    let bad = || format!("stroke needs BRUSH:X,Z:N, not {arg:?}");
+    let mut parts = arg.split(':').map(str::trim);
+    let (Some(b), Some(xz), Some(n), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(bad());
+    };
+    let brush = Brush::ALL
+        .into_iter()
+        .find(|x| format!("{x:?}").eq_ignore_ascii_case(b))
+        .ok_or_else(bad)?;
+    let (x, z) = xz.split_once(',').ok_or_else(bad)?;
+    let num = |v: &str| v.trim().parse::<f32>().map_err(|_| bad());
+    Ok(Step::StrokeAt {
+        brush,
+        at: Vec2::new(num(x)?, num(z)?),
+        n: n.parse().map_err(|_| bad())?,
+    })
 }
 
 /// A click on `t`, as the editor would get it.
@@ -1055,6 +1195,27 @@ fn apply(ed: &mut Editor, step: &Step) -> Result<Vec<Effect>, String> {
             }
             Vec::new()
         }
+        Step::StrokeAt { brush, at, n } => {
+            let (id, _) = ed.selected_terrain().ok_or("stroke: not a terrain")?;
+            let fx = click(ed, Target::Control(Control::TerrainBrush(*brush)));
+            if !ed.begin_stroke(id) {
+                return Err("stroke: heights missing".into());
+            }
+            for _ in 0..*n {
+                ed.stroke_at(*at, 1.0 / 60.0);
+            }
+            ed.end_stroke();
+            fx
+        }
+        Step::Erode(kind) => {
+            ed.selected_terrain().ok_or("erode: not a terrain")?;
+            let c = match kind {
+                ErodeKind::Water => Control::WaterErode,
+                ErodeKind::Thermal => Control::ThermalErode,
+            };
+            click(ed, Target::Control(c))
+        }
+        Step::Band(which) => click(ed, Target::Control(Control::Look(*which))),
         Step::WaitRender | Step::Orbit(_) | Step::Wait(_) => Vec::new(),
     })
 }
@@ -1088,10 +1249,15 @@ fn add_many(scene: &mut Scene, n: usize) {
 mod tests {
     use super::*;
     use crate::{
+        editor::terrain_edit::{CANT_OPEN_HEIGHTMAP, MISSING_TERRAIN},
+        scene::Brush,
+    };
+    use crate::{
         editor::{AddItem, Input, Mods, Target, Tool},
         io::{png::decode_png, store::Store},
         scene::{ObjectKind, Shape, presets::builtin_presets},
     };
+    use glam::Vec2;
     use winit::keyboard::{NamedKey, SmolStr};
 
     fn ed() -> (Editor, tempfile::TempDir) {
@@ -1368,6 +1534,146 @@ mod tests {
         assert!(e.live_terrain().is_none());
         apply(&mut e, &Step::Stroke).unwrap();
         assert_eq!(e.live_terrain().map(|(i, h)| (i, h.res)), Some((id, 128)));
+    }
+
+    #[test]
+    fn demo_terrain_steps_parse() {
+        assert_eq!(
+            parse_demo(
+                "terrain; stroke:raise:0.2,-0.5:30; erode:water; erode:thermal; \
+                 terrain:512; stroke"
+            )
+            .unwrap(),
+            vec![
+                Step::Add(AddItem::Terrain),
+                Step::StrokeAt {
+                    brush: Brush::Raise,
+                    at: Vec2::new(0.2, -0.5),
+                    n: 30
+                },
+                Step::Erode(ErodeKind::Water),
+                Step::Erode(ErodeKind::Thermal),
+                Step::Terrain(512),
+                Step::Stroke,
+            ]
+        );
+        assert_eq!(
+            parse_demo("band:Peaks").unwrap(),
+            vec![Step::Band(MaterialFor::Peaks)]
+        );
+        assert_eq!(
+            parse_demo("stroke:Roughen:0,0:1").unwrap(),
+            vec![Step::StrokeAt {
+                brush: Brush::Roughen,
+                at: Vec2::ZERO,
+                n: 1
+            }]
+        );
+        for bad in [
+            "stroke:paint:0,0:3",
+            "stroke:raise:0:3",
+            "stroke:raise:0,0",
+            "stroke:raise:0,0:x",
+            "erode",
+            "erode:wind",
+            "band:sky",
+            "terrain:big",
+        ] {
+            assert!(parse_demo(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn demo_stroke_and_erode_steps_drive_the_editor() {
+        crate::io::assets::test_dir();
+        let (mut e, _d) = ed();
+        let fx = apply(&mut e, &Step::Erode(ErodeKind::Water));
+        assert!(fx.is_err(), "no terrain selected");
+        apply(&mut e, &Step::Add(AddItem::Terrain)).unwrap();
+        let t = e.selected_terrain().unwrap().1.clone();
+        let before = crate::terrain::load(&t.heights).unwrap();
+        let lower = Step::StrokeAt {
+            brush: Brush::Lower,
+            at: Vec2::ZERO,
+            n: 10,
+        };
+        apply(&mut e, &lower).unwrap();
+        assert!(e.live_terrain().is_none(), "the stroke is kept");
+        let t = e.selected_terrain().unwrap().1.clone();
+        assert_eq!(t.brush, Brush::Lower);
+        let after = crate::terrain::load(&t.heights).unwrap();
+        assert!(after.sample(0.0, 0.0) < before.sample(0.0, 0.0));
+        apply(&mut e, &Step::Band(MaterialFor::Peaks)).unwrap();
+        assert!(e.material_open && e.material_for == MaterialFor::Peaks);
+        let fx = apply(&mut e, &Step::Erode(ErodeKind::Thermal)).unwrap();
+        assert!(
+            matches!(&fx[..], [Effect::Erode { kind: ErodeKind::Thermal, from, .. }]
+                if *from == t.heights),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn erosion_is_worked_off_the_window_and_lands() {
+        crate::io::assets::test_dir();
+        let (mut e, _d) = ed();
+        apply(&mut e, &Step::Add(AddItem::Terrain)).unwrap();
+        let (id, t) = e.selected_terrain().map(|(i, t)| (i, t.clone())).unwrap();
+        let m = erode_job(id, t.heights.clone(), ErodeKind::Water, 1.0, 1);
+        let Msg::Eroded {
+            result: Ok(asset), ..
+        } = &m
+        else {
+            panic!("{m:?}")
+        };
+        let asset = asset.clone();
+        assert_ne!(asset, t.heights);
+        deliver(&mut e, m);
+        assert_eq!(e.selected_terrain().unwrap().1.heights, asset);
+        e.undo();
+        assert_eq!(e.selected_terrain().unwrap().1.heights, t.heights);
+        // Heights that can't be read: the missing-terrain note, no change.
+        let m = erode_job(id, "nope.png".into(), ErodeKind::Thermal, 0.5, 1);
+        deliver(&mut e, m);
+        assert_eq!(e.note.as_ref().unwrap().0, MISSING_TERRAIN);
+        assert_eq!(e.selected_terrain().unwrap().1.heights, t.heights);
+    }
+
+    #[test]
+    fn heightmaps_are_kept_at_the_terrains_resolution() {
+        crate::io::assets::test_dir();
+        let (mut e, _d) = ed();
+        apply(&mut e, &Step::Add(AddItem::Terrain)).unwrap();
+        let (id, t) = e.selected_terrain().map(|(i, t)| (i, t.clone())).unwrap();
+        let file = |name: &str, b: &[u8]| Some(Ok((name.to_string(), b.to_vec())));
+        // 300 x 200, left dark, right light: kept 256 a side (the terrain's).
+        let rgba: Vec<u8> = (0..300 * 200)
+            .flat_map(|i| {
+                let v = if i % 300 < 150 { 20 } else { 230 };
+                [v, v, v, 255]
+            })
+            .collect();
+        let png = crate::io::png::encode_png(300, 200, &rgba);
+        let ready = prepare_heightmap((id, t.res), file("Hills.png", &png));
+        let Some(Ok(Picked::Heightmap { id: to, asset })) = &ready else {
+            panic!("{ready:?}")
+        };
+        assert_eq!(*to, id);
+        let h = crate::terrain::load(asset).unwrap();
+        assert_eq!(h.res, t.res);
+        assert!(h.sample(-0.9, 0.0) < 0.2 && h.sample(0.9, 0.0) > 0.8);
+        let asset = asset.clone();
+        deliver(&mut e, Msg::Opened(ready));
+        let now = e.selected_terrain().unwrap().1;
+        assert_eq!((now.heights.as_str(), now.res), (asset.as_str(), t.res));
+        // A bad file: the heightmap note, worked out on the picker's thread.
+        let bad = prepare_heightmap((id, t.res), file("x.png", b"nope"));
+        assert_eq!(bad, Some(Err(CANT_OPEN_HEIGHTMAP.into())));
+        deliver(&mut e, Msg::Opened(bad));
+        assert_eq!(e.note.as_ref().unwrap().0, CANT_OPEN_HEIGHTMAP);
+        // Cancelled: nothing.
+        assert_eq!(prepare_heightmap((id, t.res), None), None);
+        assert_eq!(HEIGHTMAP_FILTERS[0].0, "Images (*.png, *.jpg, *.jpeg)");
     }
 
     #[test]

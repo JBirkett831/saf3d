@@ -24,7 +24,7 @@ impl Default for TerrainLook {
             flats: p("Grass"),
             cliffs: p("Rock"),
             peaks: p("Snow"),
-            cliff_slope: 35.0,
+            cliff_slope: 60.0,
             snow_line: 0.75,
         }
     }

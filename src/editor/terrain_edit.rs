@@ -24,7 +24,7 @@ pub const MISSING_TERRAIN: &str = "A terrain this scene uses is missing.";
 
 /// A new terrain's resolution and size.
 const NEW_RES: u32 = 256;
-const NEW_SIZE: Vec3 = Vec3::new(10.0, 3.0, 10.0);
+const NEW_SIZE: Vec3 = Vec3::new(10.0, 2.5, 10.0);
 /// A new terrain rests this far above y = 0, so its lowest cells don't
 /// fight the Ground plane for the same pixels (R39).
 pub(super) const TERRAIN_LIFT: f32 = 0.01;
@@ -302,7 +302,7 @@ impl Editor {
         }
     }
 
-    /// Add a terrain: Mountains, 256 a side, 10 × 3 × 10, as one undo step.
+    /// Add a terrain: Mountains, 256 a side, 10 × 2.5 × 10, as one undo step.
     pub(super) fn add_terrain(&mut self) {
         let spec = TerrainSpec::new(String::new(), NEW_RES);
         let h = generate(spec.style, spec.res, spec.roughness, spec.seed);

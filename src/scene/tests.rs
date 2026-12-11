@@ -237,16 +237,16 @@ fn terrain_look_defaults_and_bands() {
         ),
         ("Grass", "Rock", "Snow")
     );
-    assert_eq!((l.cliff_slope, l.snow_line), (35.0, 0.75));
+    assert_eq!((l.cliff_slope, l.snow_line), (60.0, 0.75));
     assert_eq!(band_weights(0.2, 0.0, &l), (0.0, 0.0));
-    assert_eq!(band_weights(0.2, 60.0, &l), (1.0, 0.0));
+    assert_eq!(band_weights(0.2, 70.0, &l), (1.0, 0.0));
     assert_eq!(band_weights(0.95, 0.0, &l), (0.0, 1.0));
     // Steep high ground is cliff, not snow.
-    assert_eq!(band_weights(0.95, 60.0, &l), (1.0, 0.0));
-    let (wc, wp) = band_weights(0.75, 35.0, &l);
+    assert_eq!(band_weights(0.95, 70.0, &l), (1.0, 0.0));
+    let (wc, wp) = band_weights(0.75, 60.0, &l);
     assert!((wc - 0.5).abs() < 1e-6 && (wp - 0.25).abs() < 1e-6);
     assert_eq!(l.material_at(0.2, 0.0), l.flats);
-    assert_eq!(l.material_at(0.2, 60.0), l.cliffs);
+    assert_eq!(l.material_at(0.2, 70.0), l.cliffs);
     assert_eq!(l.material_at(0.95, 0.0), l.peaks);
 }
 
