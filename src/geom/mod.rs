@@ -291,10 +291,10 @@ static TEXTURES: Mutex<Vec<(String, Arc<Picture>)>> = Mutex::new(Vec::new());
 /// The most textures kept, and the most texels between them (the newest
 /// one is always kept).
 const TEXTURES_MAX: usize = 16;
-const TEXTURE_TEXELS: usize = 64 << 20;
+const TEXTURE_TEXELS: usize = 16 << 20;
 
 /// Picture texture asset `name`, decoded: read once, then kept with the
-/// most recently used 16 (up to 64M texels). `None` if it's missing or
+/// most recently used 16 (up to 16M texels). `None` if it's missing or
 /// can't be read (and then tried afresh next time).
 pub fn texture_of(name: &str) -> Option<Arc<Picture>> {
     {
@@ -307,7 +307,18 @@ pub fn texture_of(name: &str) -> Option<Arc<Picture>> {
         }
     }
     // Read outside the lock: a big picture mustn't hold up the others.
-    let pic = Arc::new(Picture::decode(&std::fs::read(assets::path(name)?).ok()?)?);
+    let path = assets::path(name)?;
+    let pic = match std::fs::read(&path).map(|b| Picture::decode(&b)) {
+        Ok(Some(p)) => Arc::new(p),
+        Ok(None) => {
+            eprintln!("saf3d: can't decode the picture texture {}", path.display());
+            return None;
+        }
+        Err(e) => {
+            eprintln!("saf3d: can't read {}: {e}", path.display());
+            return None;
+        }
+    };
     let texels = |p: &Picture| p.w as usize * p.h as usize;
     let mut kept = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     kept.retain(|(n, _)| n != name);

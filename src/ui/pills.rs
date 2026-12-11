@@ -3,8 +3,8 @@
 
 use crate::{
     editor::{
-        AddItem, ColourFor, Control, Edge, Editor, FONT_ROWS, MaterialFor, ObjectAction,
-        RENDER_SIZES, SceneTool, Side, Target, Tool, colour,
+        AddItem, ColourFor, Control, Edge, Editor, FONT_ROWS, MaterialFor, MaterialSub,
+        ObjectAction, RENDER_SIZES, SceneTool, Side, Target, Tool, colour,
         terrain_edit::{RESOLUTIONS, band},
         text_edit::{font_name, solid},
     },
@@ -193,7 +193,7 @@ fn look_rows(o: &Object) -> Vec<Row> {
         .collect()
 }
 
-/// The material pill's mapping chips.
+/// The Picture pill's mapping chips.
 const MAPPINGS: [(Mapping, &str); 4] = [
     (Mapping::Flat, "Flat"),
     (Mapping::Box, "Box"),
@@ -202,13 +202,17 @@ const MAPPINGS: [(Mapping, &str); 4] = [
 ];
 
 /// A picture's name in its row, in characters.
-const PICTURE_NAME_SHOWN: usize = 12;
+const PICTURE_NAME_SHOWN: usize = 24;
 
-/// The material pill's picture rows: `Picture…`; or with a picture, its
-/// name and `Remove`, the Mapping chips and Picture scale.
+/// The Picture pill's rows: `No picture yet` and `Choose picture…`; or
+/// with a picture, its name (choosing another), `Remove`, the Mapping
+/// chips and Picture scale.
 fn picture_rows(ed: &Editor, m: &Material) -> Vec<Row> {
     let Some(t) = &m.texture else {
-        return vec![button("Picture…", Control::TexturePick)];
+        return vec![
+            Row::Line("No picture yet".into(), Target::Backing, false),
+            button("Choose picture…", Control::TexturePick),
+        ];
     };
     let name = if t.name.is_empty() {
         "Picture"
@@ -220,14 +224,8 @@ fn picture_rows(ed: &Editor, m: &Material) -> Vec<Row> {
         shown.push('…');
     }
     vec![
-        Row::Cells(vec![
-            (shown, Target::Control(Control::TexturePick), false),
-            (
-                "Remove".into(),
-                Target::Control(Control::TextureRemove),
-                false,
-            ),
-        ]),
+        Row::Line(shown, Target::Control(Control::TexturePick), false),
+        button("Remove", Control::TextureRemove),
         Row::ChipLines(
             "Mapping",
             MAPPINGS
@@ -710,16 +708,17 @@ impl B<'_> {
             return;
         };
         let m: &Material = m;
+        if let Some(MaterialSub::Picture) = ed.material_sub {
+            self.stack(Place::Beside(at), 260.0, picture_rows(ed, m));
+            return;
+        }
         let mut all = presets::builtin_presets();
         all.extend(ed.user_presets.iter().cloned());
         let grid_rows = all.len().div_ceil(PER_ROW);
         let (lw, rw) = (230.0, 200.0);
         let w = PAD * 3.0 + lw + rw;
-        // Under the ball: the picture rows, then Save as preset….
-        let extra = picture_rows(ed, m);
-        let extra_h: f32 = extra.iter().map(Row::height).sum();
-        let left = grid_rows as f32 * PITCH + ROW + 108.0 + extra_h + ROW;
-        let right = ROW * (1.0 + 5.0 + 8.0);
+        let left = grid_rows as f32 * PITCH + ROW + 108.0 + ROW;
+        let right = ROW * (1.0 + 5.0 + 9.0);
         // A terrain's band is named first, as the object pill names its
         // object (R42).
         let band = match ed.selected_terrain() {
@@ -835,12 +834,14 @@ impl B<'_> {
             );
         }
         ry += 5.0 * ROW;
+        // The numbers, with the Picture… button after Reflection blur.
         for (k, (control, label, unit)) in [
             (Control::PatternScale, "Pattern size", ""),
             (Control::Gloss, "Gloss", "%"),
             (Control::Shine, "Shine", ""),
             (Control::Mirror, "Mirror", "%"),
             (Control::ReflectionBlur, "Reflection blur", ""),
+            (Control::Sub(MaterialSub::Picture), "Picture…", ""),
             (Control::Clear, "See-through", "%"),
             (Control::Bend, "Bend", ""),
             (Control::Bump, "Bump", "%"),
@@ -848,26 +849,16 @@ impl B<'_> {
         .into_iter()
         .enumerate()
         {
-            self.num_cell(
-                (x1 + rw / 2.0, ry + ROW / 2.0 + k as f32 * ROW),
-                rw,
-                control,
-                label,
-                unit,
-            );
+            let at = (x1 + rw / 2.0, ry + ROW / 2.0 + k as f32 * ROW);
+            if let Control::Sub(_) = control {
+                self.row(at, rw, label, Target::Control(control), false);
+            } else {
+                self.num_cell(at, rw, control, label, unit);
+            }
         }
 
-        // The picture texture, after the numbers.
-        self.rows(
-            (x0 + lw / 2.0, y + 108.0),
-            lw,
-            extra,
-            &mut Vec::new(),
-            &mut Vec::new(),
-        );
-
         // Keeping it.
-        let sy = y + 108.0 + extra_h + ROW / 2.0;
+        let sy = y + 108.0 + ROW / 2.0;
         match &ed.naming_preset {
             Some(name) => self.row(
                 (x0 + lw / 2.0, sy),

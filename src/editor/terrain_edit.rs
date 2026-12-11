@@ -283,6 +283,7 @@ impl Editor {
             if self.selected_terrain().is_some() {
                 self.material_for = which;
                 self.material_open = true;
+                self.material_sub = None;
                 self.tool_open = true;
                 self.picker = None;
             }

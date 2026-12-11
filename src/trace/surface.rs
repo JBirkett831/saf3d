@@ -59,7 +59,13 @@ pub fn texture_uv(t: &Texture, p: Vec3, n: Vec3) -> (f32, f32) {
 pub fn surface_at(m: &Material, local: Vec3, n_obj: Vec3, tex: Option<&Picture>) -> Surface {
     let colour = match (&m.texture, tex) {
         (Some(t), Some(pic)) => {
-            let (u, v) = texture_uv(t, local, n_obj);
+            let (u, mut v) = texture_uv(t, local, n_obj);
+            if t.mapping == Mapping::Sphere {
+                // The poles take the top and bottom rows, not a blend with
+                // the other edge wrapped round.
+                let half = 0.5 / pic.h as f32;
+                v = v.clamp(half, 1.0 - half);
+            }
             pic.texel_tiled(u, v)
         }
         _ => surface_colour(m, local),
@@ -138,6 +144,26 @@ mod tests {
             check(&sph, [1.0, 0.0, 0.0], z, (0.75, 0.5));
             check(&sph, [0.0, 0.0, 0.0], z, (0.5, 0.5));
         }
+    }
+
+    #[test]
+    fn sphere_poles_take_the_edge_rows() {
+        // Red over blue: the top pole is all red, the bottom all blue (not
+        // a blend wrapped round from the other edge).
+        let pic = Picture {
+            w: 1,
+            h: 2,
+            rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+        };
+        let m = Material {
+            texture: Some(tex(Mapping::Sphere, 1.0)),
+            ..Material::default()
+        };
+        let at = |p: Vec3| surface_at(&m, p, p, Some(&pic)).colour;
+        assert_eq!(at(Vec3::Y), [1.0, 0.0, 0.0]);
+        assert_eq!(at(Vec3::NEG_Y), [0.0, 0.0, 1.0]);
+        let mid = at(Vec3::X);
+        assert!((mid[0] - 0.5).abs() < 1e-5 && (mid[2] - 0.5).abs() < 1e-5);
     }
 
     #[test]

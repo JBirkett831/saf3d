@@ -44,7 +44,7 @@ uniform vec3 band_gloss;
 uniform vec3 band_shine;
 uniform float cliff_slope;  // degrees
 uniform float snow_line;    // height 0..1
-// A body's picture texture (unit 2: sRGB, straight, repeating) in place of
+// A body's picture texture (unit 2: SRGB8_ALPHA8, read linear; repeating) in place of
 // `albedo`, wrapped as surface::texture_uv: -1 none, 0 Flat, 1 Box,
 // 2 Cylinder, 3 Sphere.
 uniform highp int mapping;
@@ -133,9 +133,15 @@ vec3 body_colour() {
         }
     } else {
         float u = atan(p.x, p.z) / 6.2831853 + 0.5;
-        float v = mapping == 2
-            ? (1.0 - p.y / tex_scale) * 0.5
-            : acos(clamp(p.y / max(length(p), 1e-9), -1.0, 1.0)) / 3.1415927;
+        float v;
+        if (mapping == 2) {
+            v = (1.0 - p.y / tex_scale) * 0.5;
+        } else {
+            // The poles take the top and bottom rows (no wrapping round).
+            float half_row = 0.5 / float(textureSize(body_tex, 0).y);
+            v = clamp(acos(clamp(p.y / max(length(p), 1e-9), -1.0, 1.0)) / 3.1415927,
+                      half_row, 1.0 - half_row);
+        }
         uv = vec2(u, v);
     }
     vec2 dx = dFdx(uv);
@@ -149,7 +155,8 @@ vec3 body_colour() {
         dx.x = abs(dx2) < abs(dx.x) ? dx2 : dx.x;
         dy.x = abs(dy2) < abs(dy.x) ? dy2 : dy.x;
     }
-    return to_linear(textureGrad(body_tex, uv, dx, dy).rgb);
+    // An sRGB texture: it reads (and filters) in linear light.
+    return textureGrad(body_tex, uv, dx, dy).rgb;
 }
 
 void main() {

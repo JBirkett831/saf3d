@@ -287,6 +287,13 @@ pub enum Effect {
     },
 }
 
+/// A pill opened from the material pill, for the same material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialSub {
+    /// The picture texture.
+    Picture,
+}
+
 /// What an Open picker is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenFor {
@@ -595,6 +602,8 @@ pub enum Control {
     TexturePick,
     TextureRemove,
     TextureMapping(Mapping),
+    /// Open a pill from the material pill.
+    Sub(MaterialSub),
     // The Effects pill: each effect's number, then its switch.
     SunSize,
     Aperture,
@@ -779,6 +788,9 @@ pub struct Editor {
     pub material_open: bool,
     /// Which material the material pill edits.
     pub material_for: MaterialFor,
+    /// A pill opened from the material pill, showing in its place (Esc
+    /// goes back to it).
+    pub material_sub: Option<MaterialSub>,
     pub view: View,
     pub win: (f32, f32),
     /// The view is the render camera: navigating moves the camera.
@@ -906,6 +918,7 @@ impl Editor {
             tool_open: true,
             material_open: false,
             material_for: MaterialFor::Object,
+            material_sub: None,
             view: View::from_camera(&crate::scene::new_scene().camera),
             win: (960.0, 680.0),
             look_through: false,
@@ -1012,6 +1025,7 @@ impl Editor {
         self.sizes_open = false;
         self.effects_open = false;
         self.material_open = false;
+        self.material_sub = None;
         self.entering = None;
         self.renaming = None;
         self.naming_preset = None;
@@ -1209,6 +1223,7 @@ impl Editor {
         self.picker = None;
         self.menu = None;
         self.material_open = false;
+        self.material_sub = None;
         self.scene_tool = None;
     }
 
@@ -1473,6 +1488,7 @@ impl Editor {
                 self.tool_open = true;
                 self.picker = None;
                 self.material_open = shape;
+                self.material_sub = None;
                 self.material_for = MaterialFor::Object;
             }
             ObjectAction::Export => {
@@ -1824,6 +1840,12 @@ impl Editor {
                 self.camera_step();
             }
             Control::Pattern(p) => self.edit_material(|m| m.pattern = p),
+            Control::Sub(sub) => {
+                if self.edited_material().is_some() {
+                    self.material_sub = Some(sub);
+                    self.picker = None;
+                }
+            }
             Control::TexturePick => {
                 if self.edited_material().is_some() {
                     self.out.push(Effect::PickOpen(OpenFor::Texture));
@@ -2039,6 +2061,11 @@ impl Editor {
     /// render view, else puts the tool down.
     fn escape(&mut self) {
         let material = self.material_open && self.tool_open;
+        // A pill opened from the material pill goes back to it.
+        if material && self.material_sub.is_some() && self.menu.is_none() && self.picker.is_none() {
+            self.material_sub = None;
+            return;
+        }
         let pill = self.sizes_open || self.effects_open || self.scene_tool.is_some();
         if self.menu.is_some() || self.picker.is_some() || pill || material {
             self.menu = None;
@@ -2047,6 +2074,7 @@ impl Editor {
             self.effects_open = false;
             self.scene_tool = None;
             self.material_open = false;
+            self.material_sub = None;
         } else if self.render.running {
             self.stop_render();
         } else if self.render.showing {

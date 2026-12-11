@@ -455,7 +455,7 @@ struct HeightTex {
     seen: u64,
 }
 
-/// A material's picture texture on the GPU: straight sRGB, mipmapped,
+/// A material's picture texture on the GPU: SRGB8_ALPHA8, mipmapped,
 /// repeating.
 struct BodyTex {
     tex: glow::Texture,
@@ -1544,8 +1544,8 @@ fn mapping_of(m: Mapping) -> i32 {
     }
 }
 
-/// Uploads picture texture `p` on unit 2: straight sRGB (its alpha is
-/// ignored), mipmapped, repeating. `None` when `p` doesn't fit or no
+/// Uploads picture texture `p` on unit 2 as SRGB8_ALPHA8 (so it filters
+/// and reads in linear light; its alpha is ignored), mipmapped, repeating. `None` when `p` doesn't fit or no
 /// texture could be made.
 fn put_texture(gl: &glow::Context, p: &Picture) -> Option<glow::Texture> {
     if !picture_fits(p) {
@@ -1576,7 +1576,7 @@ fn put_texture(gl: &glow::Context, p: &Picture) -> Option<glow::Texture> {
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
-            glow::RGBA8 as i32,
+            glow::SRGB8_ALPHA8 as i32,
             p.w as i32,
             p.h as i32,
             0,

@@ -2022,3 +2022,54 @@ fn missing_texture_renders_material_colour_and_notes() {
     let note = e.note.as_ref().map(|n| n.0.clone()).unwrap_or_default();
     assert!(note.contains(crate::editor::text_edit::MISSING), "{note:?}");
 }
+
+#[test]
+fn box_mapping_on_a_stretched_cube_in_a_turned_group() {
+    let asset = red_blue_asset();
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, 40.0));
+    let g = s.add(
+        ObjectKind::Group,
+        Transform {
+            pos: Vec3::new(-4.0, 2.0, 1.0),
+            turn: Vec3::new(25.0, 60.0, -15.0),
+            size: Vec3::ONE,
+        },
+        Material::default(),
+    );
+    let c = add(
+        &mut s,
+        Shape::Cube,
+        Transform {
+            pos: Vec3::ZERO,
+            turn: Vec3::new(0.0, 0.0, 10.0),
+            size: Vec3::new(1.0, 3.0, 0.5),
+        },
+        textured(&asset, crate::scene::Mapping::Box),
+    );
+    s.objects.last_mut().unwrap().parent = Some(g);
+    let world = s.layout().world[s.objects.iter().position(|o| o.id == c).unwrap()];
+    let normal_m = Mat3::from_mat4(world.inverse()).transpose();
+    let t = Tracer::new(&s, (32, 32));
+    // (object-space point, face normal, red?): each face in its own plane,
+    // left half red and right half blue seen from outside.
+    for (p, n, red) in [
+        (Vec3::new(-0.5, 0.2, 1.0), Vec3::Z, true),
+        (Vec3::new(0.5, 0.2, 1.0), Vec3::Z, false),
+        (Vec3::new(1.0, 0.2, 0.5), Vec3::X, true),
+        (Vec3::new(1.0, 0.2, -0.5), Vec3::X, false),
+        (Vec3::new(-1.0, 0.2, -0.5), Vec3::NEG_X, true),
+        (Vec3::new(-0.5, 1.0, 0.3), Vec3::Y, true),
+        (Vec3::new(0.5, 1.0, 0.3), Vec3::Y, false),
+    ] {
+        let at = world.transform_point3(p);
+        let wn = (normal_m * n).normalize();
+        let got = t
+            .hit_colour(&Ray {
+                o: at + wn * 5.0,
+                d: -wn,
+            })
+            .unwrap();
+        let want = if red { PURE_RED } else { PURE_BLUE };
+        assert!(near(got, want), "{p} on {n}: {got:?}");
+    }
+}

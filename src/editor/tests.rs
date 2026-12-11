@@ -4195,7 +4195,17 @@ fn texture_picker_set_and_remove() {
     let (mut e, _d) = open();
     let id = sphere(&e);
     click(&mut e, Target::ObjectMenu(id, ObjectAction::EditMaterial));
-    // Picture… asks the app for a picture.
+    // Picture… opens the Picture pill; Esc goes back to the material
+    // pill, and Esc again closes that.
+    press(&mut e, Control::Sub(MaterialSub::Picture));
+    assert_eq!(e.material_sub, Some(MaterialSub::Picture));
+    e.on(esc(), None);
+    assert!(e.material_open && e.material_sub.is_none());
+    e.on(esc(), None);
+    assert!(!e.material_open);
+    click(&mut e, Target::ObjectMenu(id, ObjectAction::EditMaterial));
+    press(&mut e, Control::Sub(MaterialSub::Picture));
+    // Choose picture… asks the app for a picture.
     assert_eq!(
         press(&mut e, Control::TexturePick),
         vec![Effect::PickOpen(OpenFor::Texture)]
@@ -4235,6 +4245,10 @@ fn texture_picker_set_and_remove() {
     // On a terrain, the band the pill edits.
     let ter = add_terrain(&mut e);
     press(&mut e, Control::Look(MaterialFor::Cliffs));
+    assert_eq!(
+        e.material_sub, None,
+        "a Look row opens the material pill itself"
+    );
     e.set_texture("Rock.jpg", "00000000000000cc-1.png".into());
     let look = &tspec(&e, ter).look;
     assert_eq!(look.cliffs.texture.as_ref().unwrap().name, "Rock");

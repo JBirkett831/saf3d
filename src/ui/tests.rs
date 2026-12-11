@@ -708,6 +708,18 @@ fn material_pill_copy_and_controls() {
     assert!(texts(&build(&e, WIN)).iter().any(|t| t.contains("Sh|")));
 }
 
+/// Every pill's corners in `s` are inside the drop's oval.
+fn pills_inside(s: &Scene<Target>, win: (f32, f32), what: &str) {
+    for i in &s.items {
+        if let Item::Pill { x, y, w, h, .. } = *i {
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let p = (x + sx * w / 2.0, y + sy * h / 2.0);
+                assert!(inside_oval(p, win), "{what}: pill {x},{y} {w}x{h} {win:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn material_pill_rows() {
     let (mut e, _d) = open();
@@ -715,20 +727,39 @@ fn material_pill_rows() {
     e.selected = Some(id);
     e.set_tool(Some(Tool::Select));
     e.material_open = true;
-    // No picture: a Picture… button after Reflection blur, nothing more.
-    let s = build(&e, WIN);
-    in_order(&s, &["Reflection blur", "Picture…", "Save as preset…"]);
-    assert!(has(&s, Target::Control(Control::TexturePick)));
-    assert!(!texts(&s).iter().any(|t| t.starts_with("Mapping")));
-    assert!(!has(&s, Target::Control(Control::TextureRemove)));
-    assert!(!has(&s, Target::Control(Control::TextureScale)));
-    // A picture: its name with Remove, the Mapping chips and its scale.
-    e.set_texture("Bricks.png", "00000000000000aa-1.png".into());
+    // One button row after Reflection blur opens the Picture pill.
     let s = build(&e, WIN);
     in_order(
         &s,
         &[
             "Reflection blur",
+            "Picture…",
+            "See-through",
+            "Save as preset…",
+        ],
+    );
+    let open_it = Target::Control(Control::Sub(MaterialSub::Picture));
+    assert!(has(&s, open_it));
+    for c in [
+        Control::TexturePick,
+        Control::TextureRemove,
+        Control::TextureScale,
+        Control::TextureMapping(Mapping::Box),
+    ] {
+        assert!(!has(&s, Target::Control(c)), "{c:?}");
+    }
+    // Without a picture.
+    e.material_sub = Some(MaterialSub::Picture);
+    let s = build(&e, WIN);
+    assert_eq!(texts(&s), ["No picture yet", "Choose picture…"]);
+    assert!(has(&s, Target::Control(Control::TexturePick)));
+    assert!(!texts(&s).iter().any(|t| t.starts_with("Reflection blur")));
+    // With one: its name, Remove, the Mapping chips and Picture scale.
+    e.set_texture("Bricks.png", "00000000000000aa-1.png".into());
+    let s = build(&e, WIN);
+    assert_eq!(
+        texts(&s),
+        [
             "Bricks",
             "Remove",
             "Mapping",
@@ -736,12 +767,11 @@ fn material_pill_rows() {
             "Box",
             "Cylinder",
             "Sphere",
-            "Picture scale",
-            "Save as preset…",
-        ],
+            "Picture scale  1.00"
+        ]
     );
-    assert!(!texts(&s).iter().any(|t| t.starts_with("Picture…")));
     for c in [
+        Control::TexturePick,
         Control::TextureRemove,
         Control::TextureScale,
         Control::TextureMapping(Mapping::Flat),
@@ -763,19 +793,27 @@ fn material_pill_rows() {
             _ => None,
         })
         .collect();
-    assert!(lit.contains(&"Box") && !lit.contains(&"Flat"), "{lit:?}");
-    assert!(texts(&s).iter().any(|t| t == "Picture scale  1.00"));
-    // Every row of the tallest material pill is inside the drop.
+    assert_eq!(lit, ["Box"]);
+    // Both pills, at their tallest, inside the drop at every size; and
+    // for a terrain band too.
+    let ter = e.scene.as_mut().unwrap().add(
+        ObjectKind::Terrain(TerrainSpec::new("none.png".into(), 256)),
+        Default::default(),
+        Material::default(),
+    );
     for win in [(800.0, 600.0), (960.0, 680.0), (1200.0, 800.0)] {
         e.on(Input::Resize(win), None);
-        let s = build(&e, win);
-        for i in &s.items {
-            if let Item::Pill { x, y, w, h, .. } = *i {
-                for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                    let p = (x + sx * w / 2.0, y + sy * h / 2.0);
-                    assert!(inside_oval(p, win), "pill {x},{y} {w}x{h} {win:?}");
-                }
-            }
+        for (sel, tool, band) in [
+            (id, Tool::Select, MaterialFor::Object),
+            (ter, Tool::Terrain, MaterialFor::Peaks),
+        ] {
+            e.selected = Some(sel);
+            e.set_tool(Some(tool));
+            e.material_open = true;
+            e.material_for = band;
+            pills_inside(&build(&e, win), win, "material");
+            e.material_sub = Some(MaterialSub::Picture);
+            pills_inside(&build(&e, win), win, "picture");
         }
     }
 }
