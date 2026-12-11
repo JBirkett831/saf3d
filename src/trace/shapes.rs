@@ -185,7 +185,7 @@ pub fn first_hit(p: &Prepared, g: &Geom, ray: &Ray, t_min: f32, t_max: f32) -> O
         Geom::Mesh(mg) => {
             return mg
                 .bvh
-                .first(&object_ray(), t_min, t_max)
+                .first(&mg.mesh, &object_ray(), t_min, t_max)
                 .map(|(h, inside)| {
                     (
                         Hit {

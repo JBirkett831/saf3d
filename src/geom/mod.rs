@@ -58,31 +58,76 @@ impl PictureGeom {
     }
 }
 
-/// The geometry cache holds at most this many texts, logos and pictures.
-const CACHE_MAX: usize = 32;
+/// The geometry cache holds at most this many texts, logos and pictures…
+const CACHE_MAX: usize = 128;
+/// …and at most this many triangles between them (a single bigger one is
+/// still kept, alone).
+const CACHE_TRIS: usize = 8_000_000;
+/// A cached picture weighs 2 triangles plus one per this many texels.
+const TEXELS_PER_TRI: usize = 4;
 
-/// Key → (last use, geometry).
+/// How much `g` counts against `CACHE_TRIS`.
+fn weight(g: &Geom) -> usize {
+    match g {
+        Geom::Prim(_) => 0,
+        Geom::Mesh(m) => m.mesh.tri.len(),
+        Geom::Picture(p) => 2 + p.pic.w as usize * p.pic.h as usize / TEXELS_PER_TRI,
+    }
+}
+
+/// Key → (last use, geometry), least recently used out first.
+#[derive(Default)]
 struct Cache {
     map: HashMap<u64, (u64, Geom)>,
     clock: u64,
+    /// Total `weight` of the entries.
+    tris: usize,
+}
+
+impl Cache {
+    fn get(&mut self, key: u64) -> Option<Geom> {
+        self.clock += 1;
+        let now = self.clock;
+        self.map.get_mut(&key).map(|e| {
+            e.0 = now;
+            e.1.clone()
+        })
+    }
+
+    /// Keeps `g` under `key`, then drops the least recently used others
+    /// while there are more than `max` entries or `max_tris` triangles.
+    fn put(&mut self, key: u64, g: Geom, max: usize, max_tris: usize) {
+        self.clock += 1;
+        self.tris += weight(&g);
+        if let Some((_, old)) = self.map.insert(key, (self.clock, g)) {
+            self.tris -= weight(&old);
+        }
+        while self.map.len() > max || self.tris > max_tris {
+            let oldest = self
+                .map
+                .iter()
+                .filter(|(k, _)| **k != key)
+                .min_by_key(|(_, e)| e.0)
+                .map(|(k, _)| *k);
+            let Some(k) = oldest else { break };
+            if let Some((_, old)) = self.map.remove(&k) {
+                self.tris -= weight(&old);
+            }
+        }
+    }
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
 fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let c = guard.get_or_insert_with(|| Cache {
-        map: HashMap::new(),
-        clock: 0,
-    });
-    c.clock += 1;
-    f(c)
+    f(guard.get_or_insert_with(Cache::default))
 }
 
 /// The geometry of `kind`: `None` for lights, and for a logo or picture
 /// whose asset is missing or can't be read. Texts, logos and pictures are
 /// built once and cached by FNV-1a of the kind's JSON; the cache keeps the
-/// 32 most recently used.
+/// most recently used, up to 128 of them and 8M triangles.
 pub fn geom_of(kind: &ObjectKind) -> Option<Geom> {
     match kind {
         ObjectKind::Shape(s) => return Some(Geom::Prim(*s)),
@@ -90,27 +135,12 @@ pub fn geom_of(kind: &ObjectKind) -> Option<Geom> {
         _ => {}
     }
     let key = assets::fnv1a(serde_json::to_string(kind).ok()?.as_bytes());
-    let hit = with_cache(|c| {
-        let now = c.clock;
-        c.map.get_mut(&key).map(|e| {
-            e.0 = now;
-            e.1.clone()
-        })
-    });
-    if hit.is_some() {
-        return hit;
+    if let Some(g) = with_cache(|c| c.get(key)) {
+        return Some(g);
     }
     // Built outside the lock: a long text or logo mustn't hold up others.
     let g = build(kind, key)?;
-    with_cache(|c| {
-        c.map.insert(key, (c.clock, g.clone()));
-        while c.map.len() > CACHE_MAX {
-            let oldest = c.map.iter().min_by_key(|(_, e)| e.0).map(|(k, _)| *k);
-            if let Some(k) = oldest {
-                c.map.remove(&k);
-            }
-        }
-    });
+    with_cache(|c| c.put(key, g.clone(), CACHE_MAX, CACHE_TRIS));
     Some(g)
 }
 
@@ -184,6 +214,57 @@ mod tests {
             geom_of(&ObjectKind::Shape(Shape::Cube)),
             Some(Geom::Prim(Shape::Cube))
         ));
+    }
+
+    /// A cached mesh of `n` (degenerate) triangles.
+    fn mesh_of(n: usize, key: u64) -> Geom {
+        let mesh = Mesh {
+            pos: vec![Vec3::ZERO; 3],
+            normal: Vec::new(),
+            tri: vec![[0, 1, 2]; n],
+            uv: Vec::new(),
+        };
+        let bvh = Bvh::new(&mesh);
+        Geom::Mesh(Arc::new(MeshGeom { mesh, bvh, key }))
+    }
+
+    #[test]
+    fn cache_evicts_least_recent_past_the_triangle_budget() {
+        let mut c = Cache::default();
+        let (max, tris) = (10, 250);
+        for k in 1..=3 {
+            c.put(k, mesh_of(100, k), max, tris);
+        }
+        // 300 > 250: the oldest (1) went; 2 and 3 stay.
+        assert!(c.get(1).is_none());
+        assert!(c.get(2).is_some() && c.get(3).is_some());
+        assert_eq!(c.tris, 200);
+        // Using 2 makes 3 the least recent.
+        c.get(2);
+        c.put(4, mesh_of(100, 4), max, tris);
+        assert!(c.get(3).is_none() && c.get(2).is_some() && c.get(4).is_some());
+        // One mesh over the whole budget stays, alone.
+        c.put(5, mesh_of(1000, 5), max, tris);
+        assert!(c.get(5).is_some());
+        assert_eq!((c.map.len(), c.tris), (1, 1000));
+        // Pictures weigh in by their texels.
+        let pic = Geom::Picture(Arc::new(PictureGeom {
+            pic: Picture {
+                w: 20,
+                h: 20,
+                rgba: vec![0; 1600],
+            },
+            half: Vec2::ONE,
+            key: 6,
+        }));
+        assert_eq!(weight(&pic), 2 + 400 / TEXELS_PER_TRI);
+        // The entry count bounds it too.
+        let mut c = Cache::default();
+        for k in 0..5 {
+            c.put(k, mesh_of(1, k), 3, tris);
+        }
+        assert_eq!(c.map.len(), 3);
+        assert!(c.get(0).is_none() && c.get(4).is_some());
     }
 
     #[test]

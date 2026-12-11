@@ -3,6 +3,9 @@
 //! Built by binned SAH (12 bins on each axis, at most 4 triangles a leaf),
 //! with every node in one `Vec`. Rays are object-space and need not be
 //! unit; `t` is in units of the ray's direction, as for the primitives.
+//!
+//! The BVH keeps only its nodes and the leaf order of the triangles; the
+//! mesh it was built from is passed back in to every query.
 
 use glam::Vec3;
 
@@ -32,15 +35,13 @@ struct Node {
     count: u32,
 }
 
-/// A triangle mesh ready for ray queries in object space.
+/// Ray queries over one triangle mesh in object space. Every query takes
+/// that same mesh.
 #[derive(Clone, Debug, Default)]
 pub struct Bvh {
     nodes: Vec<Node>,
-    /// Triangles in leaf order.
-    tri: Vec<[u32; 3]>,
-    pos: Vec<Vec3>,
-    /// Per vertex, or empty (flat shading).
-    normal: Vec<Vec3>,
+    /// Indices into the mesh's `tri`, in leaf order.
+    order: Vec<u32>,
 }
 
 /// A triangle's box, while building.
@@ -191,17 +192,8 @@ impl Bvh {
                 })
             })
             .collect();
-        let normal = if mesh.normal.len() == mesh.pos.len() {
-            mesh.normal.clone()
-        } else {
-            Vec::new()
-        };
         if items.is_empty() {
-            return Bvh {
-                pos: mesh.pos.clone(),
-                normal,
-                ..Bvh::default()
-            };
+            return Bvh::default();
         }
         let empty = Node {
             min: Vec3::ZERO,
@@ -242,23 +234,18 @@ impl Bvh {
             }
         }
         nodes.shrink_to_fit();
-        let tri = items.iter().map(|it| mesh.tri[it.tri as usize]).collect();
-        Bvh {
-            nodes,
-            tri,
-            pos: mesh.pos.clone(),
-            normal,
-        }
+        let order = items.iter().map(|it| it.tri).collect();
+        Bvh { nodes, order }
     }
 
     /// Every stretch of the ray's whole line inside the mesh, sorted. A
     /// crossing enters where the triangle faces against the ray. Nested
     /// enters (overlapping parts) join one span; an exit with nothing open
     /// is dropped, and an enter left open at the end gets `exit: None`.
-    pub fn spans(&self, ray: &Ray) -> Vec<Span> {
+    pub fn spans(&self, mesh: &Mesh, ray: &Ray) -> Vec<Span> {
         let mut xs: Vec<(Hit, bool)> = Vec::new();
-        self.walk(ray, f32::NEG_INFINITY, f32::INFINITY, |i, t, u, v| {
-            xs.push(self.hit(i, ray, t, u, v));
+        self.walk(mesh, ray, f32::NEG_INFINITY, f32::INFINITY, |i, t, u, v| {
+            xs.push(hit(mesh, i, ray, t, u, v));
             None
         });
         xs.sort_by(|a, b| a.0.t.total_cmp(&b.0.t));
@@ -292,13 +279,13 @@ impl Bvh {
 
     /// The nearest crossing with `t` in (t_min, t_max), and whether the ray
     /// was leaving the mesh there (`n·d > 0`).
-    pub fn first(&self, ray: &Ray, t_min: f32, t_max: f32) -> Option<(Hit, bool)> {
+    pub fn first(&self, mesh: &Mesh, ray: &Ray, t_min: f32, t_max: f32) -> Option<(Hit, bool)> {
         let mut best = None;
-        self.walk(ray, t_min, t_max, |i, t, u, v| {
+        self.walk(mesh, ray, t_min, t_max, |i, t, u, v| {
             best = Some((i, t, u, v));
             Some(t)
         });
-        best.map(|(i, t, u, v)| self.hit(i, ray, t, u, v))
+        best.map(|(i, t, u, v)| hit(mesh, i, ray, t, u, v))
     }
 
     /// The mesh's box (zero for an empty mesh).
@@ -309,9 +296,11 @@ impl Bvh {
     }
 
     /// Visits every triangle crossing with `t` in (t_min, t_max), near boxes
-    /// first. `found(tri, t, u, v)` may return a new, smaller `t_max`.
+    /// first. `found(tri, t, u, v)` (`tri` indexes `mesh.tri`) may return a
+    /// new, smaller `t_max`.
     fn walk(
         &self,
+        mesh: &Mesh,
         ray: &Ray,
         t_min: f32,
         mut t_max: f32,
@@ -338,11 +327,12 @@ impl Bvh {
             let n = &self.nodes[node as usize];
             if n.count > 0 {
                 for i in n.first..n.first + n.count {
-                    let [a, b, c] = self.tri[i as usize].map(|v| self.pos[v as usize]);
+                    let k = self.order[i as usize];
+                    let [a, b, c] = mesh.tri[k as usize].map(|v| mesh.pos[v as usize]);
                     if let Some((t, u, v)) = mt(ray.o, ray.d, a, b, c)
                         && t > t_min
                         && t < t_max
-                        && let Some(m) = found(i, t, u, v)
+                        && let Some(m) = found(k, t, u, v)
                     {
                         t_max = m;
                     }
@@ -387,35 +377,35 @@ impl Bvh {
             }
         }
     }
+}
 
-    /// The hit on leaf-order triangle `i`, and whether it is an exit. The
-    /// normal is interpolated from the vertex normals, but kept on the same
-    /// side of the ray as the triangle's own.
-    fn hit(&self, i: u32, ray: &Ray, t: f32, u: f32, v: f32) -> (Hit, bool) {
-        let [a, b, c] = self.tri[i as usize];
-        let [pa, pb, pc] = [a, b, c].map(|k| self.pos[k as usize]);
-        let g = (pb - pa).cross(pc - pa).normalize_or(Vec3::Z);
-        let gd = g.dot(ray.d);
-        let n = if self.normal.is_empty() {
-            g
+/// The hit on `mesh` triangle `i`, and whether it is an exit. The normal
+/// is interpolated from the vertex normals (when the mesh has one per
+/// vertex), but kept on the same side of the ray as the triangle's own.
+fn hit(mesh: &Mesh, i: u32, ray: &Ray, t: f32, u: f32, v: f32) -> (Hit, bool) {
+    let [a, b, c] = mesh.tri[i as usize];
+    let [pa, pb, pc] = [a, b, c].map(|k| mesh.pos[k as usize]);
+    let g = (pb - pa).cross(pc - pa).normalize_or(Vec3::Z);
+    let gd = g.dot(ray.d);
+    let n = if mesh.normal.len() != mesh.pos.len() {
+        g
+    } else {
+        let [na, nb, nc] = [a, b, c].map(|k| mesh.normal[k as usize]);
+        let s = (na * (1.0 - u - v) + nb * u + nc * v).normalize_or(g);
+        if (s.dot(ray.d) > 0.0) == (gd > 0.0) {
+            s
         } else {
-            let [na, nb, nc] = [a, b, c].map(|k| self.normal[k as usize]);
-            let s = (na * (1.0 - u - v) + nb * u + nc * v).normalize_or(g);
-            if (s.dot(ray.d) > 0.0) == (gd > 0.0) {
-                s
-            } else {
-                g
-            }
-        };
-        (
-            Hit {
-                t,
-                n,
-                local: ray.at(t),
-            },
-            gd > 0.0,
-        )
-    }
+            g
+        }
+    };
+    (
+        Hit {
+            t,
+            n,
+            local: ray.at(t),
+        },
+        gd > 0.0,
+    )
 }
 
 /// Möller–Trumbore over the whole line: (t, u, v), or `None` if the line
@@ -492,7 +482,7 @@ mod tests {
                 })
                 .filter(|t| *t > 0.0)
                 .min_by(f32::total_cmp);
-            let got = bvh.first(&ray, 0.0, f32::INFINITY).map(|(h, _)| h.t);
+            let got = bvh.first(&mesh, &ray, 0.0, f32::INFINITY).map(|(h, _)| h.t);
             match (brute, got) {
                 (None, None) => {}
                 (Some(a), Some(b)) => {
@@ -516,15 +506,15 @@ mod tests {
             o: Vec3::new(x, (lo.y + hi.y) * 0.5, 5.0),
             d: Vec3::NEG_Z,
         };
-        let (h, inside) = bvh.first(&ray, 0.0, f32::INFINITY).unwrap();
+        let (h, inside) = bvh.first(&mesh, &ray, 0.0, f32::INFINITY).unwrap();
         assert!(!inside);
         assert!((h.t - (5.0 - hi.z)).abs() < 1e-3, "{}", h.t);
         assert!((h.n.length() - 1.0).abs() < 1e-4 && h.n.dot(ray.d) < 0.0);
         assert!((h.local - ray.at(h.t)).length() < 1e-5);
-        let (h2, inside) = bvh.first(&ray, h.t + 1e-4, f32::INFINITY).unwrap();
+        let (h2, inside) = bvh.first(&mesh, &ray, h.t + 1e-4, f32::INFINITY).unwrap();
         assert!(inside && h2.n.dot(ray.d) > 0.0);
         assert!((h2.t - (5.0 - lo.z)).abs() < 1e-3, "{}", h2.t);
-        assert!(bvh.first(&ray, 0.0, h.t - 1e-3).is_none());
+        assert!(bvh.first(&mesh, &ray, 0.0, h.t - 1e-3).is_none());
     }
 
     #[test]
@@ -539,7 +529,7 @@ mod tests {
             o: Vec3::new(lo.x - 1.0, y, 0.1),
             d: Vec3::new(1.0, 0.0, -0.2 / (hi.x - lo.x + 2.0)).normalize(),
         };
-        let spans = bvh.spans(&ray);
+        let spans = bvh.spans(&mesh, &ray);
         assert_eq!(spans.len(), 2, "{spans:?}");
         for s in &spans {
             let exit = s.exit.expect("closed mesh: every span exits");
@@ -552,7 +542,7 @@ mod tests {
             o: Vec3::new((lo.x + hi.x) * 0.5, y, 5.0),
             d: Vec3::NEG_Z,
         };
-        assert!(bvh.spans(&hole).is_empty());
+        assert!(bvh.spans(&mesh, &hole).is_empty());
     }
 
     #[test]
@@ -569,7 +559,7 @@ mod tests {
             o: Vec3::new(0.2, 0.2, 1.0),
             d: Vec3::NEG_Z,
         };
-        let spans = bvh.spans(&ray);
+        let spans = bvh.spans(&mesh, &ray);
         assert_eq!(spans.len(), 1);
         assert!(spans[0].exit.is_none());
         // Seen from behind: a stray exit, which makes no span.
@@ -577,20 +567,21 @@ mod tests {
             o: Vec3::new(0.2, 0.2, -1.0),
             d: Vec3::Z,
         };
-        assert!(bvh.spans(&back).is_empty());
-        let (_, inside) = bvh.first(&back, 0.0, f32::INFINITY).unwrap();
+        assert!(bvh.spans(&mesh, &back).is_empty());
+        let (_, inside) = bvh.first(&mesh, &back, 0.0, f32::INFINITY).unwrap();
         assert!(inside);
     }
 
     #[test]
     fn empty_mesh_never_hits() {
-        let bvh = Bvh::new(&Mesh::default());
+        let mesh = Mesh::default();
+        let bvh = Bvh::new(&mesh);
         let ray = Ray {
             o: Vec3::Z,
             d: Vec3::NEG_Z,
         };
-        assert!(bvh.first(&ray, 0.0, f32::INFINITY).is_none());
-        assert!(bvh.spans(&ray).is_empty());
+        assert!(bvh.first(&mesh, &ray, 0.0, f32::INFINITY).is_none());
+        assert!(bvh.spans(&mesh, &ray).is_empty());
         assert_eq!(bvh.bounds(), (Vec3::ZERO, Vec3::ZERO));
     }
 }
