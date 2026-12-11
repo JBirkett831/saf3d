@@ -4,6 +4,7 @@ pub mod bvh;
 pub mod extrude;
 pub mod outline;
 pub mod picture;
+pub mod terrain_mesh;
 
 pub use bvh::Bvh;
 pub use picture::Picture;
@@ -25,7 +26,7 @@ pub enum Geom {
     Picture(Arc<PictureGeom>),
 }
 
-/// An extruded text or logo, in object space.
+/// An extruded text or logo, or a terrain slab, in object space.
 #[derive(Debug)]
 pub struct MeshGeom {
     pub mesh: Mesh,
@@ -149,10 +150,10 @@ fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
     f(guard.get_or_insert_with(Cache::default))
 }
 
-/// The geometry of `kind`: `None` for lights, and for a logo or picture
-/// whose asset is missing or can't be read. Texts, logos and pictures are
-/// built once and cached by FNV-1a of the kind's JSON; the cache keeps the
-/// most recently used, up to 128 of them and 8M triangles.
+/// The geometry of `kind`: `None` for lights, and for a logo, picture or
+/// terrain whose asset is missing or can't be read. Texts, logos, pictures
+/// and terrains are built once and cached by `geom_key`; the cache keeps
+/// the most recently used, up to 128 of them and 8M triangles.
 pub fn geom_of(kind: &ObjectKind) -> Option<Geom> {
     match kind {
         ObjectKind::Shape(s) => return Some(Geom::Prim(*s)),
@@ -169,9 +170,15 @@ pub fn geom_of(kind: &ObjectKind) -> Option<Geom> {
     Some(g)
 }
 
-/// The key `geom_of` caches `kind`'s geometry under: FNV-1a of its JSON.
-/// Cheap next to building it; the preview keys its GPU meshes by it.
+/// The key `geom_of` caches `kind`'s geometry under: FNV-1a of its JSON,
+/// or for a terrain of just its heights asset and resolution (its brush
+/// and look don't change the mesh). Cheap next to building it; the preview
+/// keys its GPU meshes by it.
 pub fn geom_key(kind: &ObjectKind) -> Option<u64> {
+    if let ObjectKind::Terrain(t) = kind {
+        let id = format!("terrain\0{}\0{}", t.heights, t.res);
+        return Some(assets::fnv1a(id.as_bytes()));
+    }
     Some(assets::fnv1a(serde_json::to_string(kind).ok()?.as_bytes()))
 }
 
@@ -199,17 +206,29 @@ fn build(kind: &ObjectKind, key: u64) -> Option<Geom> {
             };
             Geom::Picture(Arc::new(PictureGeom { pic, half, key }))
         }
-        // Terrain has its own geometry (stage 3, later tasks).
-        ObjectKind::Shape(_) | ObjectKind::Light(_) | ObjectKind::Terrain(_) => return None,
+        ObjectKind::Terrain(t) => {
+            let heights = crate::terrain::load(&t.heights)?;
+            mesh(terrain_mesh::terrain_mesh(&heights))
+        }
+        ObjectKind::Shape(_) | ObjectKind::Light(_) => return None,
     })
 }
 
-/// Whether a logo or picture in `scene` (shown or hidden) names an asset
-/// that isn't in the asset folder.
+/// Whether a logo, picture or terrain in `scene` (shown or hidden) names an
+/// asset that isn't in the asset folder.
 pub fn missing_assets(scene: &Scene) -> bool {
     scene.objects.iter().any(|o| match &o.kind {
         ObjectKind::Logo(l) => assets::path(&l.asset).is_none(),
         ObjectKind::Picture(p) => assets::path(&p.asset).is_none(),
+        ObjectKind::Terrain(t) => assets::path(&t.heights).is_none(),
+        _ => false,
+    })
+}
+
+/// Whether a terrain in `scene` (shown or hidden) names heights that
+/// aren't in the asset folder.
+pub fn missing_terrain(scene: &Scene) -> bool {
+    scene.objects.iter().any(|o| match &o.kind {
         ObjectKind::Terrain(t) => assets::path(&t.heights).is_none(),
         _ => false,
     })
@@ -343,6 +362,35 @@ mod tests {
                 ms[2], bvh[2]
             );
         }
+    }
+
+    /// A terrain's mesh follows its heights and resolution only: a brush or
+    /// look change keeps the cached mesh.
+    #[test]
+    fn terrain_keyed_by_heights_and_res() {
+        assets::test_dir();
+        let h = crate::terrain::Heights::flat(16, 0.25);
+        let asset = crate::terrain::keep(&h).unwrap();
+        let spec = crate::scene::TerrainSpec::new(asset, 16);
+        let mut other = spec.clone();
+        other.strength = 0.9;
+        other.look.snow_line = 0.2;
+        let (Some(Geom::Mesh(a)), Some(Geom::Mesh(b))) = (
+            geom_of(&ObjectKind::Terrain(spec.clone())),
+            geom_of(&ObjectKind::Terrain(other)),
+        ) else {
+            panic!("a terrain is a mesh");
+        };
+        assert!(Arc::ptr_eq(&a, &b));
+        let mut bigger = spec.clone();
+        bigger.res = 32;
+        assert_ne!(
+            geom_key(&ObjectKind::Terrain(spec)),
+            geom_key(&ObjectKind::Terrain(bigger))
+        );
+        let (lo, hi) = a.bounds();
+        assert!(lo.distance(Vec3::new(-1.0, 0.0, -1.0)) < 1e-3, "{lo}");
+        assert!(hi.distance(Vec3::new(1.0, 0.25, 1.0)) < 1e-3, "{hi}");
     }
 
     #[test]

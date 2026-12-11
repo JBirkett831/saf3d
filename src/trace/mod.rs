@@ -14,10 +14,13 @@ pub use shapes::{Prepared, bound, first_hit, intersect};
 use crate::geom::{Geom, geom_of};
 use crate::scene::material::{Material, Rgb};
 use crate::scene::presets::preset;
-use crate::scene::{Camera, ObjectKind, Quality, Scene, Shape, Transform};
-use glam::Vec3;
+use crate::scene::{
+    Camera, ObjectKind, Quality, Scene, Shape, TerrainLook, Transform, band_weights,
+};
+use glam::{Mat3, Vec3};
 use rayon::prelude::*;
 use sky::SkyShade;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -29,18 +32,43 @@ struct Obj {
     p: Prepared,
     geom: Geom,
     m: Material,
+    /// A terrain's look, which replaces `m`.
+    look: Option<TerrainLook>,
 }
 
 impl Obj {
-    /// Surface colour at object-space `local`: a picture's own colour, or
-    /// the material's (with its pattern).
-    fn colour(&self, local: Vec3) -> Rgb {
+    /// The material at `hit` (world normal, object-space point): the
+    /// object's own, or a terrain's band for the hit's height and slope.
+    /// A terrain's sides and bottom are cliffs.
+    fn material(&self, hit: &Hit) -> Cow<'_, Material> {
+        let Some(look) = &self.look else {
+            return Cow::Borrowed(&self.m);
+        };
+        // Back to object space: the top faces +y there, the sides level
+        // and the bottom -y. (A top this steep is a cliff anyway.)
+        let up = (Mat3::from_mat4(self.p.m).transpose() * hit.n).normalize_or_zero();
+        if up.y <= 1e-4 {
+            return Cow::Borrowed(&look.cliffs);
+        }
+        let slope = hit.n.y.clamp(-1.0, 1.0).acos().to_degrees();
+        let h = hit.local.y;
+        match band_weights(h, slope, look) {
+            (0.0, 0.0) => Cow::Borrowed(&look.flats),
+            (1.0, _) => Cow::Borrowed(&look.cliffs),
+            (_, 1.0) => Cow::Borrowed(&look.peaks),
+            _ => Cow::Owned(look.material_at(h, slope)),
+        }
+    }
+
+    /// Surface colour of material `m` at object-space `local`: a picture's
+    /// own colour, or the material's (with its pattern).
+    fn colour(&self, m: &Material, local: Vec3) -> Rgb {
         match &self.geom {
             Geom::Picture(pg) => {
                 let t = pg.texel_at(local);
                 [t[0], t[1], t[2]]
             }
-            _ => pattern::surface_colour(&self.m, local),
+            _ => pattern::surface_colour(m, local),
         }
     }
 }
@@ -81,13 +109,17 @@ impl Tracer {
                     colour: l.colour.map(|c| c * l.strength),
                     range: l.range.max(1e-3),
                 }),
-                // A logo or picture whose asset is missing is left out.
+                // A logo, picture or terrain whose asset is missing is left out.
                 kind => {
                     if let Some(geom) = geom_of(kind) {
                         objs.push(Obj {
                             p: Prepared::new(o.id, &geom, &o.at),
                             geom,
                             m: o.material.clone(),
+                            look: match kind {
+                                ObjectKind::Terrain(t) => Some(t.look.clone()),
+                                _ => None,
+                            },
                         });
                     }
                 }

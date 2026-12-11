@@ -935,3 +935,195 @@ fn text_scene_speed() {
     assert!(f.done);
     assert!(build + took < Duration::from_secs(30), "took {took:?}");
 }
+
+// ---- Terrains -------------------------------------------------------------------
+
+/// A terrain object over `h` (kept as an asset), with `look`.
+fn terrain_kind(h: &crate::terrain::Heights, look: crate::scene::TerrainLook) -> ObjectKind {
+    crate::io::assets::test_dir();
+    let asset = crate::terrain::keep(h).expect("heights kept");
+    let mut spec = crate::scene::TerrainSpec::new(asset, h.res);
+    spec.look = look;
+    ObjectKind::Terrain(spec)
+}
+
+/// Flats, cliffs and peaks as three plain colours.
+fn band_look(flats: Rgb, cliffs: Rgb, peaks: Rgb) -> crate::scene::TerrainLook {
+    crate::scene::TerrainLook {
+        flats: matte(flats),
+        cliffs: matte(cliffs),
+        peaks: matte(peaks),
+        cliff_slope: 35.0,
+        snow_line: 0.75,
+    }
+}
+
+#[test]
+fn terrain_bands() {
+    // x < -1/3: low flat at 0.1; then a steep ramp to 0.9; x > 1/3: a high
+    // plateau at 0.9.
+    let res = 64;
+    let mut h = crate::terrain::Heights::flat(res, 0.0);
+    for j in 0..res {
+        for i in 0..res {
+            let x = -1.0 + 2.0 * i as f32 / (res - 1) as f32;
+            let t = ((x + 1.0 / 3.0) * 1.5).clamp(0.0, 1.0);
+            h.h[(j * res + i) as usize] = 0.1 + 0.8 * t;
+        }
+    }
+    let (flats, cliffs, peaks) = ([0.1, 0.6, 0.1], [0.5, 0.3, 0.1], [0.9, 0.9, 1.0]);
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 2.6, 2.6),
+        Vec3::new(0.0, 0.3, 0.0),
+        42.0,
+    ));
+    s.sky.sun_azimuth = 0.0;
+    s.sky.sun_elevation = 60.0;
+    let id = s.add(
+        terrain_kind(&h, band_look([1.0; 3], [1.0; 3], [1.0; 3])),
+        Transform::default(),
+        matte(RED),
+    );
+    let (w, hh) = (32, 32);
+    // The light each pixel gets, from an all-white look…
+    let white = image(&s, w, hh);
+    let ObjectKind::Terrain(spec) = &mut s.get_mut(id).unwrap().kind else {
+        unreachable!()
+    };
+    spec.look = band_look(flats, cliffs, peaks);
+    // …divides out of the banded picture, leaving the surface colour.
+    let banded = image(&s, w, hh);
+    let t = Tracer::new(&s, (w, hh));
+    let mut seen = [0; 4];
+    for y in 0..hh {
+        for x in 0..w {
+            let ray = t.camera_ray(x as f32 + 0.5, y as f32 + 0.5);
+            let Some((_, hit, _)) = t.nearest(&ray) else {
+                continue;
+            };
+            let p = hit.local;
+            let (k, want) = if (p.z - 1.0).abs() < 1e-3 && p.y > 0.02 && p.x.abs() < 0.95 {
+                (3, cliffs) // the front side
+            } else if p.z.abs() > 0.9 || p.x.abs() > 0.9 || hit.n.y <= 0.0 {
+                continue; // near a side
+            } else if p.x < -0.5 {
+                (0, flats)
+            } else if p.x.abs() < 0.2 {
+                (1, cliffs)
+            } else if p.x > 0.5 {
+                (2, peaks)
+            } else {
+                continue;
+            };
+            let i = (y * w + x) as usize;
+            let got: Rgb = std::array::from_fn(|c| banded[i][c] / white[i][c].max(1e-6));
+            for c in 0..3 {
+                assert!(
+                    (got[c] - want[c]).abs() <= 0.1,
+                    "pixel ({x}, {y}) at {p}: {got:?}, want {want:?}"
+                );
+            }
+            seen[k] += 1;
+        }
+    }
+    assert!(seen.iter().all(|n| *n >= 4), "pixels per band {seen:?}");
+}
+
+#[test]
+fn missing_terrain_asset() {
+    crate::io::assets::test_dir();
+    let spec = crate::scene::TerrainSpec::new("0000000000000000-1.png".into(), 64);
+    let kind = ObjectKind::Terrain(spec);
+    assert!(crate::geom::geom_of(&kind).is_none());
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 40.0));
+    add(&mut s, Shape::Sphere, Transform::default(), matte(RED));
+    assert!(!crate::geom::missing_terrain(&s));
+    s.add(kind, Transform::default(), matte(RED));
+    assert!(crate::geom::missing_terrain(&s));
+    assert!(crate::geom::missing_assets(&s));
+    let t = Tracer::new(&s, (8, 8));
+    assert_eq!(t.objs.len(), 1, "only the sphere");
+    // A missing logo isn't a missing terrain.
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 40.0));
+    s.add(
+        ObjectKind::Picture(crate::scene::PictureSpec {
+            asset: "0000000000000000-1.png".into(),
+            aspect: 1.0,
+        }),
+        Transform::default(),
+        matte(RED),
+    );
+    assert!(crate::geom::missing_assets(&s) && !crate::geom::missing_terrain(&s));
+}
+
+#[test]
+fn terrain_render_deterministic() {
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 2.5, 4.5),
+        Vec3::new(0.0, 0.5, 0.0),
+        45.0,
+    ));
+    add(&mut s, Shape::Ground, Transform::default(), matte(GREY));
+    let h = crate::terrain::generate::generate(crate::terrain::Style::Mountains, 64, 0.5, 3);
+    s.add(
+        terrain_kind(&h, crate::scene::TerrainLook::default()),
+        Transform {
+            size: Vec3::new(2.0, 1.0, 2.0),
+            ..Transform::default()
+        },
+        matte(RED),
+    );
+    let a = quick(&s, (64, 36), Quality::Good);
+    let b = quick(&s, (64, 36), Quality::Good);
+    assert!(a.rgba == b.rgba);
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let c = one.install(|| quick(&s, (64, 36), Quality::Good));
+    assert!(a.rgba == c.rgba, "differs with one thread");
+    let distinct: std::collections::HashSet<&[u8]> = a.rgba.chunks(4).collect();
+    assert!(distinct.len() > 50);
+    // The terrain shows: hiding it changes the picture.
+    let id = s.objects.last().unwrap().id;
+    s.get_mut(id).unwrap().visible = false;
+    assert!(quick(&s, (64, 36), Quality::Good).rgba != a.rgba);
+}
+
+/// The reference scene plus a 512 Mountains terrain, 20 × 4 × 20, as a
+/// backdrop behind the shapes. `cargo test --release terrain_scene_speed
+/// -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn terrain_scene_speed() {
+    let mut s = reference_scene();
+    let h = crate::terrain::generate::generate(crate::terrain::Style::Mountains, 512, 0.5, 1);
+    s.add(
+        terrain_kind(&h, crate::scene::TerrainLook::default()),
+        Transform {
+            pos: Vec3::new(0.0, 0.0, -12.0),
+            size: Vec3::new(10.0, 4.0, 10.0),
+            ..Transform::default()
+        },
+        matte(RED),
+    );
+    // Geometry (mesh, then BVH) is built once and cached; time it apart.
+    let start = Instant::now();
+    let Some(crate::geom::Geom::Mesh(m)) = crate::geom::geom_of(&s.objects.last().unwrap().kind)
+    else {
+        panic!("terrain is a mesh")
+    };
+    let mesh = start.elapsed();
+    let start = Instant::now();
+    m.bvh();
+    let bvh = start.elapsed();
+    let start = Instant::now();
+    let f = quick(&s, (1920, 1080), Quality::Good);
+    let took = start.elapsed();
+    eprintln!(
+        "terrain scene 1920x1080 Good: mesh {mesh:?} ({} tris), bvh {bvh:?}, render {took:?}",
+        m.mesh.tri.len()
+    );
+    assert!(f.done);
+    assert!(mesh + bvh + took < Duration::from_secs(30), "took {took:?}");
+}

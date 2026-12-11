@@ -52,7 +52,7 @@ impl Tracer {
     }
 
     /// The nearest hit: object index, hit, and whether the ray was inside.
-    fn nearest(&self, ray: &Ray) -> Option<(usize, Hit, bool)> {
+    pub(super) fn nearest(&self, ray: &Ray) -> Option<(usize, Hit, bool)> {
         let mut best = None;
         let mut t_max = f32::INFINITY;
         for (i, o) in self.objs.iter().enumerate() {
@@ -89,11 +89,12 @@ impl Tracer {
         let mut tr = [1.0f32; 3];
         for o in &self.objs {
             if let Some((h, _)) = first_hit(&o.p, &o.geom, ray, T_MIN, dist) {
-                let clear = o.m.clear.clamp(0.0, 1.0);
+                let m = o.material(&h);
+                let clear = m.clear.clamp(0.0, 1.0);
                 if clear <= 0.0 {
                     return [0.0; 3];
                 }
-                tr = mul(tr, scale(o.colour(h.local), clear));
+                tr = mul(tr, scale(o.colour(&m, h.local), clear));
                 if tr.iter().all(|c| *c < 1e-4) {
                     return [0.0; 3];
                 }
@@ -109,9 +110,9 @@ impl Tracer {
             return self.miss(ray);
         };
         let o = &self.objs[i];
-        let m = &o.m;
+        let m = &*o.material(&hit);
         let p = ray.at(hit.t);
-        let surf = o.colour(hit.local);
+        let surf = o.colour(m, hit.local);
         let amb = self.sky.ambient();
         if depth >= MAX_DEPTH {
             return self.sky.atmosphere(mul(amb, surf), ray, hit.t);
