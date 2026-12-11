@@ -44,25 +44,87 @@ const LOGO_SIZE: f32 = 2.0;
 /// Drops repeated points and degenerate contours, then orients each contour
 /// by how deeply it nests: outers counter-clockwise, holes clockwise.
 pub fn normalise(contours: Vec<Contour>) -> Outline {
-    let mut contours: Vec<Contour> = contours.into_iter().filter_map(clean).collect();
+    let contours: Vec<Contour> = contours.into_iter().filter_map(clean).collect();
     let boxes: Vec<(Vec2, Vec2)> = contours.iter().map(|c| bounds(c.iter())).collect();
-    let depths: Vec<usize> = (0..contours.len())
+    let outers: Vec<bool> = (0..contours.len())
         .map(|i| {
             let p = contours[i][0];
-            (0..contours.len())
-                .filter(|&j| {
-                    let (lo, hi) = boxes[j];
-                    j != i && p.cmpge(lo).all() && p.cmple(hi).all() && contains(&contours[j], p)
-                })
-                .count()
+            let depth = (0..contours.len())
+                .filter(|&j| j != i && in_box(p, boxes[j]) && contains(&contours[j], p))
+                .count();
+            depth % 2 == 0
         })
         .collect();
-    for (c, depth) in contours.iter_mut().zip(depths) {
-        if (signed_area(c) > 0.0) != (depth % 2 == 0) {
-            c.reverse();
-        }
+    orient(contours.into_iter().zip(outers))
+}
+
+/// As [`normalise`], for an SVG path filled by the nonzero rule: a contour is
+/// an outer where the other contours wind 0 around it, a hole where its own
+/// direction brings the winding back to 0, and dropped as solid-in-solid
+/// otherwise. Subpaths that overlap without nesting aren't resolved.
+fn normalise_nonzero(contours: Vec<Contour>) -> Outline {
+    let contours: Vec<Contour> = contours.into_iter().filter_map(clean).collect();
+    let boxes: Vec<(Vec2, Vec2)> = contours.iter().map(|c| bounds(c.iter())).collect();
+    let roles: Vec<Option<bool>> = (0..contours.len())
+        .map(|i| {
+            let p = contours[i][0];
+            let others: i32 = (0..contours.len())
+                .filter(|&j| j != i && in_box(p, boxes[j]))
+                .map(|j| winding(&contours[j], p))
+                .sum();
+            let own = if signed_area(&contours[i]) > 0.0 {
+                1
+            } else {
+                -1
+            };
+            match others {
+                0 => Some(true),
+                w if w + own == 0 => Some(false),
+                _ => None,
+            }
+        })
+        .collect();
+    orient(
+        contours
+            .into_iter()
+            .zip(roles)
+            .filter_map(|(c, role)| role.map(|outer| (c, outer))),
+    )
+}
+
+/// Outers counter-clockwise, holes clockwise.
+fn orient(contours: impl Iterator<Item = (Contour, bool)>) -> Outline {
+    Outline {
+        contours: contours
+            .map(|(mut c, outer)| {
+                if (signed_area(&c) > 0.0) != outer {
+                    c.reverse();
+                }
+                c
+            })
+            .collect(),
     }
-    Outline { contours }
+}
+
+fn in_box(p: Vec2, (lo, hi): (Vec2, Vec2)) -> bool {
+    p.cmpge(lo).all() && p.cmple(hi).all()
+}
+
+/// Winding number of `c` around `p`, counter-clockwise positive.
+fn winding(c: &[Vec2], p: Vec2) -> i32 {
+    let mut w = 0;
+    let mut j = c.len() - 1;
+    for i in 0..c.len() {
+        let (a, b) = (c[j], c[i]);
+        let side = (b - a).perp_dot(p - a);
+        if a.y <= p.y && b.y > p.y && side > 0.0 {
+            w += 1;
+        } else if a.y > p.y && b.y <= p.y && side < 0.0 {
+            w -= 1;
+        }
+        j = i;
+    }
+    w
 }
 
 fn clean(contour: Contour) -> Option<Contour> {
@@ -376,13 +438,13 @@ pub fn svg_outline(bytes: &[u8]) -> Result<SvgOutline, SvgProblem> {
     let tree = usvg::Tree::from_data(bytes, &opt).map_err(|_| SvgProblem::Unreadable)?;
     let mut paths = Vec::new();
     let mut dropped_strokes = false;
-    filled_paths(tree.root(), &mut paths, &mut dropped_strokes);
+    filled_paths(tree.root(), None, &mut paths, &mut dropped_strokes);
 
     // Pre-fit by the control-point bounds so the tolerance and the
     // clean-up thresholds work in logo units; refit exactly afterwards.
     let (lo, hi) = paths.iter().fold(
         (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
-        |(lo, hi), p| {
+        |(lo, hi), (p, _)| {
             let b = p.bounds();
             (
                 lo.min(Vec2::new(b.left(), b.top())),
@@ -399,7 +461,7 @@ pub fn svg_outline(bytes: &[u8]) -> Result<SvgOutline, SvgProblem> {
     let map = |p: tiny_skia_path::Point| Vec2::new(p.x - mid.x, mid.y - p.y) * scale;
 
     let mut contours = Vec::new();
-    for path in &paths {
+    for (path, rule) in &paths {
         let mut flat = Flattener::new(SVG_TOLERANCE * LOGO_SIZE);
         for segment in path.segments() {
             match segment {
@@ -410,7 +472,11 @@ pub fn svg_outline(bytes: &[u8]) -> Result<SvgOutline, SvgProblem> {
                 PathSegment::Close => flat.close(),
             }
         }
-        contours.extend(normalise(flat.finish()).contours);
+        let outline = match rule {
+            usvg::FillRule::NonZero => normalise_nonzero(flat.finish()),
+            usvg::FillRule::EvenOdd => normalise(flat.finish()),
+        };
+        contours.extend(outline.contours);
     }
 
     let (lo, hi) = bounds(contours.iter().flatten());
@@ -430,16 +496,29 @@ pub fn svg_outline(bytes: &[u8]) -> Result<SvgOutline, SvgProblem> {
     })
 }
 
-/// Every visible filled path under `group`, in absolute coordinates.
-fn filled_paths(group: &usvg::Group, out: &mut Vec<tiny_skia_path::Path>, strokes: &mut bool) {
+/// Every visible filled path under `group`, in absolute coordinates, with
+/// its fill rule. Inside text, usvg leaves the paths' own transforms as
+/// identity and places the text by its `abs_transform`, so `base` carries
+/// that down instead.
+fn filled_paths(
+    group: &usvg::Group,
+    base: Option<usvg::Transform>,
+    out: &mut Vec<(tiny_skia_path::Path, usvg::FillRule)>,
+    strokes: &mut bool,
+) {
     for node in group.children() {
         match node {
-            usvg::Node::Group(g) => filled_paths(g, out, strokes),
-            usvg::Node::Text(t) => filled_paths(t.flattened(), out, strokes),
+            usvg::Node::Group(g) => {
+                filled_paths(g, base.map(|b| b.pre_concat(g.transform())), out, strokes)
+            }
+            usvg::Node::Text(t) => {
+                filled_paths(t.flattened(), Some(t.abs_transform()), out, strokes)
+            }
             usvg::Node::Path(p) if p.is_visible() => {
                 *strokes |= p.stroke().is_some();
-                if p.fill().is_some() {
-                    out.extend(p.data().clone().transform(p.abs_transform()));
+                if let Some(fill) = p.fill() {
+                    let ts = base.unwrap_or(p.abs_transform());
+                    out.extend(p.data().clone().transform(ts).map(|d| (d, fill.rule())));
                 }
             }
             usvg::Node::Path(_) | usvg::Node::Image(_) => {}
@@ -648,6 +727,60 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(used, String::from_utf8(fc.stdout).unwrap());
+    }
+
+    #[test]
+    fn svg_text_keeps_its_group_transform() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+            <g transform="translate(50 0) scale(3)">
+              <rect width="10" height="10" fill="black"/>
+              <text x="20" y="10" font-family="Inter" font-size="10">I</text>
+            </g>
+        </svg>"#;
+        let mut parts: Vec<(Vec2, Vec2)> = svg_outline(svg)
+            .unwrap()
+            .outline
+            .contours
+            .iter()
+            .map(|c| super::bounds(c.iter()))
+            .collect();
+        assert_eq!(parts.len(), 2);
+        parts.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        let (rect, text) = (parts[0], parts[1]);
+        let unit = (rect.1 - rect.0).x / 10.0; // one group unit, fitted
+        let from_rect = (text.0 - rect.0) / unit;
+        // "I" starts at x = 20 plus a small side bearing, on the rect's
+        // bottom edge (the baseline), about 7 units tall.
+        assert!((20.0..23.0).contains(&from_rect.x), "{from_rect}");
+        assert!(from_rect.y.abs() < 0.1, "{from_rect}");
+        let tall = (text.1 - text.0).y / unit;
+        assert!((6.0..8.0).contains(&tall), "{tall}");
+    }
+
+    #[test]
+    fn svg_nonzero_same_direction_inner_is_solid() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+            <path d="M0 0 H40 V40 H0 Z M10 10 H30 V30 H10 Z"/>
+        </svg>"#;
+        let o = svg_outline(svg).unwrap().outline;
+        assert_eq!(o.contours.len(), 1);
+        assert!(area(&o.contours[0]) > 0.0);
+    }
+
+    #[test]
+    fn svg_nonzero_opposite_direction_inner_is_a_hole() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+            <path d="M0 0 H40 V40 H0 Z M10 10 V30 H30 V10 Z M15 15 H25 V25 H15 Z"/>
+        </svg>"#;
+        let o = svg_outline(svg).unwrap().outline;
+        assert_eq!(o.contours.len(), 3);
+        let mut by_size: Vec<f32> = o.contours.iter().map(area).collect();
+        by_size.sort_by(|a, b| b.abs().total_cmp(&a.abs()));
+        // Outer, hole, island in the hole.
+        assert!(
+            by_size[0] > 0.0 && by_size[1] < 0.0 && by_size[2] > 0.0,
+            "{by_size:?}"
+        );
     }
 
     #[test]
