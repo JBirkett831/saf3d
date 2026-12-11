@@ -63,6 +63,9 @@ fn items(scene: &Scene, only: Option<u64>) -> Vec<Item<'_>> {
             Geom::Mesh(m) => (m.mesh.clone(), None),
             Geom::Picture(p) => (picture_quad(p.half), Some(p.pic.encode_png())),
         };
+        if mesh.pos.is_empty() || mesh.tri.is_empty() {
+            continue;
+        }
         v.push(Item { obj, mesh, png });
     }
     v
@@ -107,12 +110,20 @@ pub fn export(
 }
 
 fn write_obj(items: &[Item], path: &Path) -> io::Result<Vec<PathBuf>> {
-    let stem = path
+    let stem: String = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("model")
-        .to_string();
-    let mtl_path = path.with_extension("mtl");
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mtl_path = path.with_file_name(format!("{stem}.mtl"));
     let mtl_name = mtl_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let mut obj = format!("# Saf3D\nmtllib {mtl_name}\n");
     let mut mtl = String::new();
@@ -308,6 +319,9 @@ fn glb(items: &[Item]) -> Vec<u8> {
         nodes.push(json!({"name": clean(&it.obj.name), "mesh": i,
                           "matrix": mat.to_cols_array()}));
     }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
     let mut root = json!({
         "asset": {"version": "2.0", "generator": "Saf3D"},
         "scene": 0,
@@ -325,9 +339,6 @@ fn glb(items: &[Item]) -> Vec<u8> {
     let mut j = serde_json::to_vec(&root).expect("json");
     while !j.len().is_multiple_of(4) {
         j.push(b' ');
-    }
-    while !bin.len().is_multiple_of(4) {
-        bin.push(0);
     }
     let total = 12 + 8 + j.len() + 8 + bin.len();
     let mut out = Vec::with_capacity(total);
@@ -479,5 +490,108 @@ mod tests {
         let ids: Vec<u64> = items(&s, None).iter().map(|i| i.obj.id).collect();
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&sphere) && !ids.contains(&pic));
+    }
+
+    fn text(t: &str) -> ObjectKind {
+        ObjectKind::Text(TextSpec {
+            text: t.into(),
+            ..TextSpec::default()
+        })
+    }
+
+    #[test]
+    fn empty_text_is_skipped() {
+        assets::test_dir();
+        let mut s = new_scene();
+        s.add(text("  "), Transform::default(), Material::default());
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.glb");
+        export(&s, None, &p, Format::Glb).unwrap();
+        let g = gltf::Gltf::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(g.nodes().count(), 1);
+        let mut e = new_scene();
+        e.objects.truncate(1);
+        e.add(text(" "), Transform::default(), Material::default());
+        assert!(export(&e, None, &p, Format::Glb).is_err());
+    }
+
+    #[test]
+    fn spaces_in_the_name_are_kept_out_of_sidecars() {
+        let (s, _, _) = scene();
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("My Scene.obj");
+        export(&s, None, &p, Format::Obj).unwrap();
+        let txt = std::fs::read_to_string(&p).unwrap();
+        assert!(txt.contains("mtllib My_Scene.mtl\n"));
+        assert!(d.path().join("My_Scene.mtl").exists());
+        let mtl = std::fs::read_to_string(d.path().join("My_Scene.mtl")).unwrap();
+        assert!(mtl.contains("map_Kd My_Scene-1.png\n"));
+        assert!(d.path().join("My_Scene-1.png").exists());
+    }
+
+    #[test]
+    fn mirrored_object_flips_winding_and_offsets_run_on() {
+        assets::test_dir();
+        let mut s = new_scene();
+        s.objects.clear();
+        let a = s.add(
+            ObjectKind::Shape(Shape::Cube),
+            Transform::default(),
+            Material::default(),
+        );
+        let b = s.add(
+            ObjectKind::Shape(Shape::Cube),
+            Transform {
+                size: Vec3::new(-1.0, 2.0, 1.0),
+                ..Transform::default()
+            },
+            Material::default(),
+        );
+        let n = mesh_for(&Shape::Cube).pos.len();
+        let tri = mesh_for(&Shape::Cube).tri[0];
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("m.obj");
+        export(&s, None, &p, Format::Obj).unwrap();
+        let txt = std::fs::read_to_string(&p).unwrap();
+        let faces: Vec<Vec<usize>> = txt
+            .lines()
+            .filter(|l| l.starts_with("f "))
+            .map(|l| {
+                l[2..]
+                    .split(' ')
+                    .map(|c| c.split('/').next().unwrap().parse().unwrap())
+                    .collect()
+            })
+            .collect();
+        let per = mesh_for(&Shape::Cube).tri.len();
+        assert_eq!(faces.len(), per * 2);
+        let t = |i: u32| i as usize + 1;
+        assert_eq!(faces[0], vec![t(tri[0]), t(tri[1]), t(tri[2])]);
+        // Second object: offset by the first's vertex count, winding flipped.
+        let o = n;
+        assert_eq!(
+            faces[per],
+            vec![o + t(tri[0]), o + t(tri[2]), o + t(tri[1])]
+        );
+        // The mirrored object's normals stay outward: the +x face of the
+        // cube lands on -x, so the normal for a vertex at x=-1 points -x.
+        let vs: Vec<Vec<f32>> = txt
+            .lines()
+            .filter(|l| l.starts_with("v "))
+            .map(|l| l[2..].split(' ').map(|x| x.parse().unwrap()).collect())
+            .collect();
+        let ns: Vec<Vec<f32>> = txt
+            .lines()
+            .filter(|l| l.starts_with("vn "))
+            .map(|l| l[3..].split(' ').map(|x| x.parse().unwrap()).collect())
+            .collect();
+        let m = mesh_for(&Shape::Cube);
+        let _ = (a, b);
+        for i in 0..n {
+            let (v, nn) = (&vs[n + i], &ns[n + i]);
+            let expect = Vec3::new(-m.normal[i].x, m.normal[i].y, m.normal[i].z);
+            assert!((Vec3::new(nn[0], nn[1], nn[2]) - expect).length() < 1e-4);
+            assert!((v[0] + m.pos[i].x).abs() < 1e-4);
+        }
     }
 }
