@@ -4258,3 +4258,142 @@ fn texture_picker_set_and_remove() {
     );
     assert_eq!(obj(&e, ter).material.texture, None);
 }
+
+// ---- Layers ---------------------------------------------------------------------
+
+fn layers(e: &Editor, id: u64) -> Vec<crate::scene::Layer> {
+    obj(e, id).material.layers.clone()
+}
+
+#[test]
+fn four_layers_max() {
+    use crate::scene::{Drive, Layer, MAX_LAYERS, Pattern};
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    click(&mut e, Target::ObjectMenu(id, ObjectAction::EditMaterial));
+    press(&mut e, Control::Sub(MaterialSub::Layers));
+    assert_eq!(e.material_sub, Some(MaterialSub::Layers));
+    // A new layer: Noise, changing the color, all of it, scale 1, in the
+    // second color.
+    let second = obj(&e, id).material.colour2;
+    press(&mut e, Control::LayerAdd);
+    assert_eq!(
+        layers(&e, id),
+        [Layer {
+            pattern: Pattern::Noise,
+            drives: Drive::Colour,
+            amount: 1.0,
+            scale: 1.0,
+            colour: second,
+        }]
+    );
+    // No more than four.
+    let steps = e.undo.len();
+    for _ in 0..5 {
+        press(&mut e, Control::LayerAdd);
+    }
+    assert_eq!(layers(&e, id).len(), MAX_LAYERS);
+    assert_eq!(e.undo.len(), steps + 3, "a fifth isn't a step");
+    // A hand-edited scene or preset with more keeps the first four.
+    let mut json: serde_json::Value =
+        serde_json::from_str(&scene(&e).to_json()).expect("scene json");
+    let ls = json["objects"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|o| o["id"] == id)
+        .unwrap()["material"]["layers"]
+        .as_array_mut()
+        .unwrap();
+    ls.extend(ls.clone());
+    assert_eq!(ls.len(), 8);
+    let s = crate::scene::Scene::from_json(&json.to_string()).expect("loads");
+    assert_eq!(s.get(id).unwrap().material.layers.len(), MAX_LAYERS);
+    let mut m = serde_json::to_value(&obj(&e, id).material).unwrap();
+    let ls = m["layers"].as_array_mut().unwrap();
+    ls.extend(ls.clone());
+    let m: crate::scene::Material = serde_json::from_value(m).unwrap();
+    assert_eq!(m.layers.len(), MAX_LAYERS);
+}
+
+#[test]
+fn layer_edits_undo() {
+    use crate::scene::{Drive, Pattern};
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    click(&mut e, Target::ObjectMenu(id, ObjectAction::EditMaterial));
+    press(&mut e, Control::Sub(MaterialSub::Layers));
+    // Layers… opens the Layers pill; Esc goes back to the material pill.
+    e.on(esc(), None);
+    assert!(e.material_open && e.material_sub.is_none());
+    press(&mut e, Control::Sub(MaterialSub::Layers));
+    let before = obj(&e, id).material.clone();
+    let steps = e.undo.len();
+    press(&mut e, Control::LayerAdd);
+    press(&mut e, Control::LayerAdd);
+    press(&mut e, Control::LayerPattern(1, Pattern::Marble));
+    press(&mut e, Control::LayerDrive(1, Drive::Gloss));
+    e.set_number(Control::LayerAmount(1), 0.4);
+    e.set_number(Control::LayerAmount(0), -3.0);
+    e.set_number(Control::LayerScale(1), 500.0);
+    assert_eq!(e.undo.len(), steps + 7, "each edit is one step");
+    let l = layers(&e, id);
+    assert_eq!((l[1].pattern, l[1].drives), (Pattern::Marble, Drive::Gloss));
+    assert_eq!((l[1].amount, l[0].amount, l[1].scale), (0.4, 0.0, 100.0));
+    assert_eq!(e.number(Control::LayerScale(1)), Some(100.0));
+    assert_eq!(e.number(Control::LayerAmount(2)), None, "no third layer");
+    // A scrolled run on a number is one step.
+    for _ in 0..3 {
+        e.on(
+            Input::Scroll {
+                at: (0.0, 0.0),
+                delta: (0.0, -1.0),
+                pixels: false,
+                mods: Mods::default(),
+            },
+            Some(Target::Control(Control::LayerAmount(1))),
+        );
+    }
+    assert!((layers(&e, id)[1].amount - 0.37).abs() < 1e-5);
+    assert_eq!(e.undo.len(), steps + 8);
+    e.undo();
+    assert_eq!(layers(&e, id)[1].amount, 0.4);
+    // The layer's color wheel.
+    press(&mut e, Control::Colour(ColourFor::Layer(0)));
+    assert_eq!(e.picker, Some(ColourFor::Layer(0)));
+    let c = (200, 200);
+    e.on(
+        down((200.0 + WHEEL_R, 200.0)),
+        Some(Target::Wheel(ColourFor::Layer(0), c.0, c.1)),
+    );
+    up(&mut e, (0.0, 0.0));
+    let red = layers(&e, id)[0].colour;
+    assert!(red[0] > 0.5 && red[1] == 0.0 && red[2] == 0.0, "{red:?}");
+    assert_eq!(
+        e.colour_of(ColourFor::Layer(0)).map(|c| c[1..] == [0, 0]),
+        Some(true)
+    );
+    assert_eq!(e.colour_of(ColourFor::Layer(3)), None);
+    // Remove takes the first away (and its wheel); undo brings it back.
+    press(&mut e, Control::LayerRemove(0));
+    assert_eq!(e.picker, None);
+    let l = layers(&e, id);
+    assert_eq!((l.len(), l[0].pattern), (1, Pattern::Marble));
+    e.undo();
+    assert_eq!(layers(&e, id)[0].colour, red);
+    while e.undo.len() > steps {
+        e.undo();
+    }
+    assert_eq!(obj(&e, id).material, before);
+    // On a terrain, the band the pill edits.
+    let ter = add_terrain(&mut e);
+    press(&mut e, Control::Look(MaterialFor::Peaks));
+    press(&mut e, Control::Sub(MaterialSub::Layers));
+    press(&mut e, Control::LayerAdd);
+    press(&mut e, Control::LayerDrive(0, Drive::Bump));
+    let look = &tspec(&e, ter).look;
+    assert_eq!(look.peaks.layers.len(), 1);
+    assert_eq!(look.peaks.layers[0].drives, Drive::Bump);
+    assert!(look.flats.layers.is_empty() && look.cliffs.layers.is_empty());
+    assert!(obj(&e, ter).material.layers.is_empty());
+}

@@ -9,8 +9,9 @@ use crate::{
         text_edit::{font_name, solid},
     },
     scene::{
-        Align, BEVEL_STYLES, BevelStyle, Brush, Lamp, LampShape, Mapping, Material, Object,
-        ObjectKind, Pattern, Quality, Shape, Style, TerrainSpec, TextSpec, presets,
+        Align, BEVEL_STYLES, BevelStyle, Brush, Drive, Lamp, LampShape, MAX_LAYERS, Mapping,
+        Material, Object, ObjectKind, Pattern, Quality, Shape, Style, TerrainSpec, TextSpec,
+        presets,
     },
     ui::{
         balls::{PREVIEW_KEY, ball_key},
@@ -242,6 +243,61 @@ fn picture_rows(ed: &Editor, m: &Material) -> Vec<Row> {
         ),
         num(ed, Control::TextureScale, "Picture scale", ""),
     ]
+}
+
+/// What a layer can change, in chip order.
+const DRIVES: [(Drive, &str); 5] = [
+    (Drive::Colour, "Color"),
+    (Drive::Gloss, "Gloss"),
+    (Drive::Mirror, "Mirror"),
+    (Drive::Clear, "See-through"),
+    (Drive::Bump, "Bump"),
+];
+
+/// A Layers pill column's width.
+const LAYERS_W: f32 = 258.0;
+
+/// Each layer's rows: `Layer n` with `Remove`, the Pattern chips (no
+/// None), the Changes chips (the last two on a line of their own, so
+/// `See-through` fits), Amount and Layer scale side by side, and while it
+/// changes the color its Color chip.
+fn layer_rows(m: &Material) -> Vec<Vec<Row>> {
+    let chip = |text: &str, c: Control, on: bool| (text.to_string(), Target::Control(c), on);
+    m.layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let mut changes: Vec<_> = DRIVES
+                .iter()
+                .map(|(d, name)| chip(name, Control::LayerDrive(i, *d), l.drives == *d))
+                .collect();
+            let more = changes.split_off(3);
+            let mut rows = vec![
+                Row::Cells(vec![
+                    (format!("Layer {}", i + 1), Target::Backing, false),
+                    chip("Remove", Control::LayerRemove(i), false),
+                ]),
+                Row::ChipLines(
+                    "Pattern",
+                    PATTERNS[1..]
+                        .iter()
+                        .map(|(p, name)| chip(name, Control::LayerPattern(i, *p), l.pattern == *p))
+                        .collect(),
+                    3,
+                ),
+                Row::Chips("Changes", changes),
+                Row::Chips("", more),
+                Row::Nums(vec![
+                    (Control::LayerAmount(i), "Amount", ""),
+                    (Control::LayerScale(i), "Layer scale", ""),
+                ]),
+            ];
+            if l.drives == Drive::Colour {
+                rows.push(Row::Chip("Color".into(), ColourFor::Layer(i)));
+            }
+            rows
+        })
+        .collect()
 }
 
 /// Preset beads per row in the material pill, and their pitch.
@@ -708,9 +764,36 @@ impl B<'_> {
             return;
         };
         let m: &Material = m;
-        if let Some(MaterialSub::Picture) = ed.material_sub {
-            self.stack(Place::Beside(at), 260.0, picture_rows(ed, m));
-            return;
+        match ed.material_sub {
+            Some(MaterialSub::Picture) => {
+                self.stack(Place::Beside(at), 260.0, picture_rows(ed, m));
+                return;
+            }
+            Some(MaterialSub::Layers) => {
+                // Two layers a column, so four stay inside the drop.
+                let mut first = layer_rows(m);
+                let second = first.split_off(first.len().min(2));
+                let mut cols: Vec<Vec<Row>> = [first, second]
+                    .into_iter()
+                    .map(|c| c.into_iter().flatten().collect::<Vec<_>>())
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                if m.layers.len() < MAX_LAYERS {
+                    if m.layers.is_empty() {
+                        cols.push(vec![Row::Line(
+                            "No layers yet".into(),
+                            Target::Backing,
+                            false,
+                        )]);
+                    }
+                    let last = cols.last_mut().expect("a column");
+                    last.push(button("Add layer", Control::LayerAdd));
+                }
+                let st = self.columns(Place::Beside(at), LAYERS_W, cols);
+                self.wheel_for(&st);
+                return;
+            }
+            None => {}
         }
         let mut all = presets::builtin_presets();
         all.extend(ed.user_presets.iter().cloned());
@@ -834,7 +917,8 @@ impl B<'_> {
             );
         }
         ry += 5.0 * ROW;
-        // The numbers, with the Picture… button after Reflection blur.
+        // The numbers, with the Picture… and Layers… buttons after
+        // Reflection blur, side by side (R65).
         for (k, (control, label, unit)) in [
             (Control::PatternScale, "Pattern size", ""),
             (Control::Gloss, "Gloss", "%"),
@@ -851,7 +935,15 @@ impl B<'_> {
         {
             let at = (x1 + rw / 2.0, ry + ROW / 2.0 + k as f32 * ROW);
             if let Control::Sub(_) = control {
-                self.row(at, rw, label, Target::Control(control), false);
+                let subs = [
+                    (MaterialSub::Picture, label.to_string()),
+                    (MaterialSub::Layers, format!("Layers… ({})", m.layers.len())),
+                ];
+                let cw = rw / subs.len() as f32;
+                for (j, (sub, text)) in subs.into_iter().enumerate() {
+                    let cell = (x1 + cw * (j as f32 + 0.5), at.1);
+                    self.row(cell, cw, text, Target::Control(Control::Sub(sub)), false);
+                }
             } else {
                 self.num_cell(at, rw, control, label, unit);
             }

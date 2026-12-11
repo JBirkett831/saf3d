@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Linear 0..1 colour.
 pub type Rgb = [f32; 3];
@@ -97,7 +97,8 @@ pub struct Material {
     pub blur: f32,
     #[serde(default)]
     pub texture: Option<Texture>,
-    #[serde(default)]
+    /// At most [`MAX_LAYERS`]: a file with more keeps the first ones.
+    #[serde(default, deserialize_with = "at_most_max_layers")]
     pub layers: Vec<Layer>,
     #[serde(default)]
     pub volume: Option<Volume>,
@@ -175,6 +176,12 @@ impl Material {
             volume,
         }
     }
+}
+
+fn at_most_max_layers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Layer>, D::Error> {
+    let mut v = Vec::<Layer>::deserialize(d)?;
+    v.truncate(MAX_LAYERS);
+    Ok(v)
 }
 
 fn pick_layers(far: bool, a: &Material, b: &Material) -> Vec<Layer> {

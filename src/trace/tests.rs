@@ -2073,3 +2073,91 @@ fn box_mapping_on_a_stretched_cube_in_a_turned_group() {
         assert!(near(got, want), "{p} on {n}: {got:?}");
     }
 }
+
+// ---- Layers -------------------------------------------------------------------
+
+fn stripes_layer(drives: crate::scene::Drive, amount: f32) -> crate::scene::material::Layer {
+    crate::scene::material::Layer {
+        pattern: Pattern::Stripes,
+        drives,
+        amount,
+        scale: 1.0,
+        colour: [0.0; 3],
+    }
+}
+
+#[test]
+fn gloss_layer_raises_gloss() {
+    use crate::scene::Drive;
+    use surface::{Surface, surface_at};
+    // Gloss, Mirror and See-through each go toward 1 where the pattern is
+    // high, by the layer's amount; the colour and the others stay.
+    let mut m = matte(GREY);
+    (m.gloss, m.mirror, m.clear) = (0.2, 0.1, 0.3);
+    type Get = fn(&Surface) -> f32;
+    let props: [(Drive, Get); 3] = [
+        (Drive::Gloss, |s| s.gloss),
+        (Drive::Mirror, |s| s.mirror),
+        (Drive::Clear, |s| s.clear),
+    ];
+    // Stripes are 1 at x = 0.5 and 0 at x = 1.5.
+    let (high, low) = (Vec3::new(0.5, 0.0, 0.0), Vec3::new(1.5, 0.0, 0.0));
+    let plain = surface_at(&m, high, Vec3::Z, None);
+    for (drive, get) in props {
+        let mut l = m.clone();
+        l.layers.push(stripes_layer(drive, 0.5));
+        let (hi, lo) = (
+            surface_at(&l, high, Vec3::Z, None),
+            surface_at(&l, low, Vec3::Z, None),
+        );
+        assert!(
+            (get(&hi) - (get(&plain) + 1.0) * 0.5).abs() < 1e-5,
+            "{drive:?}"
+        );
+        assert!((get(&lo) - get(&plain)).abs() < 1e-5, "{drive:?}");
+        assert_eq!(hi.colour, plain.colour);
+        for (other, g) in props.iter().filter(|(d, _)| *d != drive) {
+            assert_eq!(g(&hi), g(&plain), "{drive:?} changed {other:?}");
+        }
+    }
+
+    // The tracer uses them: a cube's top seen from above, at x = 0.5.
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 6.0, 0.1), Vec3::ZERO, 40.0));
+    s.sky.sun_elevation = 60.0;
+    let mut base = matte(GREY);
+    base.shine = 1.0;
+    add(&mut s, Shape::Cube, place(Vec3::ZERO, 1.0), base.clone());
+    let ray = Ray {
+        o: Vec3::new(0.5, 6.0, 0.2),
+        d: Vec3::NEG_Y,
+    };
+    let shade = |m: &Material| {
+        let mut s = s.clone();
+        s.objects[0].material = m.clone();
+        Tracer::new(&s, (32, 32)).shade(&ray, 0)
+    };
+    let flat = shade(&base);
+    let mut glossy = base.clone();
+    glossy.layers.push(stripes_layer(Drive::Gloss, 1.0));
+    let lit = shade(&glossy);
+    assert!(
+        (0..3).all(|i| lit[i] > flat[i] + 1e-3),
+        "a highlight: {lit:?} over {flat:?}"
+    );
+    for drive in [Drive::Mirror, Drive::Clear] {
+        let mut l = base.clone();
+        l.layers.push(stripes_layer(drive, 1.0));
+        assert_ne!(shade(&l), flat, "{drive:?}");
+    }
+    // Where the stripes are 0 the layer does nothing.
+    let off = Ray {
+        o: Vec3::new(-0.5, 6.0, 0.2),
+        d: Vec3::NEG_Y,
+    };
+    let at_off = |m: &Material| {
+        let mut s = s.clone();
+        s.objects[0].material = m.clone();
+        Tracer::new(&s, (32, 32)).shade(&off, 0)
+    };
+    assert_eq!(at_off(&glossy), at_off(&base));
+}

@@ -177,7 +177,7 @@ impl Tracer {
                     n: Vec3::Y,
                     local,
                 };
-                return mul(o.colour(&o.m, &hit), light);
+                return mul(o.surface(&o.m, &hit).colour, light);
             }
         }
         let c = self.sky.background(ray.o, ray.d);
@@ -191,11 +191,15 @@ impl Tracer {
         for o in &self.objs {
             if let Some((h, _)) = first_hit(&o.p, &o.geom, ray, T_MIN, dist) {
                 let m = o.material(&h);
-                let clear = m.clear.clamp(0.0, 1.0);
+                // Only a layer can change the see-through: without one,
+                // an opaque hit needs no colour.
+                let layered = (!m.layers.is_empty()).then(|| o.surface(&m, &h));
+                let clear = layered.map_or(m.clear, |s| s.clear).clamp(0.0, 1.0);
                 if clear <= 0.0 {
                     return [0.0; 3];
                 }
-                tr = mul(tr, scale(o.colour(&m, &h), clear));
+                let colour = layered.unwrap_or_else(|| o.surface(&m, &h)).colour;
+                tr = mul(tr, scale(colour, clear));
                 if tr.iter().all(|c| *c < 1e-4) {
                     return [0.0; 3];
                 }
@@ -240,7 +244,8 @@ impl Tracer {
         let o = &self.objs[i];
         let m = &*o.material(&hit);
         let p = ray.at(hit.t);
-        let surf = o.colour(m, &hit);
+        let sf = o.surface(m, &hit);
+        let surf = sf.colour;
         let amb = self.sky.ambient();
         if depth >= MAX_DEPTH {
             return self.sky.atmosphere(mul(amb, surf), ray, hit.t);
@@ -264,8 +269,9 @@ impl Tracer {
             }
         };
 
-        let mirror = m.mirror.clamp(0.0, 1.0);
-        let clear = m.clear.clamp(0.0, 1.0);
+        let mirror = sf.mirror.clamp(0.0, 1.0);
+        let clear = sf.clear.clamp(0.0, 1.0);
+        let gloss = sf.gloss;
         let kd = (1.0 - mirror) * (1.0 - clear);
         let t_amt = clear * (1.0 - mirror);
 
@@ -296,7 +302,7 @@ impl Tracer {
 
         // Local light: ambient, then each light's diffuse and highlight.
         let mut c = [0.0f32; 3];
-        if kd > 0.0 || m.gloss > 0.0 {
+        if kd > 0.0 || gloss > 0.0 {
             let v = -ray.d;
             // Sky light (when on) replaces the even ambient.
             let mut diffuse = match self.fx.sky_light {
@@ -332,9 +338,9 @@ impl Tracer {
                 }
                 let lc = mul(colour, tr);
                 add(&mut diffuse, scale(lc, n.dot(l).max(0.0)));
-                if m.gloss > 0.0 {
+                if gloss > 0.0 {
                     let hv = (l + v).normalize_or_zero();
-                    let s = m.gloss * n.dot(hv).max(0.0).powf(m.shine.max(1.0));
+                    let s = gloss * n.dot(hv).max(0.0).powf(m.shine.max(1.0));
                     add(&mut spec, scale(lc, s));
                 }
             };

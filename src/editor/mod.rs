@@ -25,8 +25,8 @@ use crate::{
         store::{Claim, Id, Recent, Store},
     },
     scene::{
-        Align, BevelStyle, Gel, Lamp, LampShape, Layout, Mapping, Material, ObjectKind, Pattern,
-        Quality, Rgb, Scene, Shape, TextSpec, Transform, presets,
+        Align, BevelStyle, Drive, Gel, Lamp, LampShape, Layer, Layout, MAX_LAYERS, Mapping,
+        Material, ObjectKind, Pattern, Quality, Rgb, Scene, Shape, TextSpec, Transform, presets,
     },
     terrain,
     trace::{Frame, Prepared, bound, first_hit, shapes::stretch},
@@ -292,6 +292,8 @@ pub enum Effect {
 pub enum MaterialSub {
     /// The picture texture.
     Picture,
+    /// The pattern layers.
+    Layers,
 }
 
 /// What an Open picker is for.
@@ -543,6 +545,8 @@ pub enum ColourFor {
     Clouds,
     /// The selected light's colour.
     Light,
+    /// A layer's colour, by index, in the material the pill edits.
+    Layer(usize),
 }
 
 /// Which face of an extruded text or logo a bevel is on.
@@ -604,6 +608,14 @@ pub enum Control {
     TextureMapping(Mapping),
     /// Open a pill from the material pill.
     Sub(MaterialSub),
+    /// The Layers pill: each layer's numbers (by index), then its chips
+    /// and buttons.
+    LayerAmount(usize),
+    LayerScale(usize),
+    LayerAdd,
+    LayerRemove(usize),
+    LayerPattern(usize, Pattern),
+    LayerDrive(usize, Drive),
     // The Effects pill: each effect's number, then its switch.
     SunSize,
     Aperture,
@@ -1525,6 +1537,51 @@ impl Editor {
         });
     }
 
+    /// The Layers pill's buttons and chips, each one undo step.
+    fn layer_control(&mut self, c: Control) {
+        // A layer's wheel closes when its layer stops changing the color,
+        // or any layer goes (the rest move up).
+        let close = match c {
+            Control::LayerRemove(_) => matches!(self.picker, Some(ColourFor::Layer(_))),
+            Control::LayerDrive(i, d) => {
+                d != Drive::Colour && self.picker == Some(ColourFor::Layer(i))
+            }
+            _ => false,
+        };
+        if close {
+            self.picker = None;
+        }
+        match c {
+            Control::LayerAdd => self.edit_material(|m| {
+                if m.layers.len() < MAX_LAYERS {
+                    m.layers.push(Layer {
+                        pattern: Pattern::Noise,
+                        drives: Drive::Colour,
+                        amount: 1.0,
+                        scale: 1.0,
+                        colour: m.colour2,
+                    });
+                }
+            }),
+            Control::LayerRemove(i) => self.edit_material(|m| {
+                if i < m.layers.len() {
+                    m.layers.remove(i);
+                }
+            }),
+            Control::LayerPattern(i, p) => self.edit_material(|m| {
+                if let Some(l) = m.layers.get_mut(i) {
+                    l.pattern = p;
+                }
+            }),
+            Control::LayerDrive(i, d) => self.edit_material(|m| {
+                if let Some(l) = m.layers.get_mut(i) {
+                    l.drives = d;
+                }
+            }),
+            _ => {}
+        }
+    }
+
     /// Change the selected light with `f`, as one undo step.
     fn edit_lamp(&mut self, f: impl FnOnce(&mut Lamp)) {
         let Some(id) = self.selected else { return };
@@ -1687,6 +1744,7 @@ impl Editor {
                 ObjectKind::Light(l) => l.colour,
                 _ => return None,
             },
+            ColourFor::Layer(i) => self.edited_material()?.layers.get(i)?.colour,
         })
     }
 
@@ -1719,13 +1777,16 @@ impl Editor {
             ColourFor::Haze => Some(&mut s.sky.haze_colour),
             ColourFor::Fog => Some(&mut s.sky.fog_colour),
             ColourFor::Clouds => Some(&mut s.sky.cloud_colour),
-            ColourFor::Surface | ColourFor::Surface2 | ColourFor::Light => {
+            ColourFor::Surface | ColourFor::Surface2 | ColourFor::Light | ColourFor::Layer(_) => {
                 sel.and_then(|id| s.get_mut(id)).and_then(|o| match which {
                     ColourFor::Light => match &mut o.kind {
                         ObjectKind::Light(l) => Some(&mut l.colour),
                         _ => None,
                     },
                     ColourFor::Surface => terrain_edit::band_mut(o, band).map(|m| &mut m.colour),
+                    ColourFor::Layer(i) => terrain_edit::band_mut(o, band)
+                        .and_then(|m| m.layers.get_mut(i))
+                        .map(|l| &mut l.colour),
                     _ => terrain_edit::band_mut(o, band).map(|m| &mut m.colour2),
                 })
             }
@@ -1852,6 +1913,10 @@ impl Editor {
                 }
             }
             Control::TextureRemove => self.edit_material(|m| m.texture = None),
+            Control::LayerAdd
+            | Control::LayerRemove(_)
+            | Control::LayerPattern(..)
+            | Control::LayerDrive(..) => self.layer_control(c),
             Control::TextureMapping(mapping) => self.edit_material(|m| {
                 if let Some(t) = &mut m.texture {
                     t.mapping = mapping;

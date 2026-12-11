@@ -67,20 +67,20 @@ impl Obj {
         }
     }
 
-    /// Surface colour of material `m` at `hit`: a picture's own colour, or
-    /// the material's (its texture, else its colour with its pattern).
-    fn colour(&self, m: &Material, hit: &Hit) -> Rgb {
+    /// Material `m` at `hit`: a picture's own colour, or the material's
+    /// (its texture, else its colour with its pattern); then its layers.
+    fn surface(&self, m: &Material, hit: &Hit) -> surface::Surface {
         match &self.geom {
             Geom::Picture(pg) => {
                 let t = pg.texel_at(hit.local);
-                [t[0], t[1], t[2]]
+                surface::Surface::plain(m, [t[0], t[1], t[2]]).layered(m, hit.local)
             }
             _ => {
                 let Some(t) = &m.texture else {
-                    return pattern::surface_colour(m, hit.local);
+                    return surface::surface_at(m, hit.local, hit.n, None);
                 };
                 let pic = self.texs.iter().find(|(n, _)| *n == t.asset);
-                surface::surface_at(m, hit.local, self.normal_in(hit), pic.map(|p| &*p.1)).colour
+                surface::surface_at(m, hit.local, self.normal_in(hit), pic.map(|p| &*p.1))
             }
         }
     }
@@ -384,7 +384,7 @@ impl Tracer {
     pub(crate) fn hit_colour(&self, ray: &Ray) -> Option<Rgb> {
         let (i, h, _) = self.nearest(ray)?;
         let o = &self.objs[i];
-        Some(o.colour(&o.material(&h), &h))
+        Some(o.surface(&o.material(&h), &h).colour)
     }
 
     /// The camera ray through picture point (`fx`, `fy`), in pixels from the top left.

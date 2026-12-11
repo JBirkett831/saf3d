@@ -1,6 +1,7 @@
 //! Procedural patterns.
 use super::noise::{fbm, noise3};
-use crate::scene::material::{Material, Pattern, Rgb};
+use super::surface::layer_mix;
+use crate::scene::material::{Drive, Material, Pattern, Rgb};
 use glam::Vec3;
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -68,14 +69,32 @@ pub fn surface_colour(m: &Material, local: Vec3) -> Rgb {
 }
 
 /// `n` tilted by the gradient of the bump field (the pattern, or fbm when
-/// the pattern is None or a hard-edged Checker) scaled by `m.bump`; unit
-/// length. With bump 0 returns `n` unchanged.
+/// the pattern is None or a hard-edged Checker) scaled by `m.bump`, and
+/// by each Bump layer's field scaled by how much of it there is; unit
+/// length. With no bump returns `n` unchanged.
 pub fn bumped_normal(m: &Material, local: Vec3, n: Vec3) -> Vec3 {
-    if m.bump <= 0.0 {
+    let layers = || m.layers.iter().filter(|l| l.drives == Drive::Bump);
+    if m.bump <= 0.0 && layers().next().is_none() {
         return n;
     }
-    let q = local / m.pattern_scale.max(1e-3);
-    let field = |p: Vec3| match m.pattern {
+    let mut out = n;
+    if m.bump > 0.0 {
+        let q = local / m.pattern_scale.max(1e-3);
+        out -= tilt(m.pattern, q, n) * (m.bump * 0.3);
+    }
+    for l in layers() {
+        let k = layer_mix(l, local);
+        if k > 0.0 {
+            out -= tilt(l.pattern, local / l.scale.max(1e-3), n) * (k * 0.3);
+        }
+    }
+    let len = out.length();
+    if len > 1e-6 { out / len } else { n }
+}
+
+/// The part of `pattern`'s bump field gradient at `q` across unit `n`.
+fn tilt(pattern: Pattern, q: Vec3, n: Vec3) -> Vec3 {
+    let field = |p: Vec3| match pattern {
         Pattern::None | Pattern::Checker => 0.5 + 0.5 * fbm(p * 2.0, 3),
         pat => pattern_mix(pat, p),
     };
@@ -85,10 +104,7 @@ pub fn bumped_normal(m: &Material, local: Vec3, n: Vec3) -> Vec3 {
         field(q + Vec3::Y * H) - field(q - Vec3::Y * H),
         field(q + Vec3::Z * H) - field(q - Vec3::Z * H),
     ) / (2.0 * H);
-    let tangent = g - n * g.dot(n);
-    let out = n - tangent * (m.bump * 0.3);
-    let len = out.length();
-    if len > 1e-6 { out / len } else { n }
+    g - n * g.dot(n)
 }
 
 #[cfg(test)]
@@ -215,5 +231,52 @@ mod tests {
             assert!(a1 > 1e-3, "{pat:?} bump 1 does not change the normal");
             assert!(a1 > a03, "{pat:?} angle {a1} not > {a03}");
         }
+    }
+
+    #[test]
+    fn bump_layer_tilts_normal() {
+        use crate::scene::material::{Drive, Layer};
+        let n = Vec3::new(1.0, 2.0, -0.5).normalize();
+        let with = |drives, amount, base: f32| {
+            let mut m = mat(Pattern::None, base);
+            m.layers.push(Layer {
+                pattern: Pattern::Noise,
+                drives,
+                amount,
+                scale: 1.0,
+                colour: [0.0; 3],
+            });
+            m
+        };
+        let tilt = |m: &Material| {
+            (0..50)
+                .map(|i| {
+                    let f = i as f32;
+                    let p = Vec3::new(0.37 + f * 0.173, 0.21 + f * 0.091, 0.93 - f * 0.127);
+                    let r = bumped_normal(m, p, n);
+                    assert!((r.length() - 1.0).abs() < 1e-4);
+                    r.dot(n).clamp(-1.0, 1.0).acos()
+                })
+                .sum::<f32>()
+        };
+        // With no bump of its own, a Bump layer tilts the normal, more
+        // with more of it.
+        let full = tilt(&with(Drive::Bump, 1.0, 0.0));
+        assert!(full > 1e-3, "{full}");
+        assert!(full > tilt(&with(Drive::Bump, 0.3, 0.0)));
+        // None of it, or a layer that changes something else, doesn't.
+        for m in [with(Drive::Bump, 0.0, 0.0), with(Drive::Gloss, 1.0, 0.0)] {
+            let p = Vec3::new(0.37, 0.21, 0.93);
+            assert!((bumped_normal(&m, p, n) - n).length() < 1e-6);
+        }
+        // It adds to the material's own bump.
+        let own = mat(Pattern::None, 0.5);
+        let both = with(Drive::Bump, 1.0, 0.5);
+        let p = Vec3::new(0.37, 0.21, 0.93);
+        assert_ne!(bumped_normal(&own, p, n), bumped_normal(&both, p, n));
+        assert_eq!(
+            bumped_normal(&with(Drive::Gloss, 1.0, 0.5), p, n),
+            bumped_normal(&own, p, n)
+        );
     }
 }

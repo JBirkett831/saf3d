@@ -14,7 +14,8 @@ use crate::geom::terrain_mesh::terrain_mesh;
 use crate::geom::{Geom, Picture, geom_key, geom_of, texture_of};
 use crate::mesh::{Mesh, mesh_for};
 use crate::scene::{
-    LampShape, Layout, Mapping, Material, Object, ObjectKind, Pattern, Scene, Shape, TerrainLook,
+    Drive, LampShape, Layout, Mapping, Material, Object, ObjectKind, Pattern, Scene, Shape,
+    TerrainLook,
 };
 use crate::terrain::{self, Heights};
 use crate::trace::Frame;
@@ -273,13 +274,19 @@ pub(crate) fn picture_quad(half: Vec2) -> Mesh {
 }
 
 /// The colour the preview paints a material: the colour, or with a
-/// pattern the two colours' mean (a pattern's average mix is 0.5).
+/// pattern the two colours' mean (a pattern's average mix is 0.5); then
+/// tinted by each Color layer's average (half its amount).
 fn albedo(m: &Material) -> [f32; 3] {
-    if m.pattern == Pattern::None {
+    let mut c = if m.pattern == Pattern::None {
         m.colour
     } else {
         std::array::from_fn(|i| (m.colour[i] + m.colour2[i]) * 0.5)
+    };
+    for l in m.layers.iter().filter(|l| l.drives == Drive::Colour) {
+        let k = l.amount.clamp(0.0, 1.0) * 0.5;
+        c = std::array::from_fn(|i| c[i] + (l.colour[i] - c[i]) * k);
     }
+    c
 }
 
 /// Lines `pts` as triangles `w` px wide, each segment capped square so
@@ -1679,6 +1686,30 @@ mod tests {
         assert_eq!(selection(&s, &[]), HashSet::new());
         assert_eq!(selection(&s, &[a, b, g]), HashSet::from([a, b, g, c]));
         assert!(!selection(&s, &[a, g]).contains(&other));
+    }
+
+    #[test]
+    fn colour_layers_tint_the_preview_albedo() {
+        use crate::scene::Layer;
+        let mut m = Material {
+            colour: [1.0, 0.0, 0.0],
+            ..Material::default()
+        };
+        assert_eq!(albedo(&m), [1.0, 0.0, 0.0]);
+        let layer = |drives, amount| Layer {
+            pattern: Pattern::Noise,
+            drives,
+            amount,
+            scale: 1.0,
+            colour: [0.0, 0.0, 1.0],
+        };
+        // Other drives don't show.
+        m.layers.push(layer(Drive::Gloss, 1.0));
+        assert_eq!(albedo(&m), [1.0, 0.0, 0.0]);
+        m.layers.push(layer(Drive::Colour, 1.0));
+        assert_eq!(albedo(&m), [0.5, 0.0, 0.5]);
+        m.layers.push(layer(Drive::Colour, 0.5));
+        assert_eq!(albedo(&m), [0.375, 0.0, 0.625]);
     }
 
     #[test]

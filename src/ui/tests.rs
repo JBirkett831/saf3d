@@ -2146,3 +2146,194 @@ fn effects_pill_copy() {
     assert!(!has(&s, Target::Control(Control::Focus)));
     assert!(has(&s, Target::Control(Control::SunSize)));
 }
+
+/// Click control `c`.
+fn press(e: &mut Editor, c: Control) {
+    let t = Some(Target::Control(c));
+    e.on(
+        Input::Down {
+            at: (0.0, 0.0),
+            button: Button::Primary,
+            mods: Mods::default(),
+        },
+        t,
+    );
+    e.on(
+        Input::Up {
+            at: (0.0, 0.0),
+            button: Button::Primary,
+        },
+        None,
+    );
+}
+
+/// The lit rows' text in `s`.
+fn lit(s: &Scene<Target>) -> Vec<&str> {
+    s.items
+        .iter()
+        .zip(s.items.iter().skip(1))
+        .filter_map(|(a, b)| match (a, b) {
+            (Item::Pill { alpha, .. }, Item::Label { text, .. }) if *alpha == 0.9 => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn layers_pill_copy_and_inside_oval() {
+    use crate::scene::Drive;
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    e.selected = Some(id);
+    e.set_tool(Some(Tool::Select));
+    e.material_open = true;
+    // The material pill: Picture… and Layers… (n) share the row after
+    // Reflection blur (R65).
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &["Reflection blur", "Picture…", "Layers… (0)", "See-through"],
+    );
+    assert!(has(&s, Target::Control(Control::Sub(MaterialSub::Layers))));
+    assert!(has(&s, Target::Control(Control::Sub(MaterialSub::Picture))));
+    // No layers yet.
+    e.material_sub = Some(MaterialSub::Layers);
+    let s = build(&e, WIN);
+    assert_eq!(texts(&s), ["No layers yet", "Add layer"]);
+    assert!(has(&s, Target::Control(Control::LayerAdd)));
+    // One layer: its rows, then Add layer.
+    press(&mut e, Control::LayerAdd);
+    let s = build(&e, WIN);
+    assert_eq!(
+        texts(&s),
+        [
+            "Layer 1",
+            "Remove",
+            "Pattern",
+            "Checker",
+            "Marble",
+            "Wood",
+            "Stone",
+            "Noise",
+            "Clouds",
+            "Rust",
+            "Stripes",
+            "Rings",
+            "Changes",
+            "Color",
+            "Gloss",
+            "Mirror",
+            "See-through",
+            "Bump",
+            "Amount  1.00",
+            "Layer scale  1.00",
+            "Color",
+            "Add layer",
+        ]
+    );
+    assert_eq!(lit(&s), ["Noise", "Color"]);
+    let mut want = vec![
+        Control::LayerRemove(0),
+        Control::LayerAmount(0),
+        Control::LayerScale(0),
+        Control::Colour(ColourFor::Layer(0)),
+        Control::LayerAdd,
+    ];
+    want.extend(
+        super::pills::PATTERNS[1..]
+            .iter()
+            .map(|(p, _)| Control::LayerPattern(0, *p)),
+    );
+    want.extend(
+        [
+            Drive::Colour,
+            Drive::Gloss,
+            Drive::Mirror,
+            Drive::Clear,
+            Drive::Bump,
+        ]
+        .map(|d| Control::LayerDrive(0, d)),
+    );
+    for c in want {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+    assert!(!has(
+        &s,
+        Target::Control(Control::LayerPattern(0, Pattern::None))
+    ));
+    // The Color chip shows only while the layer changes the color.
+    press(&mut e, Control::LayerDrive(0, Drive::Gloss));
+    let s = build(&e, WIN);
+    assert!(!has(
+        &s,
+        Target::Control(Control::Colour(ColourFor::Layer(0)))
+    ));
+    assert_eq!(texts(&s).iter().filter(|t| *t == "Color").count(), 1);
+    assert_eq!(lit(&s), ["Noise", "Gloss"]);
+    press(&mut e, Control::LayerDrive(0, Drive::Colour));
+    // Four: no Add layer.
+    for _ in 0..3 {
+        press(&mut e, Control::LayerAdd);
+    }
+    let s = build(&e, WIN);
+    assert!(!texts(&s).iter().any(|t| t == "Add layer"));
+    assert!(!has(&s, Target::Control(Control::LayerAdd)));
+    in_order(&s, &["Layer 1", "Layer 2", "Layer 3", "Layer 4"]);
+    for i in 0..4 {
+        for c in [
+            Control::LayerRemove(i),
+            Control::LayerAmount(i),
+            Control::LayerScale(i),
+            Control::Colour(ColourFor::Layer(i)),
+        ] {
+            assert!(has(&s, Target::Control(c)), "{c:?}");
+        }
+    }
+    // Four layers (each with its Color chip), with the last one's wheel
+    // open, inside the drop at every size; a terrain band's too.
+    let ter = e.scene.as_mut().unwrap().add(
+        ObjectKind::Terrain(TerrainSpec::new("none.png".into(), 256)),
+        Default::default(),
+        Material::default(),
+    );
+    let four = e.edited_material().unwrap().layers.clone();
+    e.scene.as_mut().unwrap().get_mut(ter).unwrap().kind =
+        match e.scene.as_ref().unwrap().get(ter).unwrap().kind.clone() {
+            ObjectKind::Terrain(mut t) => {
+                t.look.peaks.layers = four;
+                ObjectKind::Terrain(t)
+            }
+            k => k,
+        };
+    for win in [(800.0, 600.0), (960.0, 680.0), (1200.0, 800.0)] {
+        e.on(Input::Resize(win), None);
+        for (sel, tool, band) in [
+            (id, Tool::Select, MaterialFor::Object),
+            (ter, Tool::Terrain, MaterialFor::Peaks),
+        ] {
+            e.selected = Some(sel);
+            e.set_tool(Some(tool));
+            e.material_open = true;
+            e.material_for = band;
+            let s = build(&e, win);
+            assert!(texts(&s).iter().any(|t| t == "Layers… (4)"));
+            pills_inside(&s, win, "material");
+            e.material_sub = Some(MaterialSub::Layers);
+            let s = build(&e, win);
+            assert!(texts(&s).iter().any(|t| t == "Layer 4"), "{win:?}");
+            pills_inside(&s, win, "layers");
+            e.picker = Some(ColourFor::Layer(3));
+            let s = build(&e, win);
+            assert!(
+                s.targets
+                    .iter()
+                    .any(|(_, t)| matches!(t, Target::Wheel(ColourFor::Layer(3), ..))),
+                "{win:?}"
+            );
+            pills_inside(&s, win, "layers + wheel");
+            e.picker = None;
+        }
+    }
+}

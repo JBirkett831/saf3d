@@ -359,7 +359,10 @@ impl B<'_> {
         per: usize,
     ) {
         let label_w = 84.0;
-        self.label(c.0 - w / 2.0 + label_w / 2.0, c.1, label, 0.07);
+        // A line that carries on the row above has no name.
+        if !label.is_empty() {
+            self.label(c.0 - w / 2.0 + label_w / 2.0, c.1, label, 0.07);
+        }
         let per = per.max(1);
         let cw = (w - label_w - PAD / 2.0) / per as f32;
         for (k, (text, t, on)) in cells.into_iter().enumerate() {

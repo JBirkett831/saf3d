@@ -80,6 +80,12 @@ pub fn material_key(m: &Material) -> u64 {
         (t.mapping as u8).hash(&mut h);
         t.scale.to_bits().hash(&mut h);
     }
+    for l in &m.layers {
+        (l.pattern as u8, l.drives as u8).hash(&mut h);
+        for f in l.colour.iter().chain(&[l.amount, l.scale]) {
+            f.to_bits().hash(&mut h);
+        }
+    }
     h.finish()
 }
 
