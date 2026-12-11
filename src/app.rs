@@ -4,7 +4,8 @@
 
 use std::{
     collections::{HashSet, VecDeque},
-    path::PathBuf,
+    io::Read,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -21,10 +22,13 @@ use winit::{
 
 use crate::{
     editor::{
-        AddItem, Button, Control, Editor, Effect, Input, Key, Mods, ObjectAction, SceneAction,
-        Target, Tool, render_job::RenderThread,
+        AddItem, Button, Control, Editor, Effect, Input, Key, Mods, ObjectAction, OpenFor,
+        SceneAction, Target, Tool,
+        render_job::RenderThread,
+        text_edit::{CANT_OPEN, CANT_OPEN_SVG, FILE_MAX},
     },
     io::{
+        export::{export, format_for},
         png::{centre_square, encode_png, write_atomic},
         portal,
         saver::Saver,
@@ -53,9 +57,25 @@ pub enum Msg {
     /// How saving the PNG went (None: the picker was cancelled).
     Saved(Option<Result<(), String>>),
     SaveFailed(String),
+    /// A file picked for a logo or picture: its name and bytes, or the
+    /// note to show (None: the picker was cancelled).
+    Opened(OpenFor, Option<Result<(String, Vec<u8>), String>>),
+    /// How exporting went: the main file's name, or why not (None: the
+    /// picker was cancelled).
+    Exported(Option<Result<String, String>>),
     /// A material ball is ready: draw again.
     Wake,
 }
+
+/// The Open picker's filters: `(name, globs)`.
+const LOGO_FILTERS: [(&str, &str); 1] = [("SVG (*.svg)", "*.svg")];
+const PICTURE_FILTERS: [(&str, &str); 1] = [(
+    "Pictures (*.png, *.jpg, *.jpeg, *.svg)",
+    "*.png *.jpg *.jpeg *.svg",
+)];
+/// The export picker's filters; `.glb` (the suggested name) first.
+const EXPORT_FILTERS: [(&str, &str); 2] =
+    [("glTF binary (*.glb)", "*.glb"), ("OBJ (*.obj)", "*.obj")];
 
 /// How often to look in while idle (notes fading, saving, the demo).
 const TICK: Duration = Duration::from_millis(120);
@@ -195,7 +215,99 @@ fn deliver(ed: &mut Editor, m: Msg) {
         Msg::Saved(Some(Ok(()))) => ed.say("Saved"),
         Msg::Saved(Some(Err(e))) => ed.say(format!("Couldn't save the PNG: {e}.")),
         Msg::SaveFailed(e) => ed.say(format!("Couldn't keep the scene: {e}")),
-        Msg::Saved(None) | Msg::Wake => {}
+        Msg::Opened(kind, Some(Ok((name, bytes)))) => {
+            let added = match kind {
+                OpenFor::Logo => ed.add_logo(&name, &bytes),
+                OpenFor::Picture => ed.add_picture(&name, &bytes),
+            };
+            if let Err(note) = added {
+                ed.say(note);
+            }
+        }
+        Msg::Opened(_, Some(Err(note))) => ed.say(note),
+        Msg::Exported(Some(Ok(file))) => ed.say(format!("Exported {file}.")),
+        Msg::Exported(Some(Err(e))) => ed.say(format!("Couldn't export: {e}")),
+        Msg::Saved(None) | Msg::Opened(_, None) | Msg::Exported(None) | Msg::Wake => {}
+    }
+}
+
+/// `path`'s bytes, refused if it's bigger than `max`.
+fn read_capped(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(std::io::Error::other("too big"));
+    }
+    Ok(bytes)
+}
+
+/// On the picker's thread: the picked file's name and bytes (at most
+/// `max`), or the note to show. None if the picker was cancelled.
+fn read_picked(
+    picked: Result<Option<PathBuf>, String>,
+    kind: OpenFor,
+    max: usize,
+) -> Option<Result<(String, Vec<u8>), String>> {
+    let path = match picked {
+        Ok(p) => p?,
+        Err(e) => {
+            let what = match kind {
+                OpenFor::Logo => "logo",
+                OpenFor::Picture => "picture",
+            };
+            return Some(Err(format!("Couldn't add the {what}: {e}.")));
+        }
+    };
+    let cant = match kind {
+        OpenFor::Logo => CANT_OPEN_SVG,
+        OpenFor::Picture => CANT_OPEN,
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some(read_capped(&path, max).map(|b| (name, b)).map_err(|e| {
+        eprintln!("saf3d: couldn't read {}: {e}", path.display());
+        cant.to_string()
+    }))
+}
+
+/// On the picker's thread: export `scene` (or only object `only`, as it
+/// was when Export was clicked) where the picker said, in the format its
+/// extension (else the chosen filter) names. The main file's name, or
+/// why not; None if the picker was cancelled.
+fn export_to(
+    picked: Result<Option<(PathBuf, Option<String>)>, String>,
+    scene: &Scene,
+    only: Option<u64>,
+) -> Option<Result<String, String>> {
+    let (path, filter) = match picked {
+        Ok(p) => p?,
+        Err(e) => return Some(Err(e)),
+    };
+    let (format, path) = format_for(&path, filter.as_deref());
+    Some(
+        export(scene, only, &path, format)
+            .map(|_| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .map_err(|e| e.to_string()),
+    )
+}
+
+/// The file the demo's `logo:` or `picture:` step names, as if picked.
+fn demo_file(ed: &mut Editor, kind: OpenFor, path: &Path) -> Result<(), String> {
+    let Some(file) = read_picked(Ok(Some(path.to_path_buf())), kind, FILE_MAX) else {
+        return Ok(());
+    };
+    let (name, bytes) = file?;
+    match kind {
+        OpenFor::Logo => ed.add_logo(&name, &bytes),
+        OpenFor::Picture => ed.add_picture(&name, &bytes),
     }
 }
 
@@ -268,7 +380,8 @@ impl App {
                     };
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
-                        let picked = portal::save_file("Save PNG", &name, None);
+                        let picked = portal::save_file("Save PNG", &name, None, &[])
+                            .map(|p| p.map(|(path, _)| path));
                         let _ = proxy.send_event(Msg::Saved(save_png(picked, &frame)));
                     });
                 }
@@ -292,8 +405,31 @@ impl App {
                 }
                 // Drawn from `Editor::note`.
                 Effect::Note(_) => {}
-                // The Open picker and export arrive with the app wiring.
-                Effect::PickOpen(_) | Effect::PickExport { .. } => {}
+                Effect::PickOpen(kind) => {
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let picked = match kind {
+                            OpenFor::Logo => portal::open_file("Add a logo", &LOGO_FILTERS),
+                            OpenFor::Picture => {
+                                portal::open_file("Add a picture", &PICTURE_FILTERS)
+                            }
+                        };
+                        let file = read_picked(picked, kind, FILE_MAX);
+                        let _ = proxy.send_event(Msg::Opened(kind, file));
+                    });
+                }
+                Effect::PickExport { name, only } => {
+                    // The scene as it is now, at the click.
+                    let Some(scene) = self.ed.scene.clone() else {
+                        continue;
+                    };
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let picked =
+                            portal::save_file("Export model", &name, None, &EXPORT_FILTERS);
+                        let _ = proxy.send_event(Msg::Exported(export_to(picked, &scene, only)));
+                    });
+                }
             }
         }
     }
@@ -612,6 +748,20 @@ enum Step {
     Wait(u64),
     /// `gallery`: Back to gallery.
     Gallery,
+    /// `text:Saf3D`: a new text with these words (typed in, then done).
+    Text(String),
+    /// `font:ser`: the selected text's font list, searching for this.
+    Font(String),
+    /// `logo:PATH`: a logo from this SVG, as if picked.
+    Logo(PathBuf),
+    /// `picture:PATH`: a picture from this file, as if picked.
+    Picture(PathBuf),
+    /// `move:X,Y,Z`: move the selected object by this much.
+    Move(Vec3),
+    /// `delete`: the Delete key.
+    Delete,
+    /// `export:PATH`: export the scene there, as if picked.
+    Export(PathBuf),
 }
 
 /// A `;`-separated demo script.
@@ -659,6 +809,26 @@ fn parse_demo(script: &str) -> Result<Vec<Step>, String> {
             "orbit" => Step::Orbit(num()? as u32),
             "wait" => Step::Wait(num()?),
             "gallery" => Step::Gallery,
+            "delete" => Step::Delete,
+            "text" => Step::Text(arg.to_string()),
+            "font" => Step::Font(arg.to_string()),
+            "logo" | "picture" | "export" if arg.is_empty() => {
+                return Err(format!("{name} needs a file"));
+            }
+            "export" => Step::Export(PathBuf::from(arg)),
+            "logo" => Step::Logo(PathBuf::from(arg)),
+            "picture" => Step::Picture(PathBuf::from(arg)),
+            "move" => {
+                let v: Vec<f32> = arg
+                    .split(',')
+                    .map(|n| n.trim().parse())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| format!("move needs X,Y,Z, not {arg:?}"))?;
+                match v[..] {
+                    [x, y, z] => Step::Move(Vec3::new(x, y, z)),
+                    _ => return Err(format!("move needs X,Y,Z, not {arg:?}")),
+                }
+            }
             _ => return Err(format!("unknown demo step {step:?}")),
         });
     }
@@ -742,6 +912,56 @@ fn apply(ed: &mut Editor, step: &Step) -> Result<Vec<Effect>, String> {
             Vec::new()
         }
         Step::Gallery => click(ed, Target::SceneMenu(SceneAction::Gallery)),
+        Step::Text(words) => {
+            let mut fx = click(ed, Target::Add(AddItem::Text));
+            fx.extend(click(ed, Target::Control(Control::TextEdit)));
+            fx.extend(ed.on(Input::Text(words.clone()), None));
+            fx.extend(ed.on(
+                Input::Key {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                    down: true,
+                },
+                None,
+            ));
+            fx
+        }
+        Step::Font(query) => {
+            ed.selected.ok_or("font: nothing selected")?;
+            let mut fx = click(ed, Target::Control(Control::Font));
+            fx.extend(ed.on(Input::Text(query.clone()), None));
+            fx
+        }
+        Step::Logo(path) => {
+            demo_file(ed, OpenFor::Logo, path)?;
+            Vec::new()
+        }
+        Step::Picture(path) => {
+            demo_file(ed, OpenFor::Picture, path)?;
+            Vec::new()
+        }
+        Step::Move(by) => {
+            let id = ed.selected.ok_or("move: nothing selected")?;
+            if let Some(o) = ed.scene.as_mut().and_then(|s| s.get_mut(id)) {
+                o.at.pos += *by;
+            }
+            Vec::new()
+        }
+        Step::Export(path) => {
+            let scene = ed.scene.clone().ok_or("export: no scene")?;
+            let done = export_to(Ok(Some((path.clone(), None))), &scene, None);
+            eprintln!("saf3d: demo: export {}: {done:?}", path.display());
+            deliver(ed, Msg::Exported(done));
+            Vec::new()
+        }
+        Step::Delete => ed.on(
+            Input::Key {
+                key: Key::Delete,
+                mods: Mods::default(),
+                down: true,
+            },
+            None,
+        ),
         Step::WaitRender | Step::Orbit(_) | Step::Wait(_) => Vec::new(),
     })
 }
@@ -1017,6 +1237,246 @@ mod tests {
         e.close_scene();
         apply(&mut e, &Step::Many(100)).unwrap();
         assert!(e.scene.is_some());
+    }
+
+    #[test]
+    fn demo_text_step() {
+        let (mut e, _d) = ed();
+        let n = e.scene.as_ref().unwrap().objects.len();
+        apply(&mut e, &Step::Text("Saf3D".into())).unwrap();
+        let s = e.scene.as_ref().unwrap();
+        assert_eq!(s.objects.len(), n + 1);
+        match &s.objects[n].kind {
+            ObjectKind::Text(t) => assert_eq!(t.text, "Saf3D"),
+            k => panic!("not a text: {k:?}"),
+        }
+        assert_eq!(e.selected, Some(s.objects[n].id));
+        assert!(e.typing.is_none(), "typing is done");
+        // One undo step for the add, one for the words.
+        e.undo();
+        e.undo();
+        assert_eq!(e.scene.as_ref().unwrap().objects.len(), n);
+    }
+
+    #[test]
+    fn demo_steps_for_stage_2_parse() {
+        assert_eq!(
+            parse_demo(
+                "text:Saf3D; font:ser; logo:/a/b.svg; picture:/c.png; move:1,0,-2.5; delete; \
+                 export:/d/e.glb"
+            )
+            .unwrap(),
+            vec![
+                Step::Text("Saf3D".into()),
+                Step::Font("ser".into()),
+                Step::Logo(PathBuf::from("/a/b.svg")),
+                Step::Picture(PathBuf::from("/c.png")),
+                Step::Move(Vec3::new(1.0, 0.0, -2.5)),
+                Step::Delete,
+                Step::Export(PathBuf::from("/d/e.glb")),
+            ]
+        );
+        assert!(parse_demo("move:1,2").is_err());
+        assert!(parse_demo("logo:").is_err());
+        assert!(parse_demo("export:").is_err());
+    }
+
+    #[test]
+    fn demo_font_and_move_steps() {
+        let (mut e, _d) = ed();
+        apply(&mut e, &Step::Text("Hi".into())).unwrap();
+        apply(&mut e, &Step::Font("ser".into())).unwrap();
+        assert_eq!(e.font_search.as_ref().unwrap().query, "ser");
+        let id = e.selected.unwrap();
+        let before = e.scene.as_ref().unwrap().get(id).unwrap().at.pos;
+        apply(&mut e, &Step::Move(Vec3::new(1.0, 0.0, -2.0))).unwrap();
+        let after = e.scene.as_ref().unwrap().get(id).unwrap().at.pos;
+        assert!((after - before - Vec3::new(1.0, 0.0, -2.0)).length() < 1e-5);
+        // Delete is the font search's backspace while the list is open.
+        apply(&mut e, &Step::Delete).unwrap();
+        assert_eq!(e.font_search.as_ref().unwrap().query, "se");
+        e.font_search = None;
+        apply(&mut e, &Step::Delete).unwrap();
+        assert!(e.scene.as_ref().unwrap().get(id).is_none());
+    }
+
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect x="1" y="1" width="8" height="8"/></svg>"#;
+
+    #[test]
+    fn picked_files_are_read_with_a_cap() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("My logo.svg");
+        std::fs::write(&p, SVG).unwrap();
+        assert_eq!(
+            read_picked(Ok(Some(p.clone())), OpenFor::Logo, 1 << 20),
+            Some(Ok(("My logo.svg".into(), SVG.to_vec())))
+        );
+        // Cancelled: nothing.
+        assert_eq!(read_picked(Ok(None), OpenFor::Logo, 1 << 20), None);
+        // Too big, or unreadable: the "can't open" note for that kind.
+        assert_eq!(
+            read_picked(Ok(Some(p.clone())), OpenFor::Logo, 10),
+            Some(Err("Saf3D can't open that SVG.".into()))
+        );
+        assert_eq!(
+            read_picked(Ok(Some(p.clone())), OpenFor::Picture, 10),
+            Some(Err("Saf3D can't open that picture.".into()))
+        );
+        assert_eq!(
+            read_picked(
+                Ok(Some(d.path().join("gone.png"))),
+                OpenFor::Picture,
+                1 << 20
+            ),
+            Some(Err("Saf3D can't open that picture.".into()))
+        );
+        // A file exactly at the cap is fine.
+        assert!(matches!(
+            read_picked(Ok(Some(p)), OpenFor::Logo, SVG.len()),
+            Some(Ok(_))
+        ));
+        // No picker.
+        assert_eq!(
+            read_picked(
+                Err("there's no file picker".into()),
+                OpenFor::Picture,
+                1 << 20
+            ),
+            Some(Err(
+                "Couldn't add the picture: there's no file picker.".into()
+            ))
+        );
+        assert_eq!(FILE_MAX, 32 << 20);
+    }
+
+    #[test]
+    fn opened_files_add_logos_and_pictures() {
+        crate::io::assets::test_dir();
+        let (mut e, _d) = ed();
+        let n = e.scene.as_ref().unwrap().objects.len();
+        deliver(
+            &mut e,
+            Msg::Opened(OpenFor::Logo, Some(Ok(("Star.svg".into(), SVG.to_vec())))),
+        );
+        let s = e.scene.as_ref().unwrap();
+        assert_eq!(s.objects.len(), n + 1);
+        assert!(matches!(s.objects[n].kind, ObjectKind::Logo(_)));
+        assert_eq!(s.objects[n].name, "Star");
+        // A bad picture: the editor's note.
+        deliver(
+            &mut e,
+            Msg::Opened(
+                OpenFor::Picture,
+                Some(Ok(("x.png".into(), b"nope".to_vec()))),
+            ),
+        );
+        assert_eq!(e.note.as_ref().unwrap().0, "Saf3D can't open that picture.");
+        assert_eq!(e.scene.as_ref().unwrap().objects.len(), n + 1);
+        // A note from the picker's thread is said.
+        e.note = None;
+        deliver(
+            &mut e,
+            Msg::Opened(
+                OpenFor::Logo,
+                Some(Err("Saf3D can't open that SVG.".into())),
+            ),
+        );
+        assert_eq!(e.note.as_ref().unwrap().0, "Saf3D can't open that SVG.");
+        // Cancelled: nothing said. Back at the gallery: nothing added.
+        e.note = None;
+        deliver(&mut e, Msg::Opened(OpenFor::Logo, None));
+        assert!(e.note.is_none());
+        e.close_scene();
+        deliver(
+            &mut e,
+            Msg::Opened(OpenFor::Logo, Some(Ok(("Star.svg".into(), SVG.to_vec())))),
+        );
+        assert!(e.scene.is_none() && e.note.is_none());
+    }
+
+    #[test]
+    fn export_writes_and_notes() {
+        let (mut e, d) = ed();
+        let scene = e.scene.clone().unwrap();
+        // The extension decides; the note names the main file.
+        let p = d.path().join("Beach.glb");
+        let r = export_to(Ok(Some((p.clone(), None))), &scene, None);
+        assert_eq!(r, Some(Ok("Beach.glb".into())));
+        let glb = std::fs::read(&p).unwrap();
+        assert_eq!(&glb[..4], b"glTF");
+        // No extension: the OBJ filter makes it an OBJ.
+        let p = d.path().join("Beach");
+        let r = export_to(Ok(Some((p, Some("OBJ (*.obj)".into())))), &scene, None);
+        assert_eq!(r, Some(Ok("Beach.obj".into())));
+        assert!(d.path().join("Beach.obj").is_file());
+        assert!(d.path().join("Beach.mtl").is_file());
+        deliver(&mut e, Msg::Exported(r));
+        assert_eq!(e.note.as_ref().unwrap().0, "Exported Beach.obj.");
+        // Only the ground: nothing to export.
+        let ground = scene.objects[0].id;
+        let r = export_to(
+            Ok(Some((d.path().join("g.glb"), None))),
+            &scene,
+            Some(ground),
+        );
+        deliver(&mut e, Msg::Exported(r));
+        assert_eq!(
+            e.note.as_ref().unwrap().0,
+            "Couldn't export: there's nothing to export"
+        );
+        assert!(!d.path().join("g.glb").exists());
+        // Cancelled: nothing said.
+        e.note = None;
+        deliver(&mut e, Msg::Exported(export_to(Ok(None), &scene, None)));
+        assert!(e.note.is_none());
+        // No picker.
+        deliver(
+            &mut e,
+            Msg::Exported(export_to(
+                Err("there's no file picker".into()),
+                &scene,
+                None,
+            )),
+        );
+        assert_eq!(
+            e.note.as_ref().unwrap().0,
+            "Couldn't export: there's no file picker"
+        );
+    }
+
+    #[test]
+    fn demo_export_step() {
+        let (mut e, d) = ed();
+        let p = d.path().join("Scene.glb");
+        apply(&mut e, &Step::Export(p.clone())).unwrap();
+        assert!(p.is_file());
+        assert_eq!(e.note.as_ref().unwrap().0, "Exported Scene.glb.");
+    }
+
+    #[test]
+    fn pick_export_suggests_glb_with_both_filters() {
+        let (mut e, _d) = ed();
+        e.scene.as_mut().unwrap().name = "Beach".into();
+        let fx = click(&mut e, Target::SceneMenu(SceneAction::ExportModel));
+        assert!(
+            fx.contains(&Effect::PickExport {
+                name: "Beach.glb".into(),
+                only: None
+            }),
+            "{fx:?}"
+        );
+        assert_eq!(
+            EXPORT_FILTERS,
+            [("glTF binary (*.glb)", "*.glb"), ("OBJ (*.obj)", "*.obj")]
+        );
+        assert_eq!(LOGO_FILTERS, [("SVG (*.svg)", "*.svg")]);
+        assert_eq!(
+            PICTURE_FILTERS,
+            [(
+                "Pictures (*.png, *.jpg, *.jpeg, *.svg)",
+                "*.png *.jpg *.jpeg *.svg"
+            )]
+        );
     }
 
     #[test]

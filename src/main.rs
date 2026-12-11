@@ -3,7 +3,12 @@
 //! `--demo SCRIPT` (debug builds, or built with `--features demo`) runs
 //! steps at start for checks, then closes; see `app::Step`.
 
-use saf3d::app::{Start, run};
+use std::time::Duration;
+
+use saf3d::{
+    app::{Start, run},
+    io::{Store, assets},
+};
 
 const USAGE: &str = "usage: saf3d [--new | --kept ID]";
 
@@ -36,6 +41,16 @@ fn main() {
             None => fail("unknown option"),
         }
     }
+    // Pictures and SVGs live beside the scenes. Old ones no kept scene
+    // names are cleared out in the background.
+    let root = Store::default_root();
+    assets::init(root.join("assets"));
+    std::thread::spawn(move || {
+        let n = assets::sweep(&root, Duration::from_secs(7 * 24 * 60 * 60));
+        if n > 0 {
+            eprintln!("saf3d: removed {n} unused pictures and logos");
+        }
+    });
     if let Err(e) = run(start, demo) {
         eprintln!("saf3d: {e:#}");
         std::process::exit(1);
