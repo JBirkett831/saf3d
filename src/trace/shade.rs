@@ -3,6 +3,7 @@
 
 use super::pattern::{bumped_normal, surface_colour};
 use super::{Hit, MAX_DEPTH, Ray, Tracer, first_hit};
+use crate::geom::Geom;
 use crate::scene::material::Rgb;
 use glam::Vec3;
 
@@ -179,7 +180,15 @@ impl Tracer {
                 let fall = 1.0 / (1.0 + (d / l.range).powi(2));
                 (to / d.max(1e-6), scale(l.colour, fall), d)
             });
+            // A picture is a two-sided card (R34): lit from whichever side
+            // the light is on.
+            let card = matches!(o.geom, Geom::Picture(_));
             for (l, colour, dist) in sun.into_iter().chain(lamps) {
+                let (nf, n) = if card && nf.dot(l) < 0.0 {
+                    (-nf, -n)
+                } else {
+                    (nf, n)
+                };
                 if nf.dot(l) <= 0.0 {
                     continue;
                 }

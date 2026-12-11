@@ -108,14 +108,16 @@ void main() {
             l = to / max(dist, 1e-6);
             col = lamp_colour[i] / (1.0 + pow(dist / lamp_range[i], 2.0));
         }
-        float nl = dot(n, l);
+        // A picture is a two-sided card (R34): lit from either side.
+        vec3 nl_n = (textured == 1 && dot(n, l) < 0.0) ? -n : n;
+        float nl = dot(nl_n, l);
         if (nl <= 0.0) {
             continue;
         }
         diffuse += col * nl;
         if (g > 0.0) {
             vec3 h = normalize(l + v);
-            spec += col * g * pow(max(dot(n, h), 0.0), sh);
+            spec += col * g * pow(max(dot(nl_n, h), 0.0), sh);
         }
     }
 

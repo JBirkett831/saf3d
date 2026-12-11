@@ -801,6 +801,51 @@ fn picture_cutout_passes_rays_and_shadows() {
     assert!((lit - bare_lit).abs() < 1e-5, "{lit} vs {bare_lit}");
 }
 
+/// R34: a picture is a two-sided card. In the default scene the sun is
+/// behind a picture that faces the camera, and it is lit as if in front.
+#[test]
+fn picture_lit_from_either_side() {
+    crate::io::assets::test_dir();
+    let px: Vec<u8> = [200u8, 200, 200, 255].repeat(16);
+    let name = crate::io::assets::put(&crate::io::png::encode_png(4, 4, &px), "png").unwrap();
+    let mut s = crate::scene::new_scene();
+    // The picture stands where the default ball was, facing the camera.
+    s.objects
+        .retain(|o| o.kind == ObjectKind::Shape(Shape::Ground));
+    s.add(
+        ObjectKind::Picture(crate::scene::PictureSpec {
+            asset: name,
+            aspect: 1.0,
+        }),
+        place(Vec3::new(0.0, 1.0, 0.0), 1.0),
+        Material {
+            gloss: 0.0,
+            ..Material::default()
+        },
+    );
+    let at = |az: f32| {
+        let mut s = s.clone();
+        s.sky.sun_azimuth = az;
+        let t = Tracer::new(&s, (64, 64));
+        let cam = s.camera.pos;
+        let c = t.shade(
+            &Ray {
+                o: cam,
+                d: (Vec3::new(0.0, 1.0, 0.0) - cam).normalize(),
+            },
+            0,
+        );
+        c[0] + c[1] + c[2]
+    };
+    let behind = at(crate::scene::new_scene().sky.sun_azimuth);
+    assert!(
+        SkyShade::new(&s.sky).sun_dir().z < -0.3,
+        "the default sun is behind"
+    );
+    let front = at(45.0);
+    assert!(behind >= 0.7 * front, "behind {behind} vs front {front}");
+}
+
 #[test]
 fn missing_asset_renders_nothing() {
     crate::io::assets::test_dir();
