@@ -7,6 +7,8 @@
 //! - Pyramid: square base −1..1 at y = −1, apex (0, 1, 0).
 //! - Disc (radius 1) and Square (−1..1): in the XZ plane at y = 0, thin.
 //! - Ground and Water: the half-space y ≤ 0 (world y ≤ `pos.y`).
+//! - Slab: the layer −1 ≤ y ≤ 0; Cloud plane: 0 ≤ y ≤ 1. Placed (see
+//!   [`Prepared::new`]) at `pos.y`, `size.y` thick, endless in x and z.
 //!
 //! Texts and logos are triangle meshes (see `geom::Bvh`); a picture is a
 //! quad in the XY plane at z = 0, seen from both sides.
@@ -28,8 +30,8 @@ pub fn intersect(shape: &Shape, ray: &Ray) -> Vec<Span> {
     };
     let (o, d) = (r.o, r.d);
     let mut out: Vec<Span> = match shape {
-        // Stub: skipped until the slab and cloud plane are traced.
-        Shape::Slab | Shape::CloudPlane => Vec::new(),
+        Shape::Slab => planes(r, &[(Vec3::Y, 0.0), (Vec3::NEG_Y, 1.0)]),
+        Shape::CloudPlane => planes(r, &[(Vec3::Y, 1.0), (Vec3::NEG_Y, 0.0)]),
         Shape::Sphere => quadric(r, d.dot(d), o.dot(d), o.dot(o) - 1.0, |p| p)
             .into_iter()
             .flatten()
@@ -93,7 +95,8 @@ pub fn intersect(shape: &Shape, ray: &Ray) -> Vec<Span> {
     out
 }
 
-/// Object-space bounding sphere; `None` for the endless Ground and Water.
+/// Object-space bounding sphere; `None` for the endless Ground, Water,
+/// slab and cloud plane.
 pub fn bound(shape: &Shape) -> Option<(Vec3, f32)> {
     let s2 = std::f32::consts::SQRT_2;
     Some(match shape {
@@ -139,9 +142,26 @@ pub fn stretch(m: &Mat4) -> f32 {
         .sqrt()
 }
 
+/// A slab's or cloud plane's thickness under world matrix `m`: its y
+/// column's length (a group may stretch it), at least 0.001.
+pub fn layer_thickness(m: &Mat4) -> f32 {
+    m.y_axis.truncate().length().max(1e-3)
+}
+
 impl Prepared {
     /// Shape `g` placed by object-to-world matrix `m` (a world matrix).
+    ///
+    /// A slab or cloud plane ignores turn and the other sizes: it is placed
+    /// by its height and thickness alone, so its unit layer stretches to
+    /// [`layer_thickness`] and its x and z are the world's.
     pub fn new(id: u64, g: &Geom, m: Mat4) -> Prepared {
+        let m = match g {
+            Geom::Prim(Shape::Slab | Shape::CloudPlane) => {
+                Mat4::from_translation(Vec3::new(0.0, m.w_axis.y, 0.0))
+                    * Mat4::from_scale(Vec3::new(1.0, layer_thickness(&m), 1.0))
+            }
+            _ => m,
+        };
         let inv = m.inverse();
         let local = match g {
             Geom::Prim(shape) => bound(shape),
@@ -172,6 +192,8 @@ impl Prepared {
 ///
 /// Ground and Water ignore turn and size: they are the world half-space
 /// y ≤ `pos.y`, and their `local` is the world point minus (0, pos.y, 0).
+/// A slab and a cloud plane are the same but for their thickness; their
+/// normals are ±y in the world too.
 ///
 /// A mesh reports its nearest triangle crossing. A picture is flat like a
 /// Disc, and where its texel is less than half opaque it isn't there: the
@@ -231,8 +253,11 @@ pub fn first_hit(p: &Prepared, g: &Geom, ray: &Ray, t_min: f32, t_max: f32) -> O
             return Some((h, false));
         }
     };
-    let plane = matches!(shape, Shape::Ground | Shape::Water);
-    for s in intersect(shape, &local_ray(p, shape, ray)) {
+    let plane = matches!(
+        shape,
+        Shape::Ground | Shape::Water | Shape::Slab | Shape::CloudPlane
+    );
+    for s in prim_spans(p, shape, ray) {
         let (h, inside) = if s.enter.t > t_min {
             (s.enter, false)
         } else {
@@ -248,6 +273,35 @@ pub fn first_hit(p: &Prepared, g: &Geom, ray: &Ray, t_min: f32, t_max: f32) -> O
         return Some((Hit { n, ..h }, inside));
     }
     None
+}
+
+/// [`intersect`] for a placed primitive, `ray` in world space. A slab's or
+/// cloud plane's `local` is the world point less its height (as Ground's
+/// is), not its unit layer's.
+fn prim_spans(p: &Prepared, shape: &Shape, ray: &Ray) -> Vec<Span> {
+    let mut out = intersect(shape, &local_ray(p, shape, ray));
+    if matches!(shape, Shape::Slab | Shape::CloudPlane) {
+        let th = p.m.y_axis.y;
+        for s in &mut out {
+            s.enter.local.y *= th;
+            if let Some(e) = &mut s.exit {
+                e.local.y *= th;
+            }
+        }
+    }
+    out
+}
+
+/// World point `x` in object `g`'s own space: through the inverse
+/// placement, or for the endless Ground, Water, slab and cloud plane, less
+/// their height.
+pub fn local_point(p: &Prepared, g: &Geom, x: Vec3) -> Vec3 {
+    match g {
+        Geom::Prim(Shape::Ground | Shape::Water | Shape::Slab | Shape::CloudPlane) => {
+            x - Vec3::new(0.0, p.m.w_axis.y, 0.0)
+        }
+        _ => p.inv.transform_point3(x),
+    }
 }
 
 /// `ray` in `shape`'s own space, keeping world `t`: through the inverse
@@ -280,7 +334,7 @@ pub fn spans(p: &Prepared, g: &Geom, ray: &Ray) -> Vec<Span> {
         }
     }
     match g {
-        Geom::Prim(shape) => intersect(shape, &local_ray(p, shape, ray)),
+        Geom::Prim(shape) => prim_spans(p, shape, ray),
         Geom::Mesh(mg) => {
             let r = Ray {
                 o: p.inv.transform_point3(ray.o),

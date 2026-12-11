@@ -67,6 +67,8 @@ const ADD_AHEAD: f32 = 6.0;
 const GEL_SCALE: f32 = 0.2;
 /// The size framed around an endless plane.
 const PLANE_FRAME: f32 = 5.0;
+/// A new cloud plane's bottom: this far above where it's added.
+const CLOUD_LIFT: f32 = 20.0;
 /// Degrees of orbit per pixel dragged or scrolled.
 const ORBIT_PX: f32 = 0.4;
 /// Distance kept per mouse-wheel notch (< 1 zooms in).
@@ -78,8 +80,13 @@ const HUE_STEP: f32 = 6.0 / 360.0;
 /// Scrolls further apart than this start a new undo step.
 const RUN_GAP: Duration = Duration::from_secs(1);
 
+/// The endless shapes: they only move (a slab or cloud plane's Size Y is
+/// its thickness), have no box and aren't exported.
 fn is_plane(s: Shape) -> bool {
-    matches!(s, Shape::Ground | Shape::Water)
+    matches!(
+        s,
+        Shape::Ground | Shape::Water | Shape::Slab | Shape::CloudPlane
+    )
 }
 
 /// A primitive's object-space box; `None` for the endless planes.
@@ -93,7 +100,7 @@ fn prim_box(s: Shape) -> Option<(Vec3, Vec3)> {
             )
         }
         Shape::Disc | Shape::Square => (Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 0.0, 1.0)),
-        Shape::Ground | Shape::Water => return None,
+        Shape::Ground | Shape::Water | Shape::Slab | Shape::CloudPlane => return None,
         _ => (Vec3::splat(-1.0), Vec3::ONE),
     })
 }
@@ -478,7 +485,7 @@ pub enum AddItem {
 }
 
 impl AddItem {
-    pub const MENU: [AddItem; 19] = [
+    pub const MENU: [AddItem; 21] = [
         AddItem::Shape(Shape::Sphere),
         AddItem::Shape(Shape::Cube),
         AddItem::Shape(Shape::Cylinder),
@@ -489,6 +496,8 @@ impl AddItem {
         AddItem::Shape(Shape::Square),
         AddItem::Shape(Shape::Ground),
         AddItem::Shape(Shape::Water),
+        AddItem::Shape(Shape::Slab),
+        AddItem::Shape(Shape::CloudPlane),
         AddItem::Terrain,
         AddItem::Light,
         AddItem::SpotLight,
@@ -1380,6 +1389,24 @@ impl Editor {
                 };
                 (ObjectKind::Light(lamp), preset("Plastic"))
             }
+            // A slab is 2 thick; a cloud plane 4, of white cloud.
+            AddItem::Shape(s @ Shape::Slab) => {
+                let size = Vec3::new(1.0, 2.0, 1.0);
+                return self.add_object_sized(ObjectKind::Shape(s), preset("Water"), None, size);
+            }
+            AddItem::Shape(s @ Shape::CloudPlane) => {
+                let cloud = Material {
+                    name: "Cloud".to_string(),
+                    volume: Some(Volume {
+                        density: 1.0,
+                        colour: [1.0; 3],
+                        patchiness: 0.6,
+                    }),
+                    ..Material::default()
+                };
+                let size = Vec3::new(1.0, 4.0, 1.0);
+                return self.add_object_sized(ObjectKind::Shape(s), cloud, None, size);
+            }
             AddItem::Shape(s) => (
                 ObjectKind::Shape(s),
                 preset(match s {
@@ -1437,6 +1464,7 @@ impl Editor {
         }
         let y = match &kind {
             ObjectKind::Light(_) => 3.0,
+            ObjectKind::Shape(Shape::CloudPlane) => CLOUD_LIFT,
             ObjectKind::Shape(s) => rest_height(*s) * size.y,
             // Its bottom is y = 0 (without building its mesh).
             ObjectKind::Terrain(_) => terrain_edit::TERRAIN_LIFT,
@@ -1607,8 +1635,9 @@ impl Editor {
     }
 
     /// The material the pill edits can fill its object with a volume
-    /// (R67): a closed shape's, or a terrain's Flats (its own material is
-    /// its Flats too). Only then is Volume… offered.
+    /// (R67): a closed shape's, a cloud plane's (its cloud), or a
+    /// terrain's Flats (its own material is its Flats too). Only then is
+    /// Volume… offered.
     pub fn volume_editable(&self) -> bool {
         let Some(o) = self.selected_object() else {
             return false;
@@ -1617,7 +1646,7 @@ impl Editor {
             ObjectKind::Terrain(_) => {
                 matches!(self.material_for, MaterialFor::Object | MaterialFor::Flats)
             }
-            ref k => k.holds_volume(),
+            ref k => k.uses_volume(),
         }
     }
 

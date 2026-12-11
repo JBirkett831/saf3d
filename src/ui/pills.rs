@@ -380,7 +380,13 @@ impl B<'_> {
         };
         let point = matches!(&o.kind, ObjectKind::Light(l) if l.shape == LampShape::Point);
         let lamp = matches!(o.kind, ObjectKind::Light(_));
-        let moves_only = point || matches!(o.kind, ObjectKind::Shape(Shape::Ground | Shape::Water));
+        let plane = matches!(
+            o.kind,
+            ObjectKind::Shape(Shape::Ground | Shape::Water | Shape::Slab | Shape::CloudPlane)
+        );
+        // A slab's or cloud plane's thickness: its Size Y, alone.
+        let layer = matches!(o.kind, ObjectKind::Shape(Shape::Slab | Shape::CloudPlane));
+        let moves_only = point || plane;
         let mut rows = vec![Row::Line(o.name.clone(), Target::Backing, false)];
         let text = match &o.kind {
             ObjectKind::Text(t) => Some(t),
@@ -431,6 +437,9 @@ impl B<'_> {
             [Control::PosX, Control::PosY, Control::PosZ],
             "",
         ));
+        if layer {
+            rows.push(num(ed, Control::SizeY, "Thickness", ""));
+        }
         if !moves_only {
             rows.push(Row::Triple(
                 "Turn",

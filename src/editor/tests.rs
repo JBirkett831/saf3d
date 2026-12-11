@@ -228,6 +228,8 @@ fn copy_in_order() {
             "Square",
             "Ground",
             "Water",
+            "Slab",
+            "Clouds",
             "Terrain",
             "Light",
             "Spot light",
@@ -4486,4 +4488,48 @@ fn volume_controls_need_a_closed_shape() {
     press(&mut e, Control::Look(MaterialFor::Flats));
     press(&mut e, Control::Sub(MaterialSub::Volume));
     assert_eq!(e.material_sub, Some(MaterialSub::Volume));
+}
+
+#[test]
+fn slab_and_clouds_add_and_move_only() {
+    let (mut e, _d) = open();
+    // A slab is water, 2 thick, resting on the ground.
+    click(&mut e, Target::Add(AddItem::Shape(Shape::Slab)));
+    let o = scene(&e).objects.last().unwrap();
+    assert_eq!(
+        (o.name.as_str(), o.material.name.as_str()),
+        ("Slab", "Water")
+    );
+    assert_eq!(o.at.size.y, 2.0);
+    assert!((o.at.pos.y - 2.0).abs() < 1e-6, "{:?}", o.at.pos);
+    let slab = o.id;
+    // Clouds: a white cloud volume, 4 thick, 20 up.
+    click(&mut e, Target::Add(AddItem::Shape(Shape::CloudPlane)));
+    let o = scene(&e).objects.last().unwrap();
+    assert_eq!(
+        (o.name.as_str(), o.material.name.as_str()),
+        ("Clouds", "Cloud")
+    );
+    let v = o.material.volume.clone().expect("a cloud volume");
+    assert_eq!((v.density, v.colour, v.patchiness), (1.0, [1.0; 3], 0.6));
+    assert_eq!(o.at.size.y, 4.0);
+    assert!((o.at.pos.y - 20.0).abs() < 1e-6, "{:?}", o.at.pos);
+    // Its volume can be edited, as a closed shape's.
+    assert!(e.volume_editable());
+    // Both only move, can't be exported, and have no box.
+    for id in [slab, o.id] {
+        e.select(Some(id));
+        e.set_tool(Some(Tool::Select));
+        assert_eq!(e.gizmo_mode(), Some(gizmo::Mode::Move));
+        e.set_tool(Some(Tool::Turn));
+        assert_eq!(e.gizmo_mode(), None);
+        e.set_tool(Some(Tool::Size));
+        assert_eq!(e.gizmo_mode(), None);
+        assert!(!exports(&obj(&e, id).kind));
+        assert_eq!(world_bounds(scene(&e), id), None);
+    }
+    // The thickness is its Size Y.
+    e.select(Some(slab));
+    e.set_number(Control::SizeY, 3.5);
+    assert_eq!(obj(&e, slab).at.size.y, 3.5);
 }

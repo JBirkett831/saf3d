@@ -53,10 +53,9 @@ impl Mesh {
 pub fn mesh_for(shape: &Shape) -> Mesh {
     let mut m = Mesh::default();
     match shape {
-        // Stub until the slab and cloud plane get meshes.
-        Shape::Slab | Shape::CloudPlane => {}
         Shape::Sphere => sphere(&mut m),
-        Shape::Cube => cube(&mut m),
+        // A slab and cloud plane draw as a (stretched) box.
+        Shape::Cube | Shape::Slab | Shape::CloudPlane => cube(&mut m),
         Shape::Cylinder => {
             // Side: two smooth rings, wrapped.
             for i in 0..SEG {

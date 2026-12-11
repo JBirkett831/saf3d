@@ -2534,3 +2534,305 @@ fn thin_fog_scatters_no_more_than_it_stops() {
         assert!(out[k] > 0.5 * stopped, "channel {k}: sends only {}", out[k]);
     }
 }
+
+/// A layer's own space: world x and z, y from its height.
+fn layer_at(top: f32, thick: f32) -> Transform {
+    Transform {
+        pos: Vec3::new(3.0, top, -4.0),
+        // Turn and the other sizes are ignored.
+        turn: Vec3::new(20.0, 40.0, 10.0),
+        size: Vec3::new(7.0, thick, 0.2),
+    }
+}
+
+#[test]
+fn slab_spans_and_glass_depth() {
+    use crate::geom::Geom;
+    use glam::{Mat4, Quat};
+    let g = Geom::Prim(Shape::Slab);
+    // Size 1 in a turned group stretched 2 tall: thickness 2, top at 3.
+    let m = Mat4::from_scale_rotation_translation(
+        Vec3::new(1.0, 2.0, 1.0),
+        Quat::from_rotation_z(0.7),
+        Vec3::new(5.0, 3.0, -2.0),
+    );
+    let p = Prepared::new(1, &g, m);
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+    let down = Ray {
+        o: Vec3::new(0.3, 10.0, 0.4),
+        d: Vec3::NEG_Y,
+    };
+    let s = shapes::spans(&p, &g, &down);
+    assert_eq!(s.len(), 1, "{s:?}");
+    let exit = s[0].exit.expect("an exit");
+    assert!(near(s[0].enter.t, 7.0) && near(exit.t, 9.0), "{s:?}");
+    assert_eq!((s[0].enter.n, exit.n), (Vec3::Y, Vec3::NEG_Y));
+    // Its own space is the world's, less its height.
+    assert!((s[0].enter.local - Vec3::new(0.3, 0.0, 0.4)).length() < 1e-4);
+    assert!((exit.local - Vec3::new(0.3, -2.0, 0.4)).length() < 1e-4);
+    // Slanted: the same layer, longer.
+    let slant = Ray {
+        o: Vec3::new(0.0, 10.0, 0.0),
+        d: Vec3::new(1.0, -1.0, 0.0).normalize(),
+    };
+    let s = shapes::spans(&p, &g, &slant);
+    let r2 = 2f32.sqrt();
+    assert!(near(s[0].enter.t, 7.0 * r2) && near(s[0].exit.unwrap().t, 9.0 * r2));
+    // From inside: the exit, with its outward (world) normal.
+    for (d, n) in [(Vec3::NEG_Y, Vec3::NEG_Y), (Vec3::Y, Vec3::Y)] {
+        let ray = Ray {
+            o: Vec3::new(0.0, 2.0, 0.0),
+            d,
+        };
+        let (h, inside) = first_hit(&p, &g, &ray, 1e-4, f32::INFINITY).expect("a face");
+        assert!(inside && near(h.t, 1.0) && h.n == n, "{h:?}");
+    }
+    // Level and outside: nothing.
+    let level = Ray {
+        o: Vec3::new(0.0, 5.0, 0.0),
+        d: Vec3::X,
+    };
+    assert!(shapes::spans(&p, &g, &level).is_empty());
+    // A cloud plane's bottom is at its height; it reaches up.
+    let c = Geom::Prim(Shape::CloudPlane);
+    let pc = Prepared::new(
+        2,
+        &c,
+        Mat4::from_translation(Vec3::Y * 20.0) * Mat4::from_scale(Vec3::new(1.0, 4.0, 1.0)),
+    );
+    let from = Ray {
+        o: Vec3::new(0.0, 30.0, 0.0),
+        d: Vec3::NEG_Y,
+    };
+    let s = shapes::spans(&pc, &c, &from);
+    assert!(
+        near(s[0].enter.t, 6.0) && near(s[0].exit.unwrap().t, 10.0),
+        "{s:?}"
+    );
+
+    // Glass depth: a slanted ray through a glass slab bends steeper and
+    // lands short. Without the slab it lands on grey just past a red
+    // patch; through 1 unit of glass (bend 1.5) about 0.47 short, on red.
+    let mut sc = empty(Camera::look_at(Vec3::new(0.0, 6.0, 6.0), Vec3::ZERO, 40.0));
+    add(&mut sc, Shape::Ground, Transform::default(), matte(GREY));
+    add(
+        &mut sc,
+        Shape::Square,
+        place(Vec3::new(0.0, 0.01, 0.0), 1.0),
+        matte(RED),
+    );
+    let ray = Ray {
+        o: Vec3::new(-1.79, 3.0, 0.0),
+        d: Vec3::new(1.0, -1.0, 0.0).normalize(),
+    };
+    let bare = Tracer::new(&sc, (64, 48)).shade(&ray, 0);
+    assert!(!is_red(bare), "{bare:?}");
+    let glass = Material {
+        clear: 1.0,
+        bend: 1.5,
+        ..matte([1.0; 3])
+    };
+    add(&mut sc, Shape::Slab, layer_at(2.0, 1.0), glass);
+    let through = Tracer::new(&sc, (64, 48)).shade(&ray, 0);
+    assert!(finite(through) && is_red(through), "{through:?}");
+}
+
+/// A cloud material: white, density 1.
+fn cloud(patchiness: f32) -> Material {
+    Material {
+        name: "Cloud".into(),
+        volume: Some(crate::scene::Volume {
+            density: 1.0,
+            colour: [1.0; 3],
+            patchiness,
+        }),
+        ..Material::default()
+    }
+}
+
+fn cloud_scene(patchiness: f32) -> Scene {
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 40.0, 10.0),
+        Vec3::ZERO,
+        40.0,
+    ));
+    s.sky.sun_elevation = 60.0;
+    s.sky.moon = false;
+    add(
+        &mut s,
+        Shape::CloudPlane,
+        layer_at(20.0, 4.0),
+        cloud(patchiness),
+    );
+    s
+}
+
+#[test]
+fn cloud_plane_is_patchy_and_lit() {
+    // Straight down through the layer on a grid; what's clouded differs
+    // from the clear view by more than a little.
+    let rays: Vec<Ray> = (0..400)
+        .map(|i| Ray {
+            o: Vec3::new(3.1 * (i % 20) as f32, 40.0, 2.9 * (i / 20) as f32),
+            d: Vec3::NEG_Y,
+        })
+        .collect();
+    let clear = {
+        let mut s = cloud_scene(0.6);
+        s.objects.clear();
+        let t = Tracer::new(&s, (64, 48));
+        rays.iter().map(|r| t.shade(r, 0)).collect::<Vec<_>>()
+    };
+    let looks = |s: &Scene| {
+        let t = Tracer::new(s, (64, 48));
+        rays.iter().map(|r| t.shade(r, 0)).collect::<Vec<_>>()
+    };
+    let clouded = |v: &[Rgb]| -> Vec<bool> {
+        v.iter()
+            .zip(&clear)
+            .map(|(c, k)| (sum(*c) - sum(*k)).abs() > 0.1 * sum(*k))
+            .collect()
+    };
+    let share = |v: &[bool]| v.iter().filter(|c| **c).count() as f32 / v.len() as f32;
+    let patchy = looks(&cloud_scene(0.6));
+    assert!(patchy.iter().all(|c| finite(*c)));
+    let on = clouded(&patchy);
+    let p = share(&on);
+    assert!(p > 0.15 && p < 0.85, "patchy share {p}");
+    // Patchiness 0 is overcast.
+    let even = share(&clouded(&looks(&cloud_scene(0.0))));
+    assert!(even > 0.9, "overcast share {even}");
+    // Lit by the sun: brighter than without it, and whiter (the sun is
+    // whiter than the blue ambient light).
+    let mut dark = cloud_scene(0.6);
+    dark.sky.sun_strength = 0.0;
+    let unlit = looks(&dark);
+    let blue = |c: Rgb| c[2] / c[0].max(1e-4);
+    let (mut lit_sum, mut unlit_sum, mut n) = (0.0, 0.0, 0);
+    for i in (0..rays.len()).filter(|i| on[*i]) {
+        lit_sum += sum(patchy[i]);
+        unlit_sum += sum(unlit[i]);
+        n += 1;
+        assert!(
+            blue(patchy[i]) < blue(unlit[i]),
+            "{:?} vs {:?}",
+            patchy[i],
+            unlit[i]
+        );
+    }
+    assert!(
+        n > 0 && lit_sum > 1.3 * unlit_sum,
+        "lit {lit_sum} vs {unlit_sum}"
+    );
+    // From under it, the clouds stand out grey-white on the blue sky.
+    let under = |s: &Scene| {
+        let t = Tracer::new(s, (64, 48));
+        (0..400)
+            .map(|i| {
+                let o = Vec3::new(3.1 * (i % 20) as f32, 0.0, 2.9 * (i / 20) as f32);
+                t.shade(&Ray { o, d: Vec3::Y }, 0)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut sky = cloud_scene(0.6);
+    sky.objects.clear();
+    let (sky, below) = (under(&sky), under(&cloud_scene(0.6)));
+    let greyer = below
+        .iter()
+        .zip(&sky)
+        .filter(|(c, k)| blue(**c) < 0.5 * blue(**k) && c[0] > 2.0 * k[0])
+        .count();
+    assert!(greyer > 40, "{greyer} of 400 rays see a cloud");
+    // Without a volume a cloud plane is nothing at all.
+    let mut none = cloud_scene(0.6);
+    none.objects[0].material.volume = None;
+    assert_eq!(looks(&none), clear);
+}
+
+#[test]
+fn edge_on_slab_bounded() {
+    // A camera inside a fog slab and a cloud layer, looking along them.
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 0.5, 0.0),
+        Vec3::new(10.0, 0.5, 0.0),
+        60.0,
+    ));
+    add(
+        &mut s,
+        Shape::Slab,
+        layer_at(1.0, 2.0),
+        fog(0.3, [0.8; 3], 0.5),
+    );
+    add(&mut s, Shape::CloudPlane, layer_at(-1.0, 3.0), cloud(0.5));
+    let t = Tracer::new(&s, (64, 48));
+    let level = Ray {
+        o: Vec3::new(0.0, 0.5, 0.0),
+        d: Vec3::X,
+    };
+    for o in &t.objs {
+        let sp: Vec<_> = o.volume_spans(&level, 0.0, f32::INFINITY).collect();
+        assert_eq!(sp, [(0.0, volume::CAP)]);
+        // Nearly level: the far face is past the cap.
+        let graze = Ray {
+            o: level.o,
+            d: Vec3::new(1.0, 1e-5, 0.0).normalize(),
+        };
+        let sp: Vec<_> = o.volume_spans(&graze, 0.0, f32::INFINITY).collect();
+        assert_eq!(sp.len(), 1);
+        assert!(sp[0].1 <= volume::CAP, "{sp:?}");
+    }
+    let start = Instant::now();
+    let a = quick(&s, (48, 32), Quality::Good);
+    let took = start.elapsed();
+    assert!(a.rgba == quick(&s, (48, 32), Quality::Good).rgba);
+    assert!(took < Duration::from_secs(20), "took {took:?}");
+    let v = t.shade(&level, 0);
+    assert!(finite(v) && sum(v) < 20.0, "{v:?}");
+    // A glass slab seen edge-on from inside: no NaN, no hang.
+    let mut g = empty(s.camera.clone());
+    let glass = Material {
+        clear: 1.0,
+        bend: 1.5,
+        ..matte([1.0; 3])
+    };
+    add(&mut g, Shape::Slab, layer_at(1.0, 2.0), glass);
+    let t = Tracer::new(&g, (64, 48));
+    for d in [
+        Vec3::X,
+        Vec3::new(1.0, 1e-4, 0.0),
+        Vec3::new(1.0, -1e-3, 0.3),
+    ] {
+        let c = t.shade(
+            &Ray {
+                o: level.o,
+                d: d.normalize(),
+            },
+            0,
+        );
+        assert!(finite(c) && sum(c) < 20.0, "{c:?}");
+    }
+    let f = quick(&g, (48, 32), Quality::Good);
+    assert!(f.done);
+}
+
+fn clouds_scene() -> Scene {
+    let mut s = reference_scene();
+    s.add(
+        ObjectKind::Shape(Shape::CloudPlane),
+        Transform {
+            pos: Vec3::new(0.0, 8.0, 0.0),
+            size: Vec3::new(1.0, 4.0, 1.0),
+            ..Transform::default()
+        },
+        cloud(0.6),
+    );
+    s
+}
+
+#[test]
+#[ignore]
+fn cloud_plane_scene_speed() {
+    let took = timed(&clouds_scene());
+    eprintln!("reference + cloud plane, 1920x1080 Good: {took:?}");
+    assert!(took <= Duration::from_secs(90), "took {took:?}");
+}

@@ -343,9 +343,14 @@ impl Tracer {
                         };
                         // A terrain's own material isn't used: its Flats is.
                         let vol = kind
-                            .holds_volume()
+                            .uses_volume()
                             .then(|| look.as_ref().map_or(&o.material, |l| &l.flats))
                             .and_then(|m| m.volume.clone());
+                        // A cloud plane is only its cloud: without a
+                        // volume there's nothing.
+                        if vol.is_none() && matches!(kind, ObjectKind::Shape(Shape::CloudPlane)) {
+                            continue;
+                        }
                         objs.push(Obj {
                             p: Prepared::new(o.id, &geom, world),
                             geom,

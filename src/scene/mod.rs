@@ -81,6 +81,12 @@ impl ObjectKind {
             ObjectKind::Light(_) | ObjectKind::Group | ObjectKind::Picture(_) => false,
         }
     }
+
+    /// A volume in its material does something: it fills a closed solid,
+    /// or it is a cloud plane's cloud.
+    pub fn uses_volume(&self) -> bool {
+        self.holds_volume() || matches!(self, ObjectKind::Shape(Shape::CloudPlane))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -297,6 +303,7 @@ impl Scene {
         self.next_id += 1;
         let name = match &kind {
             ObjectKind::Shape(Shape::Torus { .. }) => "Torus".to_string(),
+            ObjectKind::Shape(Shape::CloudPlane) => "Clouds".to_string(),
             ObjectKind::Shape(s) => format!("{s:?}"),
             ObjectKind::Light(l) => match l.shape {
                 LampShape::Point => "Light",

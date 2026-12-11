@@ -3,12 +3,13 @@
 //! sun's and moon's light scattered toward them (single scattering, an
 //! even phase function) and the sky's ambient light.
 
-use super::noise::fbm;
+use super::noise::{fbm, noise3};
 use super::sample::{self, rand2};
-use super::shapes::spans;
+use super::shapes::{local_point, spans};
 use super::{Ctx, Obj, Ray, Tracer};
-use crate::scene::Volume;
+use crate::geom::Geom;
 use crate::scene::material::Rgb;
+use crate::scene::{Shape, Volume};
 use glam::Vec3;
 
 /// A span with no exit (an open mesh) is marched to this far along the ray.
@@ -34,6 +35,49 @@ pub fn density_at(v: &Volume, p: Vec3) -> f32 {
     }
     let f = fbm(p * 2.0, 4) * 0.5 + 0.5;
     d * (1.0 + (f - 1.0) * patch)
+}
+
+/// A cloud plane's puffs are about this big, in world units.
+pub const CLOUD_PUFF: f32 = 8.0;
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How much cloud (0..1) there is at `p` (already divided by the puff
+/// size) at height `h` (0 at the layer's bottom, 1 at its top): stage 1's
+/// flat cloud cover, in 3D. `cover` is about the share of the sky
+/// clouded; puffs thin out toward the top and bottom, so they round off.
+pub fn cloud_shape(p: Vec3, cover: f32, h: f32) -> f32 {
+    if !(0.0..=1.0).contains(&h) {
+        return 0.0;
+    }
+    // As the flat layer: the density sits near 0.5, so this edge leaves
+    // about `cover` of it clouded; raised toward the faces.
+    let mid = 4.0 * h * (1.0 - h);
+    let edge = 0.5 + 0.3 * (0.5 - cover.clamp(0.0, 1.0)) + 0.15 * (1.0 - mid);
+    let (lo, hi) = (edge - 0.05, edge + 0.05);
+    // `0.5 + 0.5 × fbm(p, 5)`, octave by octave, stopping once what's left
+    // (each octave is within ±its amplitude) can't bring it off 0 or 1.
+    const NORM: f32 = 1.0 + 0.5 + 0.25 + 0.125 + 0.0625;
+    let (mut sum, mut amp, mut q) = (0.0f32, 1.0f32, p);
+    for k in 0..5 {
+        sum += amp * noise3(q);
+        amp *= 0.5;
+        q = q * 2.0 + Vec3::new(17.3, 31.7, 5.1);
+        if k < 4 {
+            // The amplitudes still to come, plus a little for rounding.
+            let rest = 2.0 * amp - 0.0625 + 1e-4;
+            if 0.5 + 0.5 * (sum + rest) / NORM < lo {
+                return 0.0;
+            }
+            if 0.5 + 0.5 * (sum - rest) / NORM > hi {
+                return 1.0;
+            }
+        }
+    }
+    smoothstep(lo, hi, 0.5 + 0.5 * sum / NORM)
 }
 
 /// Steps per span for the render's quality (by its light grid): 16 at
@@ -116,7 +160,12 @@ pub(super) fn optical_depth(ray: &Ray, t0: f32, t1: f32, density: &dyn Fn(Vec3) 
 impl Obj {
     /// Where `ray` is inside this volume object, clipped to `t_lo..t_hi`
     /// (an exitless span ends at [`CAP`]).
-    fn volume_spans(&self, ray: &Ray, t_lo: f32, t_hi: f32) -> impl Iterator<Item = (f32, f32)> {
+    pub(super) fn volume_spans(
+        &self,
+        ray: &Ray,
+        t_lo: f32,
+        t_hi: f32,
+    ) -> impl Iterator<Item = (f32, f32)> {
         spans(&self.p, &self.geom, ray)
             .into_iter()
             .filter_map(move |sp| {
@@ -126,9 +175,19 @@ impl Obj {
             })
     }
 
-    /// The object's volume density at a world point.
+    /// The object's volume density at a world point. A cloud plane's is
+    /// its cloud: [`cloud_shape`] with cover `1 − patchiness` (patchiness
+    /// 0 is overcast), times the density.
     fn density(&self, v: &Volume, x: Vec3) -> f32 {
-        density_at(v, self.p.inv.transform_point3(x))
+        let p = local_point(&self.p, &self.geom, x);
+        match self.geom {
+            Geom::Prim(Shape::CloudPlane) => {
+                let h = p.y / self.p.m.y_axis.y;
+                let cover = 1.0 - v.patchiness.clamp(0.0, 1.0);
+                v.density.max(0.0) * cloud_shape(p / CLOUD_PUFF, cover, h)
+            }
+            _ => density_at(v, p),
+        }
     }
 }
 
@@ -208,6 +267,37 @@ mod tests {
         assert!((full - 2.0 * (fbm(p * 2.0, 4) * 0.5 + 0.5)).abs() < 1e-6);
         let half = density_at(&v(0.5), p);
         assert!((half - (2.0 + full) / 2.0).abs() < 1e-5, "{half} {full}");
+    }
+
+    #[test]
+    fn cloud_shape_softer_at_faces() {
+        let mean = |h: f32, cover: f32| {
+            (0..400)
+                .map(|i| {
+                    let p = Vec3::new(0.37 * (i % 20) as f32, h, 0.41 * (i / 20) as f32);
+                    cloud_shape(p, cover, h)
+                })
+                .sum::<f32>()
+                / 400.0
+        };
+        assert_eq!(cloud_shape(Vec3::ZERO, 1.0, -0.01), 0.0);
+        assert_eq!(cloud_shape(Vec3::ZERO, 1.0, 1.01), 0.0);
+        for cover in [0.4, 1.0] {
+            let (mid, face) = (mean(0.5, cover), mean(0.02, cover));
+            assert!(mid > face + 0.1, "cover {cover}: {mid} vs {face}");
+        }
+        // More cover, more cloud.
+        assert!(mean(0.5, 0.8) > mean(0.5, 0.3) + 0.2);
+        // The early stop changes nothing: the plain formula, exactly.
+        for i in 0..20_000 {
+            let f = i as f32;
+            let p = Vec3::new((f * 0.137).sin() * 9.0, (f * 0.071).cos() * 3.0, f * 0.003);
+            let (cover, h) = ((f * 0.29).sin() * 0.5 + 0.5, (f * 0.013).fract());
+            let mid = 4.0 * h * (1.0 - h);
+            let edge = 0.5 + 0.3 * (0.5 - cover) + 0.15 * (1.0 - mid);
+            let plain = smoothstep(edge - 0.05, edge + 0.05, 0.5 + 0.5 * fbm(p, 5));
+            assert_eq!(cloud_shape(p, cover, h), plain, "{p} {cover} {h}");
+        }
     }
 
     #[test]

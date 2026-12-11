@@ -137,6 +137,8 @@ fn add_menu_order() {
             "Square",
             "Ground",
             "Water",
+            "Slab",
+            "Clouds",
             "Terrain",
             "Light",
             "Spot light",
@@ -2532,4 +2534,35 @@ fn volume_cell_only_for_closed_shapes() {
     assert!(shown && cells.len() == 3);
     let id = sphere(&e);
     assert!(show(&mut e, id, Tool::Select, MaterialFor::Object).0);
+}
+
+#[test]
+fn slab_and_clouds_pill_has_thickness_only() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Select));
+    for shape in [Shape::Slab, Shape::CloudPlane] {
+        let id = e.scene.as_mut().unwrap().add(
+            ObjectKind::Shape(shape),
+            Default::default(),
+            crate::scene::presets::preset("Water").unwrap(),
+        );
+        e.selected = Some(id);
+        let s = build(&e, WIN);
+        in_order(&s, &["Position", "Thickness", "Edit material"]);
+        assert!(has(&s, Target::Control(Control::SizeY)));
+        for c in [
+            Control::TurnX,
+            Control::SizeX,
+            Control::SizeZ,
+            Control::TorusMinor,
+        ] {
+            assert!(!has(&s, Target::Control(c)), "{shape:?} {c:?}");
+        }
+        // Ground keeps none.
+        let g = shape_id(&e, Shape::Ground);
+        e.selected = Some(g);
+        let s = build(&e, WIN);
+        assert!(!has(&s, Target::Control(Control::SizeY)));
+        assert!(!texts(&s).iter().any(|t| t.starts_with("Thickness")));
+    }
 }

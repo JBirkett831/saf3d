@@ -19,6 +19,7 @@ use crate::scene::{
 };
 use crate::terrain::{self, Heights};
 use crate::trace::Frame;
+use crate::trace::shapes::layer_thickness;
 use crate::trace::sky::SkyShade;
 use crate::view::{View, render_rect};
 
@@ -230,8 +231,7 @@ fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
         Shape::Pyramid => MeshKey::Pyramid,
         Shape::Disc => MeshKey::Disc,
         Shape::Square | Shape::Ground | Shape::Water => MeshKey::Square,
-        // Stub: slabs and cloud planes draw as nothing for now.
-        Shape::Slab | Shape::CloudPlane => return None,
+        Shape::Slab | Shape::CloudPlane => MeshKey::Cube,
     })
 }
 
@@ -528,13 +528,20 @@ impl Failed {
 }
 
 /// Body `o`'s model matrix from its `world` matrix: that; for an endless
-/// plane, its top at its world height, out to `reach` around the eye.
+/// plane, its top at its world height, out to `reach` around the eye; for
+/// a slab (top at its height) or cloud plane (bottom at its height), a
+/// box as thick as it is and as wide as a plane.
 pub(crate) fn model_of(o: &Object, world: Mat4, eye: Vec3, reach: f32) -> Mat4 {
-    if matches!(o.kind, ObjectKind::Shape(Shape::Ground | Shape::Water)) {
-        Mat4::from_translation(Vec3::new(eye.x, world.w_axis.y, eye.z))
-            * Mat4::from_scale(Vec3::new(reach, 1.0, reach))
-    } else {
-        world
+    let at = |y: f32, half: f32| {
+        Mat4::from_translation(Vec3::new(eye.x, y, eye.z))
+            * Mat4::from_scale(Vec3::new(reach, half, reach))
+    };
+    let (y, th) = (world.w_axis.y, layer_thickness(&world));
+    match o.kind {
+        ObjectKind::Shape(Shape::Ground | Shape::Water) => at(y, 1.0),
+        ObjectKind::Shape(Shape::Slab) => at(y - th / 2.0, th / 2.0),
+        ObjectKind::Shape(Shape::CloudPlane) => at(y + th / 2.0, th / 2.0),
+        _ => world,
     }
 }
 
@@ -708,7 +715,15 @@ impl Preview {
             if !lay.shown[i] {
                 continue;
             }
-            let plane = matches!(o.kind, ObjectKind::Shape(Shape::Ground | Shape::Water));
+            let plane = matches!(
+                o.kind,
+                ObjectKind::Shape(Shape::Ground | Shape::Water | Shape::Slab | Shape::CloudPlane)
+            );
+            let vol = volume_look(&o.kind, &o.material);
+            // A cloud plane is only its cloud (as traced).
+            if vol.is_none() && matches!(o.kind, ObjectKind::Shape(Shape::CloudPlane)) {
+                continue;
+            }
             let model = model_of(o, lay.world[i], eye, reach);
             // Lights, and logos, pictures and terrains whose asset is
             // missing, have none.
@@ -743,7 +758,7 @@ impl Preview {
                     ObjectKind::Shape(Shape::Disc | Shape::Square) | ObjectKind::Picture(_)
                 ),
                 selected: chosen.contains(&o.id),
-                vol: volume_look(&o.kind, &o.material),
+                vol,
                 // See-through planes go under everything else see-through.
                 dist: if plane {
                     f32::INFINITY
@@ -1421,7 +1436,7 @@ fn volume_look(kind: &ObjectKind, m: &Material) -> Option<(Rgb, f32)> {
     let v = match kind {
         // A terrain's own material isn't used: its Flats is, as traced.
         ObjectKind::Terrain(t) => t.look.flats.volume.as_ref()?,
-        k if k.holds_volume() => m.volume.as_ref()?,
+        k if k.uses_volume() => m.volume.as_ref()?,
         _ => return None,
     };
     Some((v.colour, 1.0 - (-v.density.max(0.0) * 0.5).exp()))
@@ -1698,6 +1713,69 @@ mod tests {
     use crate::geom::{Picture, PictureGeom};
     use crate::scene::TextSpec;
     use crate::terrain::Heights;
+
+    #[test]
+    fn slabs_and_clouds_draw_as_wide_boxes() {
+        use crate::scene::{Transform, Volume};
+        let k = |s| mesh_key(&ObjectKind::Shape(s));
+        assert_eq!(k(Shape::Slab), k(Shape::Cube));
+        assert_eq!(k(Shape::CloudPlane), k(Shape::Cube));
+        assert!(!mesh_for(&Shape::Slab).tri.is_empty());
+        let mut s = crate::scene::new_scene();
+        let at = Transform {
+            pos: Vec3::new(4.0, 3.0, -1.0),
+            turn: Vec3::new(0.0, 30.0, 0.0),
+            size: Vec3::new(5.0, 2.0, 5.0),
+        };
+        let slab = s.add(
+            ObjectKind::Shape(Shape::Slab),
+            at.clone(),
+            Material::default(),
+        );
+        let cloud = s.add(
+            ObjectKind::Shape(Shape::CloudPlane),
+            at,
+            Material::default(),
+        );
+        let lay = s.layout();
+        let eye = Vec3::new(10.0, 1.0, 20.0);
+        let box_of = |id| {
+            let i = lay.index(id).unwrap();
+            let m = model_of(&s.objects[i], lay.world[i], eye, 200.0);
+            (
+                m.transform_point3(Vec3::NEG_ONE),
+                m.transform_point3(Vec3::ONE),
+            )
+        };
+        let near = |a: Vec3, b: Vec3| (a - b).length() < 1e-3;
+        // Round the eye, plane-wide; a slab hangs below its height, a
+        // cloud plane stands on it; turn is ignored.
+        let (lo, hi) = box_of(slab);
+        assert!(near(lo, Vec3::new(-190.0, 1.0, -180.0)), "{lo}");
+        assert!(near(hi, Vec3::new(210.0, 3.0, 220.0)), "{hi}");
+        let (lo, hi) = box_of(cloud);
+        assert!(near(lo, Vec3::new(-190.0, 3.0, -180.0)), "{lo}");
+        assert!(near(hi, Vec3::new(210.0, 5.0, 220.0)), "{hi}");
+        // A cloud plane is see-through white; without its cloud, nothing.
+        let m = Material {
+            volume: Some(Volume {
+                density: 1.0,
+                colour: [1.0; 3],
+                patchiness: 0.6,
+            }),
+            ..Material::default()
+        };
+        let (c, a) = volume_look(&ObjectKind::Shape(Shape::CloudPlane), &m).unwrap();
+        assert_eq!(c, [1.0; 3]);
+        assert!((a - (1.0 - (-0.5f32).exp())).abs() < 1e-6);
+        let plain = Material::default();
+        assert_eq!(
+            volume_look(&ObjectKind::Shape(Shape::CloudPlane), &plain),
+            None
+        );
+        // A slab holds a volume like any closed shape.
+        assert!(volume_look(&ObjectKind::Shape(Shape::Slab), &m).is_some());
+    }
 
     #[test]
     fn every_selected_thing_and_whats_in_it_is_drawn_selected() {

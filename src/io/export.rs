@@ -91,7 +91,8 @@ fn items<'a>(scene: &'a Scene, lay: &Layout, only: Option<u64>) -> Vec<Item<'a>>
     for obj in chosen(scene, lay, only) {
         if matches!(
             obj.kind,
-            ObjectKind::Light(_) | ObjectKind::Shape(Shape::Ground | Shape::Water)
+            ObjectKind::Light(_)
+                | ObjectKind::Shape(Shape::Ground | Shape::Water | Shape::Slab | Shape::CloudPlane)
         ) {
             continue;
         }
@@ -591,6 +592,29 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&sphere) && !ids.contains(&pic));
+    }
+
+    #[test]
+    fn export_skips_slab_and_clouds() {
+        let (mut s, sphere, pic) = scene();
+        let all = items(&s, &s.layout(), None).len();
+        let layers: Vec<u64> = [Shape::Slab, Shape::CloudPlane]
+            .into_iter()
+            .map(|shape| {
+                s.add(
+                    ObjectKind::Shape(shape),
+                    Transform::default(),
+                    Material::default(),
+                )
+            })
+            .collect();
+        let ids: Vec<u64> = items(&s, &s.layout(), None)
+            .iter()
+            .map(|i| i.obj.id)
+            .collect();
+        assert_eq!(ids.len(), all, "{ids:?}");
+        assert!(ids.contains(&sphere) && ids.contains(&pic));
+        assert!(!layers.iter().any(|l| ids.contains(l)));
     }
 
     fn text(t: &str) -> ObjectKind {
