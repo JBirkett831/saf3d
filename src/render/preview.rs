@@ -1,0 +1,976 @@
+//! The 3D edit view under the UI: sky, meshes, ground grid, selection
+//! outline, light dots, gizmos, the camera's frame guide and the render
+//! overlay. Shading is a quick stand-in for the tracer's (same sky, sun,
+//! lamps and haze; mirror and glass faked), in linear light with sRGB out.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context as _, anyhow};
+use glam::{Mat3, Mat4, Vec3};
+use glow::HasContext;
+
+use crate::editor::gizmo::Handle;
+use crate::mesh::mesh_for;
+use crate::scene::{Material, ObjectKind, Pattern, Scene, Shape};
+use crate::trace::Frame;
+use crate::trace::sky::SkyShade;
+use crate::view::{View, render_frame_guide};
+
+/// Put in front of every shader source.
+const HEADER: &str = "#version 300 es\nprecision highp float;\n";
+
+const PREVIEW_VERT: &str = include_str!("shaders/preview.vert");
+const PREVIEW_FRAG: &str = include_str!("shaders/preview.frag");
+const SKY_FRAG: &str = include_str!("shaders/sky.frag");
+const LINE_FRAG: &str = include_str!("shaders/line.frag");
+
+/// Uniforms every program has (from preview.vert).
+const VERT_UNIFORMS: [&str; 7] = [
+    "mvp",
+    "model",
+    "normal_mat",
+    "cam",
+    "outline",
+    "flat_outline",
+    "centre",
+];
+/// From sky.frag's shared part.
+const SKY_SHARED: [&str; 6] = [
+    "sun_dir",
+    "sun_light",
+    "sky_top",
+    "sky_horizon",
+    "haze",
+    "haze_colour",
+];
+const SKY_ONLY: [&str; 4] = ["viewport", "cam_right", "cam_up", "cam_fwd"];
+const MESH_ONLY: [&str; 14] = [
+    "kind",
+    "albedo",
+    "gloss",
+    "shine",
+    "mirror",
+    "clear",
+    "metal",
+    "ambient",
+    "lamps",
+    "lamp_pos",
+    "lamp_colour",
+    "lamp_range",
+    "fade_r",
+    "grid_far",
+];
+const LINE_ONLY: [&str; 4] = ["colour", "textured", "rect", "tex"];
+
+/// Point lights the preview shades with (the rest are left out).
+const MAX_LAMPS: usize = 8;
+
+/// The chrome's three tones, sRGB.
+const INK: [f32; 3] = [17.0 / 255.0, 17.0 / 255.0, 17.0 / 255.0];
+const GREY: [f32; 3] = [85.0 / 255.0, 85.0 / 255.0, 85.0 / 255.0];
+const PAPER: [f32; 3] = [246.0 / 255.0, 246.0 / 255.0, 244.0 / 255.0];
+
+/// Outline of the selection, logical px.
+const OUTLINE_PX: f32 = 2.5;
+/// Gizmo line width, and when hovered, logical px; the halo adds this.
+const GIZMO_W: f32 = 2.0;
+const GIZMO_HOVER_W: f32 = 3.5;
+const HALO: f32 = 2.0;
+/// Light dot radius, logical px.
+const DOT_R: f32 = 5.0;
+
+/// (name, vertex source, fragment source, uniforms looked up) per program.
+fn sources() -> [(&'static str, String, String, Vec<&'static str>); 3] {
+    let vert = format!("{HEADER}{PREVIEW_VERT}");
+    let with = |extra: &[&'static str], shared: bool| {
+        let mut u = VERT_UNIFORMS.to_vec();
+        if shared {
+            u.extend(SKY_SHARED);
+        }
+        u.extend(extra);
+        u
+    };
+    [
+        (
+            "sky",
+            vert.clone(),
+            format!("{HEADER}#define SKY_MAIN\n{SKY_FRAG}"),
+            with(&SKY_ONLY, true),
+        ),
+        (
+            "mesh",
+            vert.clone(),
+            format!("{HEADER}{SKY_FRAG}{PREVIEW_FRAG}"),
+            with(&MESH_ONLY, true),
+        ),
+        (
+            "line",
+            vert,
+            format!("{HEADER}{LINE_FRAG}"),
+            with(&LINE_ONLY, false),
+        ),
+    ]
+}
+
+/// Which uploaded mesh a shape draws with: one per variant, the torus one
+/// per thickness (to 0.001), and one flat square for Square, Ground and Water.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MeshKey {
+    Sphere,
+    Cube,
+    Cylinder,
+    Cone,
+    Torus(i32),
+    Pyramid,
+    Disc,
+    Square,
+}
+
+fn mesh_key(s: &Shape) -> MeshKey {
+    match s {
+        Shape::Sphere => MeshKey::Sphere,
+        Shape::Cube => MeshKey::Cube,
+        Shape::Cylinder => MeshKey::Cylinder,
+        Shape::Cone => MeshKey::Cone,
+        Shape::Torus { minor } => MeshKey::Torus((minor * 1000.0).round() as i32),
+        Shape::Pyramid => MeshKey::Pyramid,
+        Shape::Disc => MeshKey::Disc,
+        Shape::Square | Shape::Ground | Shape::Water => MeshKey::Square,
+    }
+}
+
+/// The colour the preview paints a material: the colour, or with a
+/// pattern the two colours' mean (a pattern's average mix is 0.5).
+fn albedo(m: &Material) -> [f32; 3] {
+    if m.pattern == Pattern::None {
+        m.colour
+    } else {
+        std::array::from_fn(|i| (m.colour[i] + m.colour2[i]) * 0.5)
+    }
+}
+
+/// Lines `pts` as triangles `w` px wide, each segment capped square so
+/// joins have no gaps.
+fn thick_line(pts: &[(f32, f32)], w: f32, out: &mut Vec<[f32; 3]>) {
+    let hw = w / 2.0;
+    for s in pts.windows(2) {
+        let (a, b) = (s[0], s[1]);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = dx.hypot(dy);
+        if len < 1e-4 {
+            continue;
+        }
+        let (ux, uy) = (dx / len * hw, dy / len * hw);
+        let (nx, ny) = (-uy, ux);
+        let p = |x: f32, y: f32| [x, y, 0.0];
+        let a0 = p(a.0 - ux + nx, a.1 - uy + ny);
+        let a1 = p(a.0 - ux - nx, a.1 - uy - ny);
+        let b0 = p(b.0 + ux + nx, b.1 + uy + ny);
+        let b1 = p(b.0 + ux - nx, b.1 + uy - ny);
+        out.extend([a0, a1, b0, b0, a1, b1]);
+    }
+}
+
+fn disc(c: (f32, f32), r: f32, out: &mut Vec<[f32; 3]>) {
+    const N: usize = 20;
+    for i in 0..N {
+        let a0 = i as f32 / N as f32 * std::f32::consts::TAU;
+        let a1 = (i + 1) as f32 / N as f32 * std::f32::consts::TAU;
+        out.extend([
+            [c.0, c.1, 0.0],
+            [c.0 + r * a0.cos(), c.1 + r * a0.sin(), 0.0],
+            [c.0 + r * a1.cos(), c.1 + r * a1.sin(), 0.0],
+        ]);
+    }
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32, out: &mut Vec<[f32; 3]>) {
+    let (x1, y1) = (x + w, y + h);
+    out.extend([
+        [x, y, 0.0],
+        [x1, y, 0.0],
+        [x, y1, 0.0],
+        [x, y1, 0.0],
+        [x1, y, 0.0],
+        [x1, y1, 0.0],
+    ]);
+}
+
+/// A gizmo handle's tone: x ink, y grey, z paper; the middle ones ink.
+fn handle_tone(h: Handle) -> [f32; 3] {
+    match h {
+        Handle::Axis(i) | Handle::Ring(i) | Handle::SizeBox(i) => [INK, GREY, PAPER][i.min(2)],
+        Handle::Body | Handle::SizeAll => INK,
+    }
+}
+
+/// A content key for a render frame, so it is uploaded only when it changes.
+fn frame_key(f: &Frame) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (u64::from(f.w) << 32 | u64::from(f.h));
+    for c in f.rgba.as_chunks::<8>().0 {
+        h = (h ^ u64::from_ne_bytes(*c)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^ u64::from(f.pass) << 1 ^ u64::from(f.done)
+}
+
+struct Prog {
+    program: glow::Program,
+    names: Vec<&'static str>,
+    loc: HashMap<&'static str, glow::UniformLocation>,
+}
+
+impl Prog {
+    fn build(
+        gl: &glow::Context,
+        name: &str,
+        vert: &str,
+        frag: &str,
+        names: Vec<&'static str>,
+    ) -> anyhow::Result<Prog> {
+        // SAFETY: the context is current on this thread; every object made
+        // here is used only with it.
+        unsafe {
+            let program = gl.create_program().map_err(|e| anyhow!(e))?;
+            let mut shaders = Vec::new();
+            for (kind, src) in [(glow::VERTEX_SHADER, vert), (glow::FRAGMENT_SHADER, frag)] {
+                let s = gl.create_shader(kind).map_err(|e| anyhow!(e))?;
+                gl.shader_source(s, src);
+                gl.compile_shader(s);
+                if !gl.get_shader_compile_status(s) {
+                    return Err(anyhow!("{name} shader: {}", gl.get_shader_info_log(s)));
+                }
+                gl.attach_shader(program, s);
+                shaders.push(s);
+            }
+            gl.bind_attrib_location(program, 0, "pos");
+            gl.bind_attrib_location(program, 1, "nrm");
+            gl.link_program(program);
+            if !gl.get_program_link_status(program) {
+                return Err(anyhow!("{name} link: {}", gl.get_program_info_log(program)));
+            }
+            for s in shaders {
+                gl.detach_shader(program, s);
+                gl.delete_shader(s);
+            }
+            // Uniforms the compiler dropped as unused have no location.
+            let loc = names
+                .iter()
+                .filter_map(|n| Some((*n, gl.get_uniform_location(program, n)?)))
+                .collect();
+            Ok(Prog {
+                program,
+                names,
+                loc,
+            })
+        }
+    }
+
+    fn u(&self, n: &'static str) -> Option<&glow::UniformLocation> {
+        debug_assert!(self.names.contains(&n), "uniform {n} not in the list");
+        self.loc.get(n)
+    }
+
+    fn mat4(&self, gl: &glow::Context, n: &'static str, m: &Mat4) {
+        // SAFETY: context current; the location belongs to this program,
+        // which is in use.
+        unsafe { gl.uniform_matrix_4_f32_slice(self.u(n), false, &m.to_cols_array()) }
+    }
+
+    fn mat3(&self, gl: &glow::Context, n: &'static str, m: &Mat3) {
+        // SAFETY: as `mat4`.
+        unsafe { gl.uniform_matrix_3_f32_slice(self.u(n), false, &m.to_cols_array()) }
+    }
+
+    fn vec3(&self, gl: &glow::Context, n: &'static str, v: impl Into<Vec3>) {
+        let v = v.into();
+        // SAFETY: as `mat4`.
+        unsafe { gl.uniform_3_f32(self.u(n), v.x, v.y, v.z) }
+    }
+
+    fn f32(&self, gl: &glow::Context, n: &'static str, v: f32) {
+        // SAFETY: as `mat4`.
+        unsafe { gl.uniform_1_f32(self.u(n), v) }
+    }
+
+    fn i32(&self, gl: &glow::Context, n: &'static str, v: i32) {
+        // SAFETY: as `mat4`.
+        unsafe { gl.uniform_1_i32(self.u(n), v) }
+    }
+
+    fn vec4(&self, gl: &glow::Context, n: &'static str, v: [f32; 4]) {
+        // SAFETY: as `mat4`.
+        unsafe { gl.uniform_4_f32(self.u(n), v[0], v[1], v[2], v[3]) }
+    }
+
+    fn use_it(&self, gl: &glow::Context) {
+        // SAFETY: context current; the program belongs to it.
+        unsafe { gl.use_program(Some(self.program)) }
+    }
+}
+
+struct GpuMesh {
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    ebo: glow::Buffer,
+    count: i32,
+}
+
+/// The render frame on the GPU, with its content key and size.
+struct FrameTex {
+    key: u64,
+    tex: glow::Texture,
+    w: u32,
+    h: u32,
+}
+
+pub struct Preview {
+    sky: Prog,
+    mesh: Prog,
+    line: Prog,
+    meshes: HashMap<MeshKey, GpuMesh>,
+    /// Screen-space marks, rebuilt each draw: positions only.
+    flat_vao: glow::VertexArray,
+    flat_vbo: glow::Buffer,
+    frame: Option<FrameTex>,
+}
+
+/// One shape to draw this frame.
+struct Item<'a> {
+    key: MeshKey,
+    model: Mat4,
+    m: &'a Material,
+    plane: bool,
+    flat: bool,
+    selected: bool,
+    /// Distance from the eye, for sorting see-through ones.
+    dist: f32,
+}
+
+impl Preview {
+    pub fn new(gl: &glow::Context) -> anyhow::Result<Preview> {
+        let [sky, mesh, line] = sources();
+        let sky = Prog::build(gl, sky.0, &sky.1, &sky.2, sky.3)?;
+        let mesh = Prog::build(gl, mesh.0, &mesh.1, &mesh.2, mesh.3)?;
+        let line = Prog::build(gl, line.0, &line.1, &line.2, line.3)?;
+        // SAFETY: context current; objects made here are used only with it.
+        let (flat_vao, flat_vbo) = unsafe {
+            let vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
+            gl.bind_vertex_array(Some(vao));
+            let vbo = gl.create_buffer().map_err(|e| anyhow!(e))?;
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 12, 0);
+            gl.bind_vertex_array(None);
+            (vao, vbo)
+        };
+        // Constant uniforms: the sky and lines draw in screen space.
+        for p in [&sky, &line] {
+            p.use_it(gl);
+            p.mat4(gl, "model", &Mat4::IDENTITY);
+            p.mat3(gl, "normal_mat", &Mat3::IDENTITY);
+            p.f32(gl, "outline", 0.0);
+        }
+        // (Uniforms go to the program in use.)
+        line.i32(gl, "tex", 0);
+        sky.use_it(gl);
+        sky.mat4(gl, "mvp", &Mat4::IDENTITY);
+        Ok(Preview {
+            sky,
+            mesh,
+            line,
+            meshes: HashMap::new(),
+            flat_vao,
+            flat_vbo,
+            frame: None,
+        })
+    }
+
+    /// Draw the 3D view over the whole `win` (logical px, `phys` physical).
+    /// `gizmo` comes from `gizmo::handles`; `hovered` is drawn thicker.
+    /// `guide` is the render frame guide while looking through the camera.
+    /// With `render`, the finished (or in-progress) render shows instead.
+    /// Leaves depth testing and culling off for the UI pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        gl: &glow::Context,
+        scene: &Scene,
+        selected: Option<u64>,
+        view: &View,
+        win: (f32, f32),
+        phys: (u32, u32),
+        gizmo: &[(Handle, Vec<(f32, f32)>)],
+        hovered: Option<Handle>,
+        guide: Option<(f32, f32, f32, f32)>,
+        render: Option<&Frame>,
+    ) {
+        let win = (win.0.max(1.0), win.1.max(1.0));
+        // SAFETY: context current.
+        unsafe {
+            gl.viewport(0, 0, phys.0 as i32, phys.1 as i32);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        let ortho = Mat4::orthographic_rh_gl(0.0, win.0, win.1, 0.0, -1.0, 1.0);
+        if let Some(f) = render {
+            self.line.use_it(gl);
+            self.line.mat4(gl, "mvp", &ortho);
+            self.line.i32(gl, "textured", 0);
+            let mut v = Vec::new();
+            rect(0.0, 0.0, win.0, win.1, &mut v);
+            self.marks(gl, &v, PAPER, 1.0);
+            self.render_frame(gl, f, win);
+            return;
+        }
+
+        let shade = SkyShade::new(&scene.sky);
+        let cam = view.to_camera();
+        let eye = cam.pos;
+        let (right, up, fwd) = cam.ray_basis(win.0 / win.1);
+        let vp = view.view_proj(win);
+
+        // Sky.
+        self.sky.use_it(gl);
+        Self::sky_uniforms(gl, &self.sky, scene, &shade, eye);
+        // SAFETY: context current; location from the sky program, in use.
+        unsafe {
+            gl.uniform_2_f32(
+                self.sky.u("viewport"),
+                phys.0.max(1) as f32,
+                phys.1.max(1) as f32,
+            )
+        };
+        self.sky.vec3(gl, "cam_right", right);
+        self.sky.vec3(gl, "cam_up", up);
+        self.sky.vec3(gl, "cam_fwd", fwd);
+        let mut v = Vec::new();
+        rect(-1.0, -1.0, 2.0, 2.0, &mut v);
+        self.flat_draw(gl, &v);
+
+        // Meshes.
+        let mut used = HashSet::new();
+        let mut items = Vec::new();
+        let reach = (view.dist * 50.0).max(200.0);
+        for o in scene.objects.iter().filter(|o| o.visible) {
+            let ObjectKind::Shape(s) = &o.kind else {
+                continue;
+            };
+            let plane = matches!(s, Shape::Ground | Shape::Water);
+            let model = if plane {
+                // The world half-space's top, out to `reach` around the eye.
+                Mat4::from_translation(Vec3::new(eye.x, o.at.pos.y, eye.z))
+                    * Mat4::from_scale(Vec3::new(reach, 1.0, reach))
+            } else {
+                o.at.matrix()
+            };
+            let Some(key) = self.ensure(gl, s) else {
+                continue;
+            };
+            used.insert(key);
+            items.push(Item {
+                key,
+                model,
+                m: &o.material,
+                plane,
+                flat: matches!(s, Shape::Disc | Shape::Square),
+                selected: selected == Some(o.id),
+                // See-through planes go under everything else see-through.
+                dist: if plane {
+                    f32::INFINITY
+                } else {
+                    (o.at.pos - eye).length()
+                },
+            });
+        }
+        // Torus meshes for thicknesses no longer in the scene go.
+        self.meshes.retain(|k, m| {
+            let keep = !matches!(k, MeshKey::Torus(_)) || used.contains(k);
+            if !keep {
+                // SAFETY: the objects belong to this context.
+                unsafe {
+                    gl.delete_vertex_array(m.vao);
+                    gl.delete_buffer(m.vbo);
+                    gl.delete_buffer(m.ebo);
+                }
+            }
+            keep
+        });
+
+        let (mut glassy, solid): (Vec<_>, Vec<_>) =
+            items.into_iter().partition(|i| see_through(i.m));
+        glassy.sort_by(|a, b| b.dist.total_cmp(&a.dist));
+
+        self.mesh.use_it(gl);
+        Self::sky_uniforms(gl, &self.mesh, scene, &shade, eye);
+        self.mesh.mat4(gl, "mvp", &vp);
+        self.mesh.vec3(gl, "ambient", shade.ambient());
+        self.lamps(gl, scene);
+        // World units per logical px at unit depth.
+        let per_px = 2.0 * (view.fov.to_radians() / 2.0).tan() / win.1;
+        // SAFETY: context current.
+        unsafe {
+            gl.clear_depth_f32(1.0);
+            gl.depth_mask(true);
+            gl.clear(glow::DEPTH_BUFFER_BIT);
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LESS);
+            gl.disable(glow::BLEND);
+        }
+        for it in &solid {
+            self.shape(gl, it, reach, per_px);
+        }
+
+        // Grid at y = 0, over the ground (pulled toward the eye a little).
+        let grid_far = (view.dist * 6.0).clamp(30.0, 2000.0);
+        // SAFETY: context current.
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.depth_mask(false);
+            gl.disable(glow::CULL_FACE);
+            gl.enable(glow::POLYGON_OFFSET_FILL);
+            gl.polygon_offset(-1.0, -4.0);
+        }
+        if let Some(sq) = self
+            .ensure(gl, &Shape::Square)
+            .and_then(|k| self.meshes.get(&k))
+        {
+            let model = Mat4::from_translation(Vec3::new(eye.x, 0.0, eye.z))
+                * Mat4::from_scale(Vec3::new(grid_far, 1.0, grid_far));
+            self.mesh.i32(gl, "kind", 2);
+            self.mesh.f32(gl, "grid_far", grid_far);
+            self.mesh.mat4(gl, "model", &model);
+            self.mesh.mat3(gl, "normal_mat", &Mat3::IDENTITY);
+            self.mesh.f32(gl, "outline", 0.0);
+            draw_mesh(gl, sq);
+        }
+        // SAFETY: context current.
+        unsafe { gl.disable(glow::POLYGON_OFFSET_FILL) };
+
+        // See-through shapes, far to near, over everything solid.
+        for it in &glassy {
+            if it.selected {
+                // SAFETY: context current.
+                unsafe { gl.depth_mask(true) };
+                self.outline(gl, it, per_px);
+                // SAFETY: context current.
+                unsafe { gl.depth_mask(false) };
+            }
+            self.body(gl, it, reach);
+        }
+        // SAFETY: context current.
+        unsafe {
+            gl.depth_mask(true);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+
+        // Screen-space marks.
+        self.line.use_it(gl);
+        self.line.mat4(gl, "mvp", &ortho);
+        self.line.i32(gl, "textured", 0);
+        for o in scene.objects.iter().filter(|o| o.visible) {
+            let ObjectKind::Light(l) = &o.kind else {
+                continue;
+            };
+            let Some(c) = view.to_screen(o.at.pos, win) else {
+                continue;
+            };
+            let ring = if selected == Some(o.id) { 3.5 } else { 2.0 };
+            let mut v = Vec::new();
+            disc(c, DOT_R + ring, &mut v);
+            self.marks(gl, &v, INK, 1.0);
+            v.clear();
+            disc(c, DOT_R, &mut v);
+            let lin = Vec3::from(l.colour);
+            let max = lin.max_element().max(1e-6);
+            // The light's hue at full brightness, sRGB.
+            let s = (lin / max).to_array().map(|c| c.powf(1.0 / 2.2));
+            self.marks(gl, &v, s, 1.0);
+        }
+        if let Some((x, y, w, h)) = guide {
+            // Darken what the camera won't see; a paper line round its frame.
+            let mut v = Vec::new();
+            rect(0.0, 0.0, win.0, y, &mut v);
+            rect(0.0, y + h, win.0, win.1 - y - h, &mut v);
+            rect(0.0, y, x, h, &mut v);
+            rect(x + w, y, win.0 - x - w, h, &mut v);
+            self.marks(gl, &v, INK, 0.35);
+            let border = [(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)];
+            v.clear();
+            thick_line(&border, 3.0, &mut v);
+            self.marks(gl, &v, INK, 0.6);
+            v.clear();
+            thick_line(&border, 1.0, &mut v);
+            self.marks(gl, &v, PAPER, 1.0);
+        }
+        for (h, pts) in gizmo {
+            let w = if hovered == Some(*h) {
+                GIZMO_HOVER_W
+            } else {
+                GIZMO_W
+            };
+            let tone = handle_tone(*h);
+            let halo = if tone == PAPER { INK } else { PAPER };
+            let mut v = Vec::new();
+            thick_line(pts, w + HALO, &mut v);
+            self.marks(gl, &v, halo, 0.8);
+            v.clear();
+            thick_line(pts, w, &mut v);
+            self.marks(gl, &v, tone, 1.0);
+        }
+        // SAFETY: context current.
+        unsafe {
+            gl.front_face(glow::CCW);
+            gl.bind_vertex_array(None);
+        }
+    }
+
+    /// Upload `s`'s mesh if it isn't yet; its key, or `None` if that failed.
+    fn ensure(&mut self, gl: &glow::Context, s: &Shape) -> Option<MeshKey> {
+        let key = mesh_key(s);
+        if let std::collections::hash_map::Entry::Vacant(e) = self.meshes.entry(key) {
+            match upload(gl, &mesh_for(s)) {
+                Ok(m) => {
+                    e.insert(m);
+                }
+                Err(err) => {
+                    eprintln!("saf3d: preview mesh: {err:#}");
+                    return None;
+                }
+            }
+        }
+        Some(key)
+    }
+
+    fn sky_uniforms(gl: &glow::Context, p: &Prog, scene: &Scene, sh: &SkyShade, eye: Vec3) {
+        let s = &scene.sky;
+        p.vec3(gl, "sun_dir", sh.sun_dir());
+        p.vec3(gl, "sun_light", sh.sun_light());
+        p.vec3(gl, "sky_top", s.top);
+        p.vec3(gl, "sky_horizon", s.horizon);
+        p.f32(gl, "haze", s.haze);
+        p.vec3(gl, "haze_colour", s.haze_colour);
+        p.vec3(gl, "cam", eye);
+    }
+
+    fn lamps(&self, gl: &glow::Context, scene: &Scene) {
+        let (mut pos, mut col, mut range) = (Vec::new(), Vec::new(), Vec::new());
+        for o in scene.objects.iter().filter(|o| o.visible) {
+            if let ObjectKind::Light(l) = &o.kind
+                && range.len() < MAX_LAMPS
+            {
+                pos.extend(o.at.pos.to_array());
+                col.extend(l.colour.map(|c| c * l.strength));
+                range.push(l.range.max(1e-3));
+            }
+        }
+        let p = &self.mesh;
+        p.i32(gl, "lamps", range.len() as i32);
+        if !range.is_empty() {
+            // SAFETY: context current; the mesh program is in use and the
+            // arrays hold at most MAX_LAMPS entries, its array size.
+            unsafe {
+                gl.uniform_3_f32_slice(p.u("lamp_pos"), &pos);
+                gl.uniform_3_f32_slice(p.u("lamp_colour"), &col);
+                gl.uniform_1_f32_slice(p.u("lamp_range"), &range);
+            }
+        }
+    }
+
+    /// A solid shape: its outline first when selected, then the body.
+    fn shape(&self, gl: &glow::Context, it: &Item, reach: f32, per_px: f32) {
+        if it.selected {
+            self.outline(gl, it, per_px);
+        }
+        self.body(gl, it, reach);
+    }
+
+    /// Faces wind the other way under a mirroring (negative) size.
+    fn front_face(gl: &glow::Context, model: &Mat4) {
+        let mirrored = model.determinant() < 0.0;
+        // SAFETY: context current.
+        unsafe { gl.front_face(if mirrored { glow::CW } else { glow::CCW }) }
+    }
+
+    fn body(&self, gl: &glow::Context, it: &Item, reach: f32) {
+        let Some(gm) = self.meshes.get(&it.key) else {
+            return;
+        };
+        let p = &self.mesh;
+        let m = it.m;
+        p.i32(gl, "kind", 0);
+        p.f32(gl, "outline", 0.0);
+        p.mat4(gl, "model", &it.model);
+        p.mat3(
+            gl,
+            "normal_mat",
+            &Mat3::from_mat4(it.model).inverse().transpose(),
+        );
+        p.vec3(gl, "albedo", albedo(m));
+        p.f32(gl, "gloss", m.gloss.clamp(0.0, 1.0));
+        p.f32(gl, "shine", m.shine);
+        p.f32(gl, "mirror", m.mirror.clamp(0.0, 1.0));
+        p.f32(gl, "clear", m.clear.clamp(0.0, 1.0));
+        p.f32(gl, "metal", if m.metal { 1.0 } else { 0.0 });
+        p.f32(gl, "fade_r", if it.plane { reach } else { 0.0 });
+        Self::front_face(gl, &it.model);
+        // SAFETY: context current.
+        unsafe {
+            if it.flat || it.plane {
+                gl.disable(glow::CULL_FACE);
+            } else {
+                gl.enable(glow::CULL_FACE);
+                gl.cull_face(glow::BACK);
+            }
+        }
+        draw_mesh(gl, gm);
+    }
+
+    /// The selection's dark outline: the shape grown a few pixels, back
+    /// faces only (flat shapes: grown in their plane, just behind).
+    fn outline(&self, gl: &glow::Context, it: &Item, per_px: f32) {
+        if it.plane {
+            return;
+        }
+        let Some(gm) = self.meshes.get(&it.key) else {
+            return;
+        };
+        let p = &self.mesh;
+        p.i32(gl, "kind", 1);
+        p.f32(gl, "outline", OUTLINE_PX * per_px);
+        p.f32(gl, "flat_outline", if it.flat { 1.0 } else { 0.0 });
+        p.vec3(gl, "centre", it.model.w_axis.truncate());
+        p.mat4(gl, "model", &it.model);
+        p.mat3(
+            gl,
+            "normal_mat",
+            &Mat3::from_mat4(it.model).inverse().transpose(),
+        );
+        Self::front_face(gl, &it.model);
+        // SAFETY: context current.
+        unsafe {
+            gl.disable(glow::BLEND);
+            if it.flat {
+                gl.disable(glow::CULL_FACE);
+            } else {
+                gl.enable(glow::CULL_FACE);
+                gl.cull_face(glow::FRONT);
+            }
+        }
+        draw_mesh(gl, gm);
+        p.f32(gl, "outline", 0.0);
+        // SAFETY: context current. See-through shapes draw blended.
+        unsafe {
+            if see_through(it.m) {
+                gl.enable(glow::BLEND);
+            }
+        }
+    }
+
+    /// Flat marks in one colour (line program in use, `mvp` set).
+    fn marks(&self, gl: &glow::Context, v: &[[f32; 3]], c: [f32; 3], a: f32) {
+        self.line.vec4(gl, "colour", [c[0], c[1], c[2], a]);
+        self.flat_draw(gl, v);
+    }
+
+    fn flat_draw(&self, gl: &glow::Context, v: &[[f32; 3]]) {
+        if v.is_empty() {
+            return;
+        }
+        let bytes: Vec<u8> = v.iter().flatten().flat_map(|f| f.to_ne_bytes()).collect();
+        // SAFETY: context current; the VAO and buffer belong to it, and the
+        // buffer holds exactly `v.len()` positions.
+        unsafe {
+            gl.bind_vertex_array(Some(self.flat_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.flat_vbo));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
+            gl.draw_arrays(glow::TRIANGLES, 0, v.len() as i32);
+        }
+    }
+
+    /// The render, fitted in the oval's open middle (line program in use).
+    fn render_frame(&mut self, gl: &glow::Context, f: &Frame, win: (f32, f32)) {
+        if f.w == 0 || f.h == 0 || f.rgba.len() != (f.w * f.h * 4) as usize {
+            return;
+        }
+        let key = frame_key(f);
+        // SAFETY: context current; the texture belongs to it and the pixel
+        // slice is w*h*4 bytes (checked above).
+        unsafe {
+            let fresh = match &self.frame {
+                Some(t) if t.key == key => None,
+                Some(t) if t.w == f.w && t.h == f.h => Some((t.tex, false)),
+                _ => {
+                    if let Some(t) = self.frame.take() {
+                        gl.delete_texture(t.tex);
+                    }
+                    match gl.create_texture() {
+                        Ok(tex) => Some((tex, true)),
+                        Err(e) => {
+                            eprintln!("saf3d: render texture: {e}");
+                            return;
+                        }
+                    }
+                }
+            };
+            if let Some((tex, new)) = fresh {
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                if new {
+                    for (k, v) in [
+                        (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                        (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                    ] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+                    }
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA8 as i32,
+                        f.w as i32,
+                        f.h as i32,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&f.rgba)),
+                    );
+                } else {
+                    gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        f.w as i32,
+                        f.h as i32,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&f.rgba)),
+                    );
+                }
+                self.frame = Some(FrameTex {
+                    key,
+                    tex,
+                    w: f.w,
+                    h: f.h,
+                });
+            }
+        }
+        let Some(t) = &self.frame else { return };
+        let (x, y, w, h) = render_frame_guide(win, f.w as f32 / f.h as f32);
+        let mut v = Vec::new();
+        rect(x - 1.0, y - 1.0, w + 2.0, h + 2.0, &mut v);
+        self.marks(gl, &v, GREY, 1.0);
+        v.clear();
+        rect(x, y, w, h, &mut v);
+        // SAFETY: context current; the texture belongs to it.
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
+        }
+        self.line.i32(gl, "textured", 1);
+        self.line.vec4(gl, "rect", [x, y, w, h]);
+        self.line.vec4(gl, "colour", [1.0; 4]);
+        self.flat_draw(gl, &v);
+        self.line.i32(gl, "textured", 0);
+        // SAFETY: context current.
+        unsafe { gl.bind_vertex_array(None) };
+    }
+}
+
+/// Drawn blended, after the solid shapes.
+fn see_through(m: &Material) -> bool {
+    m.clear > 0.0 && m.mirror < 1.0
+}
+
+fn upload(gl: &glow::Context, m: &crate::mesh::Mesh) -> anyhow::Result<GpuMesh> {
+    let verts: Vec<u8> = m
+        .pos
+        .iter()
+        .zip(&m.normal)
+        .flat_map(|(p, n)| [p.x, p.y, p.z, n.x, n.y, n.z])
+        .flat_map(f32::to_ne_bytes)
+        .collect();
+    let idx: Vec<u8> = m
+        .tri
+        .iter()
+        .flatten()
+        .flat_map(|i| i.to_ne_bytes())
+        .collect();
+    // SAFETY: context current; objects made here are used only with it.
+    unsafe {
+        let vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
+        gl.bind_vertex_array(Some(vao));
+        let vbo = gl.create_buffer().map_err(|e| anyhow!(e))?;
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &verts, glow::STATIC_DRAW);
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
+        let ebo = gl.create_buffer().map_err(|e| anyhow!(e))?;
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &idx, glow::STATIC_DRAW);
+        gl.bind_vertex_array(None);
+        Ok::<_, anyhow::Error>(GpuMesh {
+            vao,
+            vbo,
+            ebo,
+            count: (m.tri.len() * 3) as i32,
+        })
+    }
+    .context("uploading a preview mesh")
+}
+
+fn draw_mesh(gl: &glow::Context, m: &GpuMesh) {
+    // SAFETY: context current; the VAO holds the mesh's buffers and
+    // `count` indices.
+    unsafe {
+        gl.bind_vertex_array(Some(m.vao));
+        gl.draw_elements(glow::TRIANGLES, m.count, glow::UNSIGNED_INT, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_shaders_compile_source_has_main() {
+        for (name, vert, frag, uniforms) in sources() {
+            for src in [&vert, &frag] {
+                assert!(src.starts_with("#version 300 es\n"), "{name}: version");
+                assert!(src.contains("void main"), "{name}: no main");
+            }
+            for u in uniforms {
+                let declared = [&vert, &frag].iter().any(|s| {
+                    s.lines().any(|l| {
+                        let l = l.trim_start();
+                        l.starts_with("uniform ")
+                            && l.split(|c: char| !c.is_alphanumeric() && c != '_')
+                                .any(|w| w == u)
+                    })
+                });
+                assert!(declared, "{name}: uniform {u} not declared");
+            }
+        }
+        // The sky's own main is only built into the sky pass.
+        assert!(SKY_FRAG.contains("#ifdef SKY_MAIN"));
+    }
+
+    #[test]
+    fn meshes_keyed_per_variant_and_torus_thickness() {
+        assert_eq!(mesh_key(&Shape::Ground), mesh_key(&Shape::Square));
+        assert_eq!(mesh_key(&Shape::Water), mesh_key(&Shape::Square));
+        assert_ne!(mesh_key(&Shape::Sphere), mesh_key(&Shape::Cube));
+        let t = |minor| mesh_key(&Shape::Torus { minor });
+        assert_eq!(t(0.25), t(0.2501));
+        assert_ne!(t(0.25), t(0.3));
+    }
+}

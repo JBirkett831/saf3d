@@ -28,7 +28,10 @@ impl Gpu {
         el: &ActiveEventLoop,
         attrs: winit::window::WindowAttributes,
     ) -> anyhow::Result<(Gpu, glow::Context)> {
-        let template = ConfigTemplateBuilder::new().with_alpha_size(8);
+        // The 3D preview needs a depth buffer.
+        let template = ConfigTemplateBuilder::new()
+            .with_alpha_size(8)
+            .with_depth_size(24);
         let (window, config) = DisplayBuilder::new()
             .with_window_attributes(Some(attrs))
             .build(el, template, |configs| {

@@ -6,6 +6,7 @@
 
 pub mod gpu;
 pub mod icons;
+pub mod preview;
 pub mod text;
 
 use std::collections::HashMap;
