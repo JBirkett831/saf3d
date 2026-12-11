@@ -7,5 +7,5 @@ fn main_version() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "saf3d 0.4.0\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "saf3d 0.5.0\n");
 }

@@ -14,10 +14,10 @@ fn json_round_trip() {
 #[test]
 fn newer_version_refused() {
     let mut s = new_scene();
-    s.version = 5;
+    s.version = 6;
     assert!(matches!(
         Scene::from_json(&s.to_json()),
-        Err(SceneError::NewerVersion(5))
+        Err(SceneError::NewerVersion(6))
     ));
 }
 
@@ -176,31 +176,31 @@ fn presets_all_named_in_order() {
 }
 
 #[test]
-fn v1_scene_loads_and_is_written_back_as_v4() {
+fn v1_scene_loads_and_is_written_back_as_v5() {
     let s = Scene::from_json(include_str!("../../tests/data/v1.json")).unwrap();
-    assert_eq!(s.version, 4);
+    assert_eq!(s.version, 5);
     assert_eq!(s.objects.len(), 2);
-    assert!(s.to_json().contains("\"version\": 4"));
+    assert!(s.to_json().contains("\"version\": 5"));
 }
 
 #[test]
-fn v2_and_v3_scenes_upgrade_to_v4() {
-    for old in ["2", "3"] {
+fn v2_to_v4_scenes_upgrade_to_v5() {
+    for old in ["2", "3", "4"] {
         let json = new_scene()
             .to_json()
-            .replace("\"version\": 4", &format!("\"version\": {old}"));
+            .replace("\"version\": 5", &format!("\"version\": {old}"));
         let s = Scene::from_json(&json).unwrap();
-        assert_eq!(s.version, 4);
-        assert!(s.to_json().contains("\"version\": 4"));
+        assert_eq!(s.version, 5);
+        assert!(s.to_json().contains("\"version\": 5"));
     }
 }
 
 #[test]
-fn v5_is_newer() {
+fn v6_is_newer() {
     let json = new_scene()
         .to_json()
-        .replace("\"version\": 4", "\"version\": 5");
-    assert_eq!(Scene::from_json(&json), Err(SceneError::NewerVersion(5)));
+        .replace("\"version\": 5", "\"version\": 6");
+    assert_eq!(Scene::from_json(&json), Err(SceneError::NewerVersion(6)));
 }
 
 #[test]
@@ -373,7 +373,7 @@ fn is_body_excludes_lights_only() {
 fn v3_with_light_loads_as_point_lamp() {
     // Written by stage 3 (main b592e85): a light as `PointLight`.
     let s = Scene::from_json(include_str!("../../tests/data/v3-light.json")).unwrap();
-    assert_eq!(s.version, 4);
+    assert_eq!(s.version, 5);
     let o = s.objects.last().unwrap();
     assert_eq!(
         o.kind,
@@ -446,7 +446,7 @@ fn v4_round_trip_all_new_fields() {
     (s.sky.stars, s.sky.star_density) = (true, 0.4);
     (s.sky.rainbow, s.sky.rainbow_strength) = (true, 0.8);
     let json = s.to_json();
-    assert!(json.contains("\"version\": 4"));
+    assert!(json.contains("\"version\": 5"));
     assert_eq!(Scene::from_json(&json).unwrap(), s);
 }
 
@@ -713,4 +713,127 @@ fn layout_matches_per_object_queries() {
     assert_eq!((s.top_level(a), s.top_level(b)), (a, b));
     assert_eq!(s.top_level(c), a);
     assert_eq!(l.top_of(9999), 9999);
+}
+
+#[test]
+fn v4_loads_as_v5() {
+    let json = new_scene()
+        .to_json()
+        .replace("\"version\": 5", "\"version\": 4");
+    let s = Scene::from_json(&json).unwrap();
+    assert_eq!(s.version, 5);
+    assert!(s.to_json().contains("\"version\": 5"));
+    assert!(!s.sky.clouds3d);
+    assert_eq!((s.sky.cloud_thickness, s.sky.cloud_density), (30.0, 0.05));
+}
+
+fn rich_material() -> Material {
+    Material {
+        texture: Some(Texture {
+            asset: "tex.png".into(),
+            mapping: Mapping::Sphere,
+            scale: 2.0,
+        }),
+        layers: vec![
+            Layer {
+                pattern: Pattern::Rust,
+                drives: Drive::Colour,
+                amount: 0.5,
+                scale: 1.5,
+                colour: [0.5, 0.2, 0.1],
+            },
+            Layer {
+                pattern: Pattern::Noise,
+                drives: Drive::Bump,
+                amount: 0.25,
+                scale: 3.0,
+                colour: [1.0; 3],
+            },
+        ],
+        volume: Some(Volume {
+            density: 2.0,
+            colour: [0.8; 3],
+            patchiness: 0.4,
+        }),
+        ..Material::default()
+    }
+}
+
+#[test]
+fn material_new_fields_round_trip() {
+    let mut s = new_scene();
+    s.add(
+        ObjectKind::Shape(Shape::Slab),
+        Transform::default(),
+        rich_material(),
+    );
+    s.add(
+        ObjectKind::Shape(Shape::CloudPlane),
+        Transform::default(),
+        Material::default(),
+    );
+    s.sky.clouds3d = true;
+    s.sky.cloud_thickness = 12.0;
+    s.sky.cloud_density = 0.2;
+    assert_eq!(Scene::from_json(&s.to_json()).unwrap(), s);
+    // An old material has none of the new fields.
+    let m: Material = serde_json::from_str(
+        &serde_json::to_string(&Material::default())
+            .unwrap()
+            .replace(",\"texture\":null,\"layers\":[],\"volume\":null", ""),
+    )
+    .unwrap();
+    assert_eq!(m, Material::default());
+}
+
+#[test]
+fn mix_layers_texture_volume() {
+    let a = rich_material();
+    let mut b = rich_material();
+    b.layers[0].amount = 1.0;
+    b.layers[0].colour = [0.1, 0.2, 0.3];
+    b.volume.as_mut().unwrap().density = 4.0;
+    b.texture.as_mut().unwrap().asset = "other.png".into();
+    let lo = a.mix(&b, 0.25);
+    assert_eq!(lo.layers[0].amount, 0.625);
+    assert_eq!(lo.volume.as_ref().unwrap().density, 2.5);
+    assert_eq!(lo.texture.as_ref().unwrap().asset, "tex.png");
+    assert_eq!(a.mix(&b, 0.75).texture.unwrap().asset, "other.png");
+    // Different layer counts and a missing volume: the nearer side.
+    let plain = Material::default();
+    assert_eq!(a.mix(&plain, 0.25).layers.len(), 2);
+    assert!(a.mix(&plain, 0.25).volume.is_some());
+    assert!(a.mix(&plain, 0.75).layers.is_empty());
+    assert!(a.mix(&plain, 0.75).volume.is_none());
+    assert!(a.mix(&plain, 0.75).texture.is_none());
+}
+
+#[test]
+fn asset_names_include_textures() {
+    let mut s = new_scene();
+    let tex = |n: &str| Material {
+        texture: Some(Texture {
+            asset: n.into(),
+            mapping: Mapping::Flat,
+            scale: 1.0,
+        }),
+        ..Material::default()
+    };
+    s.add(
+        ObjectKind::Shape(Shape::Cube),
+        Transform::default(),
+        tex("a.png"),
+    );
+    let mut spec = TerrainSpec::new("h.png".into(), 64);
+    spec.look.cliffs = tex("b.png");
+    spec.look.peaks = tex("c.png");
+    s.add(
+        ObjectKind::Terrain(spec),
+        Transform::default(),
+        Material::default(),
+    );
+    let names: Vec<&str> = s.asset_names().collect();
+    for n in ["a.png", "h.png", "b.png", "c.png"] {
+        assert!(names.contains(&n), "{n} missing from {names:?}");
+    }
 }

@@ -41,6 +41,14 @@ pub struct Sky {
     /// 0..1.
     #[serde(default = "rainbow_strength")]
     pub rainbow_strength: f32,
+    /// Draw the clouds as a 3D slab instead of the flat layer.
+    #[serde(default)]
+    pub clouds3d: bool,
+    /// Slab thickness above `cloud_height`.
+    #[serde(default = "cloud_thickness")]
+    pub cloud_thickness: f32,
+    #[serde(default = "cloud_density")]
+    pub cloud_density: f32,
 }
 
 // What the new sky numbers start at (R47); their switches start off.
@@ -52,6 +60,12 @@ fn half() -> f32 {
 }
 fn rainbow_strength() -> f32 {
     0.6
+}
+fn cloud_thickness() -> f32 {
+    30.0
+}
+fn cloud_density() -> f32 {
+    0.05
 }
 
 impl Default for Sky {
@@ -81,6 +95,9 @@ impl Default for Sky {
             star_density: half(),
             rainbow: false,
             rainbow_strength: rainbow_strength(),
+            clouds3d: false,
+            cloud_thickness: cloud_thickness(),
+            cloud_density: cloud_density(),
         }
     }
 }

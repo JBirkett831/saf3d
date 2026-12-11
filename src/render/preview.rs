@@ -225,6 +225,8 @@ fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
         Shape::Pyramid => MeshKey::Pyramid,
         Shape::Disc => MeshKey::Disc,
         Shape::Square | Shape::Ground | Shape::Water => MeshKey::Square,
+        // Stub: slabs and cloud planes draw as nothing for now.
+        Shape::Slab | Shape::CloudPlane => return None,
     })
 }
 

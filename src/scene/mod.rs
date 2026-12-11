@@ -11,7 +11,7 @@ pub mod text;
 pub use effects::Effects;
 use glam::{Mat3, Mat4, Vec3};
 pub use lights::{Gel, Lamp, LampShape};
-pub use material::{Material, Pattern, Rgb};
+pub use material::{Drive, Layer, MAX_LAYERS, Mapping, Material, Pattern, Rgb, Texture, Volume};
 use serde::{Deserialize, Serialize};
 pub use sky::Sky;
 use std::collections::{HashMap, HashSet};
@@ -25,12 +25,18 @@ pub enum Shape {
     Cube,
     Cylinder,
     Cone,
-    Torus { minor: f32 },
+    Torus {
+        minor: f32,
+    },
     Pyramid,
     Disc,
     Square,
     Ground,
     Water,
+    /// `pos.y - size.y <= y <= pos.y`, endless in x and z.
+    Slab,
+    /// An endless horizontal slab of cloud.
+    CloudPlane,
 }
 
 /// One part of a model file in the asset folder.
@@ -242,16 +248,33 @@ pub struct Scene {
     next_id: u64,
 }
 
+fn tex(m: &Material) -> Option<&str> {
+    m.texture.as_ref().map(|t| t.asset.as_str())
+}
+
 impl Scene {
     /// The asset files its objects name: logos, pictures and terrain
     /// heights (shown or hidden).
     pub fn asset_names(&self) -> impl Iterator<Item = &str> {
-        self.objects.iter().filter_map(|o| match &o.kind {
-            ObjectKind::Logo(l) => Some(l.asset.as_str()),
-            ObjectKind::Picture(p) => Some(p.asset.as_str()),
-            ObjectKind::Terrain(t) => Some(t.heights.as_str()),
-            ObjectKind::Model(m) => Some(m.asset.as_str()),
-            _ => None,
+        self.objects.iter().flat_map(|o| {
+            let own = match &o.kind {
+                ObjectKind::Logo(l) => Some(l.asset.as_str()),
+                ObjectKind::Picture(p) => Some(p.asset.as_str()),
+                ObjectKind::Terrain(t) => Some(t.heights.as_str()),
+                ObjectKind::Model(m) => Some(m.asset.as_str()),
+                _ => None,
+            };
+            let bands = match &o.kind {
+                ObjectKind::Terrain(t) => [
+                    Some(&t.look.flats),
+                    Some(&t.look.cliffs),
+                    Some(&t.look.peaks),
+                ],
+                _ => [None; 3],
+            };
+            own.into_iter()
+                .chain(tex(&o.material))
+                .chain(bands.into_iter().flatten().filter_map(tex))
         })
     }
 
@@ -533,13 +556,13 @@ impl Scene {
         let v: serde_json::Value =
             serde_json::from_str(s).map_err(|e| SceneError::Damaged(e.to_string()))?;
         if let Some(ver) = v.get("version").and_then(|x| x.as_u64())
-            && ver > 4
+            && ver > 5
         {
             return Err(SceneError::NewerVersion(ver.min(u64::from(u32::MAX)) as u32));
         }
         let mut sc: Scene =
             serde_json::from_value(v).map_err(|e| SceneError::Damaged(e.to_string()))?;
-        sc.version = 4;
+        sc.version = 5;
         let min_next = sc.objects.iter().map(|o| o.id + 1).max().unwrap_or(0);
         sc.next_id = sc.next_id.max(min_next);
         Ok(sc)
@@ -548,7 +571,7 @@ impl Scene {
 
 pub fn new_scene() -> Scene {
     let mut s = Scene {
-        version: 4,
+        version: 5,
         name: "Untitled scene".to_string(),
         objects: Vec::new(),
         camera: Camera::look_at(Vec3::new(0.0, 2.2, 7.0), Vec3::new(0.0, 1.0, 0.0), 45.0),

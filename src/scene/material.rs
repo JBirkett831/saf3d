@@ -17,6 +17,56 @@ pub enum Pattern {
     Rings,
 }
 
+/// How a picture texture wraps an object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mapping {
+    Flat,
+    Box,
+    Cylinder,
+    Sphere,
+}
+
+/// A picture asset that replaces the material colour.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Texture {
+    pub asset: String,
+    pub mapping: Mapping,
+    pub scale: f32,
+}
+
+/// What a layer changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Drive {
+    Colour,
+    Gloss,
+    Mirror,
+    Clear,
+    Bump,
+}
+
+/// One pattern laid over a material (at most 4 per material).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Layer {
+    pub pattern: Pattern,
+    pub drives: Drive,
+    /// 0..1.
+    pub amount: f32,
+    pub scale: f32,
+    pub colour: Rgb,
+}
+
+/// Fog-like medium inside a closed shape.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Volume {
+    /// 0.01..10 per unit.
+    pub density: f32,
+    pub colour: Rgb,
+    /// 0..1.
+    pub patchiness: f32,
+}
+
+pub const MAX_LAYERS: usize = 4;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Material {
     pub name: String,
@@ -42,6 +92,12 @@ pub struct Material {
     /// Mirror blur 0..1 (with the Blurred reflections effect).
     #[serde(default)]
     pub blur: f32,
+    #[serde(default)]
+    pub texture: Option<Texture>,
+    #[serde(default)]
+    pub layers: Vec<Layer>,
+    #[serde(default)]
+    pub volume: Option<Volume>,
 }
 
 impl Default for Material {
@@ -61,6 +117,9 @@ impl Default for Material {
             bump: 0.0,
             metal: false,
             blur: 0.0,
+            texture: None,
+            layers: Vec::new(),
+            volume: None,
         }
     }
 }
@@ -72,6 +131,27 @@ impl Material {
         let f = |a: f32, b: f32| a + (b - a) * t;
         let c = |a: Rgb, b: Rgb| [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])];
         let far = t >= 0.5;
+        let layers = if self.layers.len() == other.layers.len() {
+            self.layers
+                .iter()
+                .zip(&other.layers)
+                .map(|(a, b)| Layer {
+                    amount: f(a.amount, b.amount),
+                    colour: c(a.colour, b.colour),
+                    ..if far { b.clone() } else { a.clone() }
+                })
+                .collect()
+        } else {
+            pick_layers(far, self, other)
+        };
+        let volume = match (&self.volume, &other.volume) {
+            (Some(a), Some(b)) => Some(Volume {
+                density: f(a.density, b.density),
+                colour: c(a.colour, b.colour),
+                patchiness: f(a.patchiness, b.patchiness),
+            }),
+            _ => if far { &other.volume } else { &self.volume }.clone(),
+        };
         let pick = if far { other } else { self };
         Material {
             name: pick.name.clone(),
@@ -87,8 +167,15 @@ impl Material {
             bump: f(self.bump, other.bump),
             metal: pick.metal,
             blur: f(self.blur, other.blur),
+            texture: pick.texture.clone(),
+            layers,
+            volume,
         }
     }
+}
+
+fn pick_layers(far: bool, a: &Material, b: &Material) -> Vec<Layer> {
+    if far { &b.layers } else { &a.layers }.clone()
 }
 
 /// One sRGB byte as linear light.

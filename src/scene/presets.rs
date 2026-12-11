@@ -32,6 +32,9 @@ fn m(
         bump,
         metal,
         blur: 0.0,
+        texture: None,
+        layers: Vec::new(),
+        volume: None,
     }
 }
 

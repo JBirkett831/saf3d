@@ -496,6 +496,8 @@ impl AddItem {
             AddItem::Shape(Shape::Square) => "Square",
             AddItem::Shape(Shape::Ground) => "Ground",
             AddItem::Shape(Shape::Water) => "Water",
+            AddItem::Shape(Shape::Slab) => "Slab",
+            AddItem::Shape(Shape::CloudPlane) => "Clouds",
             AddItem::Light => "Light",
             AddItem::SpotLight => "Spot light",
             AddItem::SquareLight => "Square light",

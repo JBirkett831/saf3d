@@ -28,6 +28,8 @@ pub fn intersect(shape: &Shape, ray: &Ray) -> Vec<Span> {
     };
     let (o, d) = (r.o, r.d);
     let mut out: Vec<Span> = match shape {
+        // Stub: skipped until the slab and cloud plane are traced.
+        Shape::Slab | Shape::CloudPlane => Vec::new(),
         Shape::Sphere => quadric(r, d.dot(d), o.dot(d), o.dot(o) - 1.0, |p| p)
             .into_iter()
             .flatten()
@@ -102,7 +104,7 @@ pub fn bound(shape: &Shape) -> Option<(Vec3, f32)> {
         Shape::Cone => (Vec3::new(0.0, -0.25, 0.0), 1.25),
         Shape::Pyramid => (Vec3::new(0.0, -0.5, 0.0), 1.5),
         Shape::Torus { minor } => (Vec3::ZERO, 1.0 + minor.abs()),
-        Shape::Ground | Shape::Water => return None,
+        Shape::Ground | Shape::Water | Shape::Slab | Shape::CloudPlane => return None,
     })
 }
 
