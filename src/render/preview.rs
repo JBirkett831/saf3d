@@ -222,12 +222,10 @@ enum MeshKey {
 fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
     let s = match kind {
         ObjectKind::Shape(s) => s,
-        // Rocks and trees aren't drawn yet.
-        ObjectKind::Light(_)
-        | ObjectKind::Group
-        | ObjectKind::Terrain(_)
-        | ObjectKind::Rock(_)
-        | ObjectKind::Tree(_) => return None,
+        // Trees aren't drawn yet.
+        ObjectKind::Light(_) | ObjectKind::Group | ObjectKind::Terrain(_) | ObjectKind::Tree(_) => {
+            return None;
+        }
         k => return geom_key(k).map(MeshKey::Geom),
     };
     Some(match s {

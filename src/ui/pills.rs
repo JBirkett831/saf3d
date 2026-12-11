@@ -344,11 +344,14 @@ impl B<'_> {
                 }
             }
             Tool::Add => {
-                let rows = AddItem::MENU
+                // Two columns, in menu order down the first then the second:
+                // one tall column wouldn't fit the oval's corners.
+                let mut first: Vec<Row> = AddItem::MENU
                     .iter()
-                    .map(|a| (a.label().to_string(), Target::Add(*a), false))
+                    .map(|a| Row::Line(a.label().to_string(), Target::Add(*a), false))
                     .collect();
-                self.list(Place::Beside(at), 140.0, rows);
+                let second = first.split_off(first.len().div_ceil(2));
+                self.columns(Place::Beside(at), 140.0, vec![first, second]);
             }
             Tool::Terrain => {
                 let ed = self.ed;
@@ -505,6 +508,12 @@ impl B<'_> {
                     }
                     ObjectKind::Shape(Shape::Blob { .. }) => {
                         rows.push(num(ed, Control::BlobStrength, "Strength", ""));
+                    }
+                    ObjectKind::Rock(_) => {
+                        rows.push(num(ed, Control::RockSeed, "Seed", ""));
+                        rows.push(num(ed, Control::RockRoughness, "Roughness", ""));
+                        rows.push(num(ed, Control::RockSharpness, "Sharpness", ""));
+                        rows.push(button("New rock", Control::NewRock));
                     }
                     _ => {}
                 }

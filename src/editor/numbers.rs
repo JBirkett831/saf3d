@@ -73,6 +73,8 @@ pub fn spec(c: Control) -> Option<Num> {
         Focus => num(0.1, 0.1, 1000.0),
         TorusMinor => num(0.01, 0.01, 1.0),
         BlobStrength => num(0.05, 0.1, 2.0),
+        RockSeed => num(1.0, 0.0, 9999.0),
+        RockRoughness | RockSharpness => num(0.01, 0.0, 1.0),
         Depth => num(0.01, 0.01, 5.0),
         BevelSize(_) => num(0.01, 0.0, 0.2),
         LetterSpacing => num(0.01, -0.3, 1.0),
@@ -204,6 +206,14 @@ impl Editor {
                 ObjectKind::Shape(Shape::Blob { strength }) => strength,
                 _ => return None,
             },
+            RockSeed | RockRoughness | RockSharpness => match &o()?.kind {
+                ObjectKind::Rock(r) => match c {
+                    RockSeed => r.seed as f32,
+                    RockRoughness => r.roughness,
+                    _ => r.sharpness,
+                },
+                _ => return None,
+            },
             Depth => solid(&o()?.kind)?.0,
             BevelSize(Side::Front) => solid(&o()?.kind)?.1.size,
             BevelSize(Side::Back) => solid(&o()?.kind)?.2.size,
@@ -327,6 +337,15 @@ impl Editor {
                     BlobStrength => {
                         if let ObjectKind::Shape(Shape::Blob { strength }) = &mut o.kind {
                             *strength = v;
+                        }
+                    }
+                    RockSeed | RockRoughness | RockSharpness => {
+                        if let ObjectKind::Rock(r) = &mut o.kind {
+                            match c {
+                                RockSeed => r.seed = v.round() as u32,
+                                RockRoughness => r.roughness = v,
+                                _ => r.sharpness = v,
+                            }
                         }
                     }
                     Depth | BevelSize(_) => {

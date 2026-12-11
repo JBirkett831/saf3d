@@ -136,6 +136,7 @@ fn add_menu_order() {
             "Disc",
             "Square",
             "Blob",
+            "Rock",
             "Ground",
             "Water",
             "Slab",
@@ -2766,4 +2767,51 @@ fn blob_pill_has_strength() {
         &build(&e, WIN),
         Target::Control(Control::BlobStrength)
     ));
+}
+
+/// A rock's pill: Seed, Roughness, Sharpness and New rock before its
+/// material; in a group, Combine too.
+#[test]
+fn rock_pill_copy() {
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Select));
+    let r = e.scene.as_mut().unwrap().add(
+        ObjectKind::Rock(Default::default()),
+        Default::default(),
+        crate::scene::presets::preset("Rock").unwrap(),
+    );
+    e.selected = Some(r);
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Position",
+            "Turn",
+            "Size",
+            "Seed",
+            "Roughness",
+            "Sharpness",
+            "New rock",
+            "Edit material",
+        ],
+    );
+    for c in [
+        Control::RockSeed,
+        Control::RockRoughness,
+        Control::RockSharpness,
+        Control::NewRock,
+    ] {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+    let g = e.scene.as_mut().unwrap().add(
+        ObjectKind::Group,
+        Default::default(),
+        crate::scene::presets::preset("Plastic").unwrap(),
+    );
+    e.scene.as_mut().unwrap().get_mut(r).unwrap().parent = Some(g);
+    let s = build(&e, WIN);
+    in_order(&s, &["Combine", "Seed", "New rock", "Edit material"]);
+    // A sphere has none of it.
+    e.selected = Some(sphere(&e));
+    assert!(!has(&build(&e, WIN), Target::Control(Control::RockSeed)));
 }

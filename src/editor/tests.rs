@@ -227,6 +227,7 @@ fn copy_in_order() {
             "Disc",
             "Square",
             "Blob",
+            "Rock",
             "Ground",
             "Water",
             "Slab",
@@ -5011,4 +5012,63 @@ fn blob_added_strength_and_picked() {
         o.combine = crate::scene::Combine::Joins;
     }
     assert_eq!(e.pick(scr(&e, pos + Vec3::new(1.4, 0.0, 0.0))), Some(b));
+}
+
+/// A rock is added resting on the ground in the Rock preset; its rows
+/// are held to their ranges, and each change (and New rock) is one undo
+/// step; the mesh is cached by its spec and can be a CSG member.
+#[test]
+fn rock_added_edited_and_new() {
+    use crate::scene::RockSpec;
+    let (mut e, _d) = open();
+    crate::io::assets::test_dir();
+    click(&mut e, Target::Add(AddItem::Rock));
+    let o = scene(&e).objects.last().unwrap();
+    let id = o.id;
+    assert_eq!(o.kind, ObjectKind::Rock(RockSpec::default()));
+    assert_eq!(o.material.name, "Rock");
+    // Rests by the bottom of its mesh.
+    let (lo, _) = crate::geom::rock::rock_mesh(&RockSpec::default())
+        .pos
+        .iter()
+        .fold((Vec3::MAX, Vec3::MIN), |(l, h), p| (l.min(*p), h.max(*p)));
+    assert!((o.at.pos.y + lo.y).abs() < 1e-3, "{} {lo}", o.at.pos);
+    assert_eq!(e.number(Control::RockSeed), Some(1.0));
+    assert_eq!(e.number(Control::RockRoughness), Some(0.6));
+    assert_eq!(e.number(Control::RockSharpness), Some(0.4));
+    e.set_number(Control::RockSeed, 20_000.0);
+    assert_eq!(e.number(Control::RockSeed), Some(9999.0));
+    e.set_number(Control::RockRoughness, 2.0);
+    assert_eq!(e.number(Control::RockRoughness), Some(1.0));
+    e.undo();
+    assert_eq!(e.number(Control::RockRoughness), Some(0.6));
+    e.undo();
+    assert_eq!(e.number(Control::RockSeed), Some(1.0));
+    // New rock: a fresh seed in range, one undo step.
+    press(&mut e, Control::NewRock);
+    let s1 = e.number(Control::RockSeed).unwrap();
+    assert!(s1 != 1.0 && (0.0..=9999.0).contains(&s1));
+    e.undo();
+    assert_eq!(e.number(Control::RockSeed), Some(1.0));
+    // An injected seed.
+    e.redo();
+    e.new_rock_with(77);
+    assert_eq!(e.number(Control::RockSeed), Some(77.0));
+    e.undo();
+    assert_eq!(e.number(Control::RockSeed), Some(s1));
+    // Cached by spec: the same spec is the same geometry.
+    let k = scene(&e).get(id).unwrap().kind.clone();
+    let (a, b) = (
+        crate::geom::geom_of(&k).unwrap(),
+        crate::geom::geom_of(&k).unwrap(),
+    );
+    match (a, b) {
+        (crate::geom::Geom::Mesh(a), crate::geom::Geom::Mesh(b)) => {
+            assert!(std::sync::Arc::ptr_eq(&a, &b));
+            assert!(a.mesh.tri.len() <= 5_120 && a.mesh.pos.len() < 20_000);
+        }
+        _ => panic!("a rock is a mesh"),
+    }
+    // A closed body, so it can take part in a group's solid.
+    assert!(k.can_combine());
 }

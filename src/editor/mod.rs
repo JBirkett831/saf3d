@@ -26,8 +26,8 @@ use crate::{
     },
     scene::{
         Align, BevelStyle, Combine, Drive, Gel, Lamp, LampShape, Layer, Layout, MAX_LAYERS,
-        Mapping, Material, ObjectKind, Pattern, Quality, Rgb, Scene, Shape, TextSpec, Transform,
-        Volume, presets,
+        Mapping, Material, ObjectKind, Pattern, Quality, Rgb, RockSpec, Scene, Shape, TextSpec,
+        Transform, Volume, presets,
     },
     terrain,
     trace::{Frame, Prepared, blob, bound, csg, first_hit, shapes::stretch},
@@ -474,6 +474,20 @@ fn exports(kind: &ObjectKind) -> bool {
         || *kind == ObjectKind::Group
 }
 
+/// The seed after `prev`: a hash of it, in 0..=9999 and never `prev`.
+fn fresh_seed(prev: u32) -> u32 {
+    let mut s = prev.wrapping_mul(0x9E37_79B9).wrapping_add(0x7F4A_7C15);
+    s ^= s >> 15;
+    s = s.wrapping_mul(0x2C1B_3C6D);
+    s ^= s >> 12;
+    let next = s % 10_000;
+    if next == prev {
+        (next + 1) % 10_000
+    } else {
+        next
+    }
+}
+
 /// An item in the Add pill.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AddItem {
@@ -490,10 +504,11 @@ pub enum AddItem {
     /// Picks an OBJ or glTF file first.
     Model,
     Terrain,
+    Rock,
 }
 
 impl AddItem {
-    pub const MENU: [AddItem; 22] = [
+    pub const MENU: [AddItem; 23] = [
         AddItem::Shape(Shape::Sphere),
         AddItem::Shape(Shape::Cube),
         AddItem::Shape(Shape::Cylinder),
@@ -503,6 +518,7 @@ impl AddItem {
         AddItem::Shape(Shape::Disc),
         AddItem::Shape(Shape::Square),
         AddItem::Shape(Shape::Blob { strength: 1.0 }),
+        AddItem::Rock,
         AddItem::Shape(Shape::Ground),
         AddItem::Shape(Shape::Water),
         AddItem::Shape(Shape::Slab),
@@ -529,6 +545,7 @@ impl AddItem {
             AddItem::Shape(Shape::Disc) => "Disc",
             AddItem::Shape(Shape::Square) => "Square",
             AddItem::Shape(Shape::Blob { .. }) => "Blob",
+            AddItem::Rock => "Rock",
             AddItem::Shape(Shape::Ground) => "Ground",
             AddItem::Shape(Shape::Water) => "Water",
             AddItem::Shape(Shape::Slab) => "Slab",
@@ -672,6 +689,11 @@ pub enum Control {
     TorusMinor,
     /// A blob's strength, 0.1..2.
     BlobStrength,
+    /// A rock's seed, roughness and sharpness; and a button for a fresh seed.
+    RockSeed,
+    RockRoughness,
+    RockSharpness,
+    NewRock,
     /// A text or logo's depth.
     Depth,
     BevelSize(Side),
@@ -1482,8 +1504,28 @@ impl Editor {
                 }),
             ),
             AddItem::Text => (ObjectKind::Text(TextSpec::default()), preset("Gold")),
+            AddItem::Rock => (ObjectKind::Rock(RockSpec::default()), preset("Rock")),
         };
         self.add_object(kind, material, None);
+    }
+
+    /// Give the selected rock a fresh seed (one undo step).
+    fn new_rock(&mut self) {
+        if let Some(ObjectKind::Rock(r)) = self.selected_object().map(|o| &o.kind) {
+            let seed = fresh_seed(r.seed);
+            self.new_rock_with(seed);
+        }
+    }
+
+    /// Give the selected rock `seed` (one undo step).
+    pub(crate) fn new_rock_with(&mut self, seed: u32) {
+        self.finish_typing();
+        let Some(id) = self.selected else { return };
+        self.edit(|s| {
+            if let Some(ObjectKind::Rock(r)) = s.get_mut(id).map(|o| &mut o.kind) {
+                r.seed = seed;
+            }
+        });
     }
 
     /// Where the view's centre ray meets the ground (else 6 units ahead),
@@ -2175,6 +2217,7 @@ impl Editor {
             | Control::TerrainRes(_)
             | Control::ImportHeightmap
             | Control::Look(_) => self.terrain_control(c),
+            Control::NewRock => self.new_rock(),
             Control::MakeCopies | Control::Scatter | Control::AlignTo(..) => {
                 self.scene_tool_control(c)
             }

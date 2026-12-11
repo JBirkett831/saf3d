@@ -6,6 +6,7 @@ pub mod extrude;
 pub mod model;
 pub mod outline;
 pub mod picture;
+pub mod rock;
 pub mod terrain_mesh;
 
 pub use bvh::Bvh;
@@ -244,11 +245,11 @@ fn build(kind: &ObjectKind, key: u64) -> Option<Geom> {
             let heights = crate::terrain::load(&t.heights)?;
             mesh(terrain_mesh::terrain_mesh(&heights))
         }
+        ObjectKind::Rock(r) => mesh(rock::rock_mesh(r)),
         ObjectKind::Shape(_)
         | ObjectKind::Light(_)
         | ObjectKind::Group
         | ObjectKind::Model(_)
-        | ObjectKind::Rock(_)
         | ObjectKind::Tree(_) => {
             return None;
         }

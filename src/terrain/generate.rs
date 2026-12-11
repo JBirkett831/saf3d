@@ -7,7 +7,7 @@ use super::{Heights, Style};
 use crate::trace::noise::noise3;
 
 /// A seed as a point offset in the noise domain.
-pub(super) fn seed_offset(seed: u32) -> Vec3 {
+pub(crate) fn seed_offset(seed: u32) -> Vec3 {
     let mut s = seed.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
     let mut next = || {
         s ^= s >> 15;
