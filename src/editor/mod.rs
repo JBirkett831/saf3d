@@ -306,6 +306,7 @@ pub enum SceneAction {
     Rename,
     Render,
     RenderSize,
+    Effects,
     SavePng,
     ExportModel,
     Undo,
@@ -313,12 +314,13 @@ pub enum SceneAction {
 }
 
 impl SceneAction {
-    pub const MENU: [SceneAction; 9] = [
+    pub const MENU: [SceneAction; 10] = [
         SceneAction::Gallery,
         SceneAction::New,
         SceneAction::Rename,
         SceneAction::Render,
         SceneAction::RenderSize,
+        SceneAction::Effects,
         SceneAction::SavePng,
         SceneAction::ExportModel,
         SceneAction::Undo,
@@ -332,6 +334,7 @@ impl SceneAction {
             SceneAction::Rename => "Rename",
             SceneAction::Render => "Render",
             SceneAction::RenderSize => "Render size…",
+            SceneAction::Effects => "Effects…",
             SceneAction::SavePng => "Save PNG…",
             SceneAction::ExportModel => "Export model…",
             SceneAction::Undo => "Undo",
@@ -571,6 +574,17 @@ pub enum Control {
     LightHeight,
     ShadowSoftness,
     GelScale,
+    /// A material's mirror blur.
+    ReflectionBlur,
+    // The Effects pill: each effect's number, then its switch.
+    SunSize,
+    Aperture,
+    Focus,
+    SkyLightAmount,
+    SoftShadows,
+    BlurredReflections,
+    DepthBlur,
+    SkyLight,
     TorusMinor,
     /// A text or logo's depth.
     Depth,
@@ -753,6 +767,8 @@ pub struct Editor {
     pub picker: Option<ColourFor>,
     /// The render size pill is showing.
     pub sizes_open: bool,
+    /// The Effects pill is showing.
+    pub effects_open: bool,
     /// A number being typed in: which, and the digits so far.
     pub entering: Option<(Control, String)>,
     /// An object being renamed, and its name so far.
@@ -874,6 +890,7 @@ impl Editor {
             menu: None,
             picker: None,
             sizes_open: false,
+            effects_open: false,
             entering: None,
             renaming: None,
             naming_preset: None,
@@ -964,6 +981,7 @@ impl Editor {
         self.menu = None;
         self.picker = None;
         self.sizes_open = false;
+        self.effects_open = false;
         self.material_open = false;
         self.entering = None;
         self.renaming = None;
@@ -1392,6 +1410,7 @@ impl Editor {
                 }
                 self.picker = None;
                 self.sizes_open = false;
+                self.effects_open = false;
                 self.scene_tool = Some(if a == ObjectAction::Replicate {
                     SceneTool::Replicate
                 } else {
@@ -1723,7 +1742,13 @@ impl Editor {
             SceneAction::Render => self.start_render(),
             SceneAction::RenderSize => {
                 self.picker = None;
+                self.effects_open = false;
                 self.sizes_open = true;
+            }
+            SceneAction::Effects => {
+                self.picker = None;
+                self.sizes_open = false;
+                self.effects_open = true;
             }
             SceneAction::SavePng => {
                 if self.render.latest.is_some() {
@@ -1783,6 +1808,10 @@ impl Editor {
                 }
             }
             Control::Quality(q) => self.edit(|s| s.quality = q),
+            Control::SoftShadows => self.edit(|s| s.effects.soft_shadows ^= true),
+            Control::BlurredReflections => self.edit(|s| s.effects.blurred_reflections ^= true),
+            Control::DepthBlur => self.edit(|s| s.effects.depth_blur ^= true),
+            Control::SkyLight => self.edit(|s| s.effects.sky_light ^= true),
             Control::SizePreset(i) => {
                 if let Some(&size) = RENDER_SIZES.get(i) {
                     self.edit(|s| s.render_size = size);
@@ -1956,11 +1985,12 @@ impl Editor {
     /// render view, else puts the tool down.
     fn escape(&mut self) {
         let material = self.material_open && self.tool_open;
-        let pill = self.sizes_open || self.scene_tool.is_some();
+        let pill = self.sizes_open || self.effects_open || self.scene_tool.is_some();
         if self.menu.is_some() || self.picker.is_some() || pill || material {
             self.menu = None;
             self.picker = None;
             self.sizes_open = false;
+            self.effects_open = false;
             self.scene_tool = None;
             self.material_open = false;
         } else if self.render.running {
@@ -2068,11 +2098,12 @@ impl Editor {
             return self.press_target(t, at, button, mods);
         }
         // On the view: first it closes what's open.
-        let pill = self.sizes_open || self.scene_tool.is_some();
+        let pill = self.sizes_open || self.effects_open || self.scene_tool.is_some();
         if self.menu.is_some() || self.picker.is_some() || pill || fonts_open {
             self.menu = None;
             self.picker = None;
             self.sizes_open = false;
+            self.effects_open = false;
             self.scene_tool = None;
             return;
         }

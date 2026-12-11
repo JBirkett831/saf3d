@@ -231,6 +231,33 @@ impl Ctx {
     }
 }
 
+/// The render effects that are on, ready to trace. `None` (or false)
+/// draws no samples, so a render with every effect off is unchanged.
+#[derive(Clone, Copy, Default)]
+struct Fx {
+    /// Half the sun's angular size, radians (soft shadows).
+    sun_half: Option<f32>,
+    /// Mirrors with a blur jitter their rays.
+    blurred: bool,
+    /// Lens radius and focus distance (depth blur).
+    lens: Option<(f32, f32)>,
+    /// Sky light amount.
+    sky_light: Option<f32>,
+}
+
+impl Fx {
+    fn new(e: &crate::scene::Effects) -> Fx {
+        Fx {
+            sun_half: (e.soft_shadows && e.sun_size > 0.0)
+                .then(|| (e.sun_size.clamp(0.0, 90.0) * 0.5).to_radians()),
+            blurred: e.blurred_reflections,
+            lens: (e.depth_blur && e.aperture > 0.0)
+                .then(|| (e.aperture.clamp(0.0, 1.0) * 0.1, e.focus.max(1e-3))),
+            sky_light: e.sky_light.then(|| e.sky_light_amount.clamp(0.0, 1.0)),
+        }
+    }
+}
+
 /// A scene prepared for tracing at one picture size.
 pub struct Tracer {
     objs: Vec<Obj>,
@@ -239,6 +266,7 @@ pub struct Tracer {
     lamps: Vec<Lamp>,
     sky: SkyShade,
     sun_on: bool,
+    fx: Fx,
     cam: Vec3,
     right: Vec3,
     up: Vec3,
@@ -290,6 +318,7 @@ impl Tracer {
             lamps,
             sky,
             sun_on,
+            fx: Fx::new(&scene.effects),
             cam: scene.camera.pos,
             right,
             up,
@@ -314,13 +343,31 @@ impl Tracer {
         }
     }
 
+    /// `ray` from a point on the lens instead (depth blur, sample `ctx`),
+    /// aimed at where it meets the plane `focus` in front of the camera.
+    fn through_lens(&self, ray: Ray, ctx: Ctx) -> Ray {
+        let Some((radius, focus)) = self.fx.lens else {
+            return ray;
+        };
+        let (u, v) = sample::rand2(ctx.px, ctx.py, ctx.s, 0, sample::LENS);
+        let o = sample::disc(u, v) * radius;
+        let along = ray.d.dot(self.fwd).max(1e-3);
+        let aim = ray.o + ray.d * (focus / along);
+        let from = ray.o + self.right.normalize_or_zero() * o.x + self.up.normalize_or_zero() * o.y;
+        Ray {
+            o: from,
+            d: (aim - from).normalize_or(ray.d),
+        }
+    }
+
     /// Linear colour of pixel (x, y): one centred sample, or `samples` jittered
     /// over a √n×√n grid seeded from (x, y, sample).
     pub fn pixel(&self, x: u32, y: u32, samples: u32) -> Rgb {
         let n = (samples.max(1) as f32).sqrt().round().max(1.0) as u32;
         if n == 1 {
-            let ray = self.camera_ray(x as f32 + 0.5, y as f32 + 0.5);
-            return self.shade_with(&ray, Ctx::new(x, y, 0, samples));
+            let ctx = Ctx::new(x, y, 0, samples);
+            let ray = self.through_lens(self.camera_ray(x as f32 + 0.5, y as f32 + 0.5), ctx);
+            return self.shade_with(&ray, ctx);
         }
         let mut sum = [0.0f32; 3];
         for j in 0..n {
@@ -329,7 +376,8 @@ impl Tracer {
                 let fx = x as f32 + (i as f32 + jx) / n as f32;
                 let fy = y as f32 + (j as f32 + jy) / n as f32;
                 let ctx = Ctx::new(x, y, j * n + i, samples);
-                let c = self.shade_with(&self.camera_ray(fx, fy), ctx);
+                let ray = self.through_lens(self.camera_ray(fx, fy), ctx);
+                let c = self.shade_with(&ray, ctx);
                 for k in 0..3 {
                     sum[k] += c[k];
                 }

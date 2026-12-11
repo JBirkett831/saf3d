@@ -109,6 +109,9 @@ fn light_rows(ed: &Editor, l: &Lamp) -> Vec<Row> {
     rows
 }
 
+/// A number row: its control, name and unit.
+type NumRow = (Control, &'static str, &'static str);
+
 /// Characters of a text shown in its row.
 const TEXT_SHOWN: usize = 24;
 
@@ -565,6 +568,51 @@ impl B<'_> {
         self.stack(Place::Below(top), 210.0, rows);
     }
 
+    /// The Effects pill, under the scene bead at `top`: each effect's
+    /// switch, with its numbers under it while it's on.
+    pub(super) fn effects_pill(&mut self, top: (f32, f32)) {
+        let ed = self.ed;
+        let Some(s) = &ed.scene else { return };
+        let e = &s.effects;
+        let mut rows = Vec::new();
+        let groups: [(&str, Control, bool, &[NumRow]); 4] = [
+            (
+                "Soft shadows",
+                Control::SoftShadows,
+                e.soft_shadows,
+                &[(Control::SunSize, "Sun size", "°")],
+            ),
+            (
+                "Blurred reflections",
+                Control::BlurredReflections,
+                e.blurred_reflections,
+                &[],
+            ),
+            (
+                "Depth blur",
+                Control::DepthBlur,
+                e.depth_blur,
+                &[
+                    (Control::Aperture, "Blur", ""),
+                    (Control::Focus, "Focus distance", ""),
+                ],
+            ),
+            (
+                "Sky light",
+                Control::SkyLight,
+                e.sky_light,
+                &[(Control::SkyLightAmount, "Sky light amount", "")],
+            ),
+        ];
+        for (label, c, on, nums) in groups {
+            rows.push(toggle(label, c, on));
+            if on {
+                rows.extend(nums.iter().map(|(c, l, u)| num(ed, *c, l, u)));
+            }
+        }
+        self.stack(Place::Below(top), 230.0, rows);
+    }
+
     /// The material pill: presets, the live ball and colours on the left,
     /// pattern and numbers on the right. It edits the selected object's
     /// material, or the terrain band chosen by its Look row.
@@ -580,7 +628,7 @@ impl B<'_> {
         let (lw, rw) = (230.0, 200.0);
         let w = PAD * 3.0 + lw + rw;
         let left = grid_rows as f32 * PITCH + ROW + 108.0 + ROW;
-        let right = ROW * (1.0 + 5.0 + 7.0);
+        let right = ROW * (1.0 + 5.0 + 8.0);
         // A terrain's band is named first, as the object pill names its
         // object (R42).
         let band = match ed.selected_terrain() {
@@ -701,6 +749,7 @@ impl B<'_> {
             (Control::Gloss, "Gloss", "%"),
             (Control::Shine, "Shine", ""),
             (Control::Mirror, "Mirror", "%"),
+            (Control::ReflectionBlur, "Reflection blur", ""),
             (Control::Clear, "See-through", "%"),
             (Control::Bend, "Bend", ""),
             (Control::Bump, "Bump", "%"),

@@ -8,6 +8,15 @@ use std::f32::consts::{FRAC_PI_4, TAU};
 /// Streams for [`rand2`]: lamp `k`'s cell `i` draws from
 /// `LAMP + k * 256 + i` (`i` < 16: a grid is at most 4×4).
 pub const LAMP: u32 = 0x0100_0000;
+/// The sun's cell `i` (soft shadows): `SUN + i`. Lamps stay below this
+/// while there are fewer than 65536 of them.
+pub const SUN: u32 = 0x0200_0000;
+/// A blurred mirror's jitter.
+pub const MIRROR: u32 = 0x0300_0000;
+/// The lens point for depth blur.
+pub const LENS: u32 = 0x0400_0000;
+/// Sky light ray `i`: `SKY + i` (`i` < 16).
+pub const SKY: u32 = 0x0500_0000;
 
 /// A well-mixed 32-bit hash.
 pub(crate) fn hash(mut v: u32) -> u32 {

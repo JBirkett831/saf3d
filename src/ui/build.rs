@@ -715,10 +715,12 @@ fn editing(b: &mut B, win: (f32, f32)) {
         b.label(c.0, c.1, format!("{name}|"), 0.07);
     }
 
-    // The render size pill, a scene tool's pill (beside the selection's
+    // The render size or Effects pill, a scene tool's pill (beside the selection's
     // bead), then the chosen tool's pill.
     if ed.menu.is_none() && ed.sizes_open {
         b.sizes_pill(top);
+    } else if ed.menu.is_none() && ed.effects_open {
+        b.effects_pill(top);
     } else if ed.menu.is_none()
         && !ed.hides_pills()
         && let Some(t) = ed.scene_tool

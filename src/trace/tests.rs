@@ -1517,3 +1517,315 @@ fn light_grid_follows_quality() {
         [2, 3, 4]
     );
 }
+
+// ---- Effects: soft sun, blurred mirrors, depth blur, sky light -------------------
+
+/// Every effect's number away from its default, but every switch off, and
+/// a mirror blur on every material: renders exactly as with no effects.
+#[test]
+fn effects_off_identical() {
+    let plain = reference_scene();
+    let mut s = plain.clone();
+    s.effects = crate::scene::Effects {
+        sun_size: 7.0,
+        aperture: 1.0,
+        focus: 2.0,
+        sky_light_amount: 1.0,
+        ..Default::default()
+    };
+    for o in &mut s.objects {
+        o.material.blur = 0.8;
+    }
+    let a = quick(&plain, (64, 36), Quality::Good);
+    let b = quick(&s, (64, 36), Quality::Good);
+    assert!(a.rgba == b.rgba, "an effect that is off changed the render");
+}
+
+/// No sun light, a grey ground and the sun straight overhead; a card over
+/// x < 0 at y = 1.5 shades the ground.
+fn sun_card_scene(sun_size: f32, soft: bool) -> Scene {
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 5.0, 8.0), Vec3::ZERO, 45.0));
+    s.sky.ambient = 0.0;
+    s.sky.sun_elevation = 90.0;
+    s.sky.sun_strength = 1.0;
+    add(&mut s, Shape::Ground, Transform::default(), matte(GREY));
+    add(
+        &mut s,
+        Shape::Square,
+        Transform {
+            pos: Vec3::new(-4.0, 1.5, 0.0),
+            size: Vec3::new(4.0, 1.0, 4.0),
+            ..Transform::default()
+        },
+        matte(GREY),
+    );
+    s.effects.soft_shadows = soft;
+    s.effects.sun_size = sun_size;
+    s
+}
+
+#[test]
+fn soft_sun_shadow_has_penumbra() {
+    let hard = Tracer::new(&sun_card_scene(10.0, false), (8, 8));
+    let lit = sum(ground_light(&hard, 1.0, 0.0, 16));
+    assert!(lit > 0.1, "{lit}");
+    // Off: a hard edge at x = 0.
+    assert_eq!(sum(ground_light(&hard, -0.05, 0.0, 16)), 0.0);
+    assert_eq!(sum(ground_light(&hard, 0.05, 0.0, 16)), lit);
+    // On, a 10° sun 1.5 above: a penumbra about 1.5·2·tan 5° ≈ 0.26 wide.
+    let soft = Tracer::new(&sun_card_scene(10.0, true), (8, 8));
+    let inside = sum(ground_light(&soft, -0.05, 0.0, 16));
+    let outside = sum(ground_light(&soft, 0.05, 0.0, 16));
+    assert!(
+        inside > 0.05 * lit && inside < outside && outside < 0.95 * lit,
+        "inside {inside}, outside {outside}, lit {lit}"
+    );
+    assert_eq!(sum(ground_light(&soft, -0.5, 0.0, 16)), 0.0);
+    // (Just under full: the disc's edge comes in a little aslant.)
+    let clear = sum(ground_light(&soft, 0.5, 0.0, 16));
+    assert!(clear <= lit && clear > 0.99 * lit, "{clear} {lit}");
+    // A bigger sun, a wider penumbra.
+    let big = Tracer::new(&sun_card_scene(40.0, true), (8, 8));
+    assert!(sum(ground_light(&big, -0.3, 0.0, 16)) > 0.0);
+    assert_eq!(sum(ground_light(&soft, -0.3, 0.0, 16)), 0.0);
+}
+
+/// Mean and variance of the brightness of the pixels that see object `id`.
+fn spread_on(s: &Scene, id: u64, w: u32, h: u32, samples: u32) -> (f32, f32) {
+    let t = Tracer::new(s, (w, h));
+    let mut v = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let ray = t.camera_ray(x as f32 + 0.5, y as f32 + 0.5);
+            if t.nearest_hit(&ray).map(|(i, _)| i) == Some(id) {
+                v.push(sum(t.pixel(x, y, samples)));
+            }
+        }
+    }
+    assert!(v.len() > (w * h / 4) as usize, "{} pixels", v.len());
+    let mean = v.iter().sum::<f32>() / v.len() as f32;
+    let var = v.iter().map(|b| (b - mean).powi(2)).sum::<f32>() / v.len() as f32;
+    (mean, var)
+}
+
+/// Black and white checks `cell` across (as a share of the shape's local
+/// size), lit only by ambient.
+fn checks(cell: f32) -> Material {
+    Material {
+        colour: [0.02; 3],
+        colour2: [0.9; 3],
+        pattern: Pattern::Checker,
+        pattern_scale: cell,
+        ..matte(GREY)
+    }
+}
+
+/// A mirror floor of blur `blur` under a wide checker ceiling (checks 3
+/// units across, lit by ambient only).
+fn mirror_scene(blur: f32, on: bool) -> (Scene, u64) {
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 1.5, 4.0),
+        Vec3::new(0.0, 0.0, -1.0),
+        40.0,
+    ));
+    s.sky.sun_strength = 0.0;
+    s.sky.ambient = 1.0;
+    add(
+        &mut s,
+        Shape::Square,
+        place(Vec3::new(0.0, 3.0, 0.0), 200.0),
+        checks(0.015),
+    );
+    let mut m = matte(GREY);
+    m.mirror = 1.0;
+    m.blur = blur;
+    let id = add(&mut s, Shape::Square, place(Vec3::ZERO, 20.0), m);
+    s.effects.blurred_reflections = on;
+    (s, id)
+}
+
+#[test]
+fn blurred_mirror_is_smoother() {
+    let var = |blur: f32, on: bool| {
+        let (s, id) = mirror_scene(blur, on);
+        spread_on(&s, id, 40, 30, 16)
+    };
+    let (m0, sharp) = var(0.0, true);
+    let (_, half) = var(0.5, true);
+    let (m1, full) = var(1.0, true);
+    assert!(
+        sharp > 1.5 * half && half > 1.5 * full,
+        "{sharp} {half} {full}"
+    );
+    // Blur spreads the checks; it doesn't brighten or darken them.
+    assert!((m0 - m1).abs() < 0.1 * m0, "{m0} {m1}");
+    // With the effect off, a blur does nothing.
+    assert_eq!(var(1.0, false).1, sharp);
+}
+
+/// A checker card standing `dist` in front of the camera, filling the
+/// view, focused at 4.
+fn focus_scene(dist: f32, cell: f32, on: bool) -> (Scene, u64) {
+    let mut s = empty(Camera::look_at(Vec3::ZERO, -Vec3::Z, 40.0));
+    s.sky.sun_strength = 0.0;
+    s.sky.ambient = 1.0;
+    let id = add(
+        &mut s,
+        Shape::Square,
+        Transform {
+            pos: Vec3::new(0.0, 0.0, -dist),
+            turn: Vec3::new(90.0, 0.0, 0.0),
+            size: Vec3::splat(dist),
+        },
+        checks(cell),
+    );
+    s.effects.depth_blur = on;
+    s.effects.aperture = 1.0;
+    s.effects.focus = 4.0;
+    (s, id)
+}
+
+#[test]
+fn depth_blur_sharp_at_focus_soft_away() {
+    let var = |dist: f32, cell: f32, on: bool| {
+        let (s, id) = focus_scene(dist, cell, on);
+        spread_on(&s, id, 48, 32, 16).1
+    };
+    // At the focus distance the checks stay sharp.
+    let (near_off, near_on) = (var(4.0, 0.1, false), var(4.0, 0.1, true));
+    assert!(near_on > 0.9 * near_off, "{near_on} vs {near_off}");
+    // Far from it they blur: at 30 the lens spreads a point over about
+    // 2·0.1·26/4 = 1.3 units, more than a check.
+    let (far_off, far_on) = (var(30.0, 0.04, false), var(30.0, 0.04, true));
+    assert!(far_on < 0.5 * far_off, "{far_on} vs {far_off}");
+}
+
+/// No sun; a block on grey ground, lit by the sky (`on`) or ambient.
+fn crevice_scene(on: bool) -> Scene {
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 5.0, 8.0), Vec3::ZERO, 45.0));
+    s.sky.sun_strength = 0.0;
+    s.sky.ambient = 0.5;
+    add(&mut s, Shape::Ground, Transform::default(), matte(GREY));
+    add(
+        &mut s,
+        Shape::Cube,
+        place(Vec3::new(0.0, 1.0, 0.0), 1.0),
+        matte(GREY),
+    );
+    s.effects.sky_light = on;
+    s.effects.sky_light_amount = 1.0;
+    s
+}
+
+#[test]
+fn sky_light_darkens_crevices() {
+    let flat = Tracer::new(&crevice_scene(false), (8, 8));
+    let (c, o) = (
+        sum(ground_light(&flat, 1.05, 0.0, 16)),
+        sum(ground_light(&flat, 8.0, 0.0, 16)),
+    );
+    assert!(c > 0.0 && (c - o).abs() < 1e-6, "ambient is even: {c} {o}");
+    let sky = Tracer::new(&crevice_scene(true), (8, 8));
+    let crevice = sum(ground_light(&sky, 1.05, 0.0, 16));
+    let open = sum(ground_light(&sky, 8.0, 0.0, 16));
+    assert!(open > 0.05, "open ground {open}");
+    assert!(crevice < 0.8 * open, "crevice {crevice}, open {open}");
+    // The amount scales it.
+    let mut half = crevice_scene(true);
+    half.effects.sky_light_amount = 0.5;
+    let h = sum(ground_light(&Tracer::new(&half, (8, 8)), 8.0, 0.0, 16));
+    assert!((h - 0.5 * open).abs() < 1e-4 * open.max(1.0), "{h} {open}");
+}
+
+/// The reference scene with every effect on, a little mirror blur on every
+/// material, and (if `area`) an area light.
+fn effects_scene(area: bool) -> Scene {
+    let mut s = reference_scene();
+    s.effects = crate::scene::Effects {
+        soft_shadows: true,
+        blurred_reflections: true,
+        depth_blur: true,
+        sky_light: true,
+        ..Default::default()
+    };
+    for o in &mut s.objects {
+        o.material.blur = 0.3;
+    }
+    if area {
+        s.add(
+            ObjectKind::Light(crate::scene::Lamp {
+                shape: crate::scene::LampShape::AREA,
+                ..crate::scene::Lamp::point([1.0; 3], 3.0, 10.0)
+            }),
+            place(Vec3::new(0.0, 4.0, 1.0), 1.0),
+            matte(GREY),
+        );
+    }
+    s
+}
+
+#[test]
+fn effects_deterministic() {
+    let s = effects_scene(true);
+    let on = |n: usize| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .unwrap()
+            .install(|| quick(&s, (64, 36), Quality::Good))
+    };
+    let (one, eight) = (on(1), on(8));
+    assert!(one.rgba == eight.rgba, "differs between 1 and 8 threads");
+    // The effects show.
+    let plain = quick(&effects_scene(false), (64, 36), Quality::Good);
+    let mut off = effects_scene(true);
+    off.effects = Default::default();
+    assert!(quick(&off, (64, 36), Quality::Good).rgba != one.rgba);
+    assert!(plain.rgba != one.rgba);
+}
+
+fn timed(s: &Scene) -> Duration {
+    let start = Instant::now();
+    let f = render(
+        s,
+        (1920, 1080),
+        Quality::Good,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .expect("not stopped");
+    assert!(f.done);
+    start.elapsed()
+}
+
+#[test]
+#[ignore]
+fn effects_reference_speed() {
+    let took = timed(&effects_scene(false));
+    eprintln!("reference, all effects, 1920x1080 Good: {took:?}");
+    assert!(took <= Duration::from_secs(120), "took {took:?}");
+}
+
+/// The same with an area light added: not gated, for the record.
+#[test]
+#[ignore]
+fn effects_area_light_speed() {
+    let took = timed(&effects_scene(true));
+    eprintln!("reference, all effects + area light, 1920x1080 Good: {took:?}");
+}
+
+/// The sun's disc is direct light: sky light rays that land on it see the
+/// sky beside it, so a bright sun leaves no specks.
+#[test]
+fn sky_light_skips_the_sun_disc() {
+    let mut s = crevice_scene(true);
+    s.sky.sun_elevation = 90.0;
+    s.sky.sun_strength = 5.0;
+    let t = Tracer::new(&s, (8, 8));
+    let all: Vec<f32> = (0..20_000)
+        .map(|i| sum(t.sky_light(Vec3::new(8.0, 0.0, 0.0), Vec3::Y, 0, Ctx::new(i, 7, 0, 16))))
+        .collect();
+    let mean = all.iter().sum::<f32>() / all.len() as f32;
+    let most = all.iter().cloned().fold(0.0, f32::max);
+    assert!(most < 1.5 * mean, "most {most}, mean {mean}");
+}

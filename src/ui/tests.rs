@@ -100,6 +100,7 @@ fn scene_menu_order() {
             "Rename",
             "Render",
             "Render size…",
+            "Effects…",
             "Save PNG…",
             "Export model…",
             "Undo",
@@ -447,7 +448,17 @@ fn every_bead_and_pill_is_inside_the_oval() {
             e.selected = Some(id);
             e.sizes_open = true;
         }));
-        states.push(Box::new(|e| e.menu = Some(Target::SceneBead)));
+        states.push(Box::new(|e| {
+            e.sizes_open = false;
+            e.effects_open = true;
+            let f = &mut e.scene.as_mut().unwrap().effects;
+            (f.soft_shadows, f.blurred_reflections) = (true, true);
+            (f.depth_blur, f.sky_light) = (true, true);
+        }));
+        states.push(Box::new(|e| {
+            e.effects_open = false;
+            e.menu = Some(Target::SceneBead);
+        }));
         states.push(Box::new(move |e| e.menu = Some(Target::Object(id))));
         states.push(Box::new(move |e| {
             e.renaming = Some((RenameOf::Object(id), "Ball".into()))
@@ -631,6 +642,7 @@ fn material_pill_copy_and_controls() {
             "Gloss",
             "Shine",
             "Mirror",
+            "Reflection blur",
             "See-through",
             "Bend",
             "Bump",
@@ -668,6 +680,7 @@ fn material_pill_copy_and_controls() {
         Control::Gloss,
         Control::Shine,
         Control::Mirror,
+        Control::ReflectionBlur,
         Control::Clear,
         Control::Bend,
         Control::Bump,
@@ -1873,4 +1886,60 @@ fn light_pill_rows() {
         }
     );
     assert_eq!(a.shadow_softness, 0.0);
+}
+
+#[test]
+fn effects_pill_copy() {
+    let (mut e, _d) = open();
+    e.effects_open = true;
+    let s = build(&e, WIN);
+    // All off: the four switches, no numbers.
+    assert_eq!(
+        texts(&s),
+        [
+            "Soft shadows",
+            "Blurred reflections",
+            "Depth blur",
+            "Sky light"
+        ]
+    );
+    for c in [
+        Control::SoftShadows,
+        Control::BlurredReflections,
+        Control::DepthBlur,
+        Control::SkyLight,
+    ] {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+    // Each on shows its numbers under it.
+    let f = &mut e.scene.as_mut().unwrap().effects;
+    (f.soft_shadows, f.depth_blur, f.sky_light) = (true, true, true);
+    let s = build(&e, WIN);
+    assert_eq!(
+        texts(&s),
+        [
+            "Soft shadows",
+            "Sun size  1.0°",
+            "Blurred reflections",
+            "Depth blur",
+            "Blur  0.20",
+            "Focus distance  6.0",
+            "Sky light",
+            "Sky light amount  0.50",
+        ]
+    );
+    for c in [
+        Control::SunSize,
+        Control::Aperture,
+        Control::Focus,
+        Control::SkyLightAmount,
+    ] {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+    // Only the ones that are on.
+    e.scene.as_mut().unwrap().effects.depth_blur = false;
+    let s = build(&e, WIN);
+    assert!(!has(&s, Target::Control(Control::Aperture)));
+    assert!(!has(&s, Target::Control(Control::Focus)));
+    assert!(has(&s, Target::Control(Control::SunSize)));
 }

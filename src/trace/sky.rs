@@ -7,7 +7,7 @@ use crate::scene::sky::Sky;
 use glam::Vec3;
 
 /// Sun disc angular radius, degrees.
-const SUN_RADIUS_DEG: f32 = 0.53;
+pub(super) const SUN_RADIUS_DEG: f32 = 0.53;
 /// Effective path length (world units) used to haze a sky ray at the horizon.
 const SKY_HAZE_LENGTH: f32 = 4000.0;
 /// Fog optical depth scale: density 1 over this many units is ~63 % fog.

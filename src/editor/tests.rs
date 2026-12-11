@@ -207,6 +207,7 @@ fn copy_in_order() {
             "Rename",
             "Render",
             "Render size…",
+            "Effects…",
             "Save PNG…",
             "Export model…",
             "Undo",
@@ -3677,4 +3678,65 @@ fn add_shaped_lights_and_turn_them() {
     // Gel scale has nothing to show without a gel.
     press(&mut e, Control::Gel(crate::scene::Pattern::None));
     assert_eq!(e.number(Control::GelScale), None);
+}
+
+#[test]
+fn effects_are_undoable_scene_edits() {
+    let (mut e, _d) = open();
+    click(&mut e, Target::SceneMenu(SceneAction::RenderSize));
+    click(&mut e, Target::SceneMenu(SceneAction::Effects));
+    assert!(e.effects_open && !e.sizes_open, "one scene pill at a time");
+    let before = scene(&e).effects.clone();
+    assert_eq!(before, crate::scene::Effects::default());
+    type On = fn(&crate::scene::Effects) -> bool;
+    let switches: [(Control, On); 4] = [
+        (Control::SoftShadows, |f| f.soft_shadows),
+        (Control::BlurredReflections, |f| f.blurred_reflections),
+        (Control::DepthBlur, |f| f.depth_blur),
+        (Control::SkyLight, |f| f.sky_light),
+    ];
+    for (c, on) in switches {
+        press(&mut e, c);
+        assert!(on(&scene(&e).effects), "{c:?} on");
+        e.undo();
+        assert!(!on(&scene(&e).effects), "{c:?} undone");
+        press(&mut e, c);
+    }
+    // Numbers, held to their ranges.
+    for (c, v, want) in [
+        (Control::SunSize, 50.0, 10.0),
+        (Control::SunSize, 0.0, 0.1),
+        (Control::Aperture, 2.0, 1.0),
+        (Control::Focus, 0.0, 0.1),
+        (Control::Focus, 5000.0, 1000.0),
+        (Control::SkyLightAmount, -1.0, 0.0),
+        (Control::SkyLightAmount, 0.75, 0.75),
+    ] {
+        type_in(&mut e, c, &v.to_string());
+        assert_eq!(e.number(c), Some(want), "{c:?} {v}");
+    }
+    let f = &scene(&e).effects;
+    assert_eq!(
+        (f.sun_size, f.aperture, f.focus, f.sky_light_amount),
+        (0.1, 1.0, 1000.0, 0.75)
+    );
+    e.undo();
+    assert_eq!(scene(&e).effects.sky_light_amount, 0.0);
+    // Esc closes the pill.
+    e.on(esc(), None);
+    assert!(!e.effects_open);
+}
+
+#[test]
+fn reflection_blur_is_a_material_number() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    e.select(Some(id));
+    assert_eq!(e.number(Control::ReflectionBlur), Some(0.0));
+    e.set_number(Control::ReflectionBlur, 0.4);
+    assert_eq!(scene(&e).get(id).unwrap().material.blur, 0.4);
+    e.set_number(Control::ReflectionBlur, 3.0);
+    assert_eq!(scene(&e).get(id).unwrap().material.blur, 1.0);
+    e.undo();
+    assert_eq!(scene(&e).get(id).unwrap().material.blur, 0.4);
 }

@@ -1,8 +1,10 @@
 //! Whitted shading: local light with sharp shadows, mirror reflection, and
-//! refraction with a Schlick Fresnel term.
+//! refraction with a Schlick Fresnel term; and the render effects (soft sun,
+//! blurred mirrors, sky light) that soften them.
 
 use super::pattern::{bumped_normal, surface_colour};
 use super::sample::{self, rand2, square_grid};
+use super::sky::SUN_RADIUS_DEG;
 use super::{Beam, Ctx, Hit, Lamp, MAX_DEPTH, Ray, Tracer, first_hit};
 use crate::geom::Geom;
 use crate::scene::material::Rgb;
@@ -168,6 +170,42 @@ impl Tracer {
         tr
     }
 
+    /// The sky's light reaching `p` on a surface facing unit `nf`: the
+    /// mean of the sky along cosine-weighted rays (4, 8 or 16 by the
+    /// quality's grid), each blocked or tinted by what's in its way.
+    pub(super) fn sky_light(&self, p: Vec3, nf: Vec3, depth: u32, ctx: Ctx) -> Rgb {
+        // Columns × rows of the stratified rays.
+        let (a, b) = match ctx.grid {
+            0..=2 => (2, 2),
+            3 => (4, 2),
+            _ => (4, 4),
+        };
+        let o = p + nf * EPS;
+        // The sun's disc is already direct light (and would leave specks):
+        // a ray landing on it sees the sky just past its rim.
+        let sun = self.sky.sun_dir();
+        let rim = (SUN_RADIUS_DEG * 1.2).to_radians();
+        let mut c = [0.0f32; 3];
+        for i in 0..a * b {
+            let (u, v) = rand2(ctx.px, ctx.py, ctx.s, depth, sample::SKY + i);
+            let u = ((i % a) as f32 + u) / a as f32;
+            let v = ((i / a) as f32 + v) / b as f32;
+            let d = sample::cosine_hemisphere(nf, u, v);
+            let tr = self.transmit(&Ray { o, d }, f32::INFINITY);
+            if tr != [0.0; 3] {
+                let cos = d.dot(sun);
+                let look = if cos > rim.cos() {
+                    let side = (d - sun * cos).normalize_or(sample::basis(sun).0);
+                    sun * rim.cos() + side * rim.sin()
+                } else {
+                    d
+                };
+                add(&mut c, mul(self.sky.background(o, look), tr));
+            }
+        }
+        scale(c, 1.0 / (a * b) as f32)
+    }
+
     /// `shade`, skipping secondary rays that would add less than `MIN_WEIGHT`
     /// to a pixel already weighted by `weight`.
     fn trace(&self, ray: &Ray, depth: u32, weight: f32, ctx: Ctx) -> Rgb {
@@ -235,7 +273,11 @@ impl Tracer {
         let mut c = [0.0f32; 3];
         if kd > 0.0 || m.gloss > 0.0 {
             let v = -ray.d;
-            let mut diffuse = amb;
+            // Sky light (when on) replaces the even ambient.
+            let mut diffuse = match self.fx.sky_light {
+                Some(amount) => scale(self.sky_light(p, nf, depth, ctx), amount),
+                None => amb,
+            };
             let mut spec = [0.0f32; 3];
             let sun = self
                 .sun_on
@@ -271,8 +313,19 @@ impl Tracer {
                     add(&mut spec, scale(lc, s));
                 }
             };
-            if let Some((l, colour)) = sun {
-                light(l, colour, f32::INFINITY);
+            match (sun, self.fx.sun_half) {
+                // Soft shadows: over the sun's disc, n×n cells.
+                (Some((l, colour)), Some(half)) => {
+                    let n = ctx.grid.clamp(1, 4);
+                    let colour = scale(colour, 1.0 / (n * n) as f32);
+                    for i in 0..n * n {
+                        let r = rand2(ctx.px, ctx.py, ctx.s, depth, sample::SUN + i);
+                        let (u, v) = square_grid(n, i, r);
+                        light(sample::cone(l, half, u, v), colour, f32::INFINITY);
+                    }
+                }
+                (Some((l, colour)), None) => light(l, colour, f32::INFINITY),
+                (None, _) => {}
             }
             for (k, lamp) in self.lamps.iter().enumerate() {
                 lamp_light(lamp, k as u32, p, depth, ctx, &mut light);
@@ -285,6 +338,16 @@ impl Tracer {
             let mut r = reflect(ray.d, n);
             if r.dot(nf) <= 0.0 {
                 r = reflect(ray.d, nf);
+            }
+            // A blurred mirror: anywhere in a cone of blur·20° round it,
+            // but never into the surface.
+            if self.fx.blurred && m.blur > 0.0 {
+                let half = (m.blur.clamp(0.0, 1.0) * 10.0).to_radians();
+                let (u, v) = rand2(ctx.px, ctx.py, ctx.s, depth, sample::MIRROR);
+                let j = sample::cone(r, half, u, v);
+                if j.dot(nf) > 0.0 {
+                    r = j;
+                }
             }
             let rc = self.trace(&Ray { o: off(r), d: r }, depth + 1, weight * refl_w, ctx);
             let tint = if m.metal { surf } else { [1.0; 3] };
