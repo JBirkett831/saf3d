@@ -4727,3 +4727,116 @@ fn new_slab_floor_is_smooth() {
         &odd[..odd.len().min(5)]
     );
 }
+
+/// The new scene's sphere with a cube (over its front right, half out of
+/// it) grouped: (group, sphere, cube). Nothing is selected.
+fn sphere_and_cube(e: &mut Editor) -> (u64, u64, u64) {
+    let ball = sphere(e);
+    let cube = e.scene.as_mut().unwrap().add(
+        ObjectKind::Shape(Shape::Cube),
+        crate::scene::Transform {
+            pos: Vec3::new(0.9, 1.0, 0.6),
+            size: Vec3::splat(0.6),
+            ..Default::default()
+        },
+        crate::scene::presets::preset("Gold").unwrap(),
+    );
+    e.selected = Some(ball);
+    e.also = vec![cube];
+    e.group_selection();
+    let g = e.selected.unwrap();
+    e.selected = None;
+    e.also.clear();
+    (g, ball, cube)
+}
+
+#[test]
+fn combine_undo_ungroup_duplicate() {
+    use crate::scene::Combine;
+    let (mut e, _d) = open();
+    let (g, ball, cube) = sphere_and_cube(&mut e);
+    e.set_tool(Some(Tool::Select));
+    // A chip is one step; undo and redo walk it.
+    e.selected = Some(cube);
+    let steps = e.undo.len();
+    press(&mut e, Control::Combine(Combine::Cuts));
+    assert_eq!(obj(&e, cube).combine, Combine::Cuts);
+    assert_eq!(e.undo.len(), steps + 1);
+    press(&mut e, Control::Combine(Combine::Cuts));
+    assert_eq!(e.undo.len(), steps + 1, "no change, no step");
+    e.undo();
+    assert_eq!(obj(&e, cube).combine, Combine::Normal);
+    e.redo();
+    assert_eq!(obj(&e, cube).combine, Combine::Cuts);
+    e.selected = Some(ball);
+    press(&mut e, Control::Combine(Combine::Joins));
+    assert_eq!(obj(&e, ball).combine, Combine::Joins);
+    // Not for a top-level thing, nor a flat one.
+    let top = ground(&e);
+    e.selected = Some(top);
+    press(&mut e, Control::Combine(Combine::Cuts));
+    assert_eq!(obj(&e, top).combine, Combine::Normal);
+
+    // Picking the solid: where the cube cuts the sphere, the click goes
+    // into the cavity, onto the cut face (the cube's back, at z = 0): it
+    // selects the group; Alt+click the cube.
+    let at = scr(&e, Vec3::new(0.5, 1.0, 0.0));
+    assert_eq!(e.pick(at), Some(cube));
+    e.selected = None;
+    e.on(down(at), None);
+    up(&mut e, at);
+    assert_eq!(e.selected, Some(g));
+    let alt = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    e.selected = None;
+    e.on(
+        Input::Down {
+            at,
+            button: Button::Primary,
+            mods: alt,
+        },
+        None,
+    );
+    up(&mut e, at);
+    assert_eq!(e.selected, Some(cube));
+    // Where the cube sticks out of the sphere it is only a cutter: the
+    // click goes through it, to the ground.
+    let out = scr(&e, Vec3::new(1.3, 1.0, 1.2));
+    assert_eq!(e.pick(out), Some(ground(&e)));
+    let t = crate::trace::Tracer::new(scene(&e), (64, 36));
+    assert_eq!(
+        t.nearest_hit(&e.view.ray_at(out, WIN)).unwrap().0,
+        ground(&e)
+    );
+
+    // A copy of the group keeps its booleans, so its solid works.
+    e.selected = Some(g);
+    let before = scene(&e).objects.len();
+    e.object_action(g, ObjectAction::Duplicate);
+    assert_eq!(scene(&e).objects.len(), before + 3);
+    let copy = e.selected.unwrap();
+    assert_ne!(copy, g);
+    let s = scene(&e);
+    let kids: Vec<Combine> = s
+        .children(copy)
+        .iter()
+        .map(|k| s.get(*k).unwrap().combine)
+        .collect();
+    assert_eq!(kids, vec![Combine::Joins, Combine::Cuts]);
+    let plan = crate::trace::csg::Plan::new(s);
+    assert!(plan.solid[s.objects.iter().position(|o| o.id == copy).unwrap()]);
+
+    // Ungrouping frees them as Normal things, in the one step.
+    let steps = e.undo.len();
+    e.ungroup(g);
+    assert_eq!(e.undo.len(), steps + 1);
+    assert!(scene(&e).get(g).is_none());
+    assert_eq!(obj(&e, ball).combine, Combine::Normal);
+    assert_eq!(obj(&e, cube).combine, Combine::Normal);
+    e.undo();
+    assert_eq!(obj(&e, ball).parent, Some(g));
+    assert_eq!(obj(&e, cube).combine, Combine::Cuts);
+    assert_eq!(obj(&e, ball).combine, Combine::Joins);
+}

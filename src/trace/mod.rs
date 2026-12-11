@@ -1,6 +1,7 @@
 //! The ray tracer: a prepared scene (`Tracer`), Whitted shading (`shade.rs`),
 //! and the progressive multi-core render.
 
+pub mod csg;
 pub mod noise;
 pub mod pattern;
 pub mod ray;
@@ -45,6 +46,14 @@ struct Obj {
     /// The medium filling it (a closed shape whose material, or a
     /// terrain's Flats, has a volume): it has no surface then.
     vol: Option<Volume>,
+    /// Part of a solid ([`csg::Solid`]): traced only through it.
+    member: bool,
+}
+
+impl csg::Leaves for [Obj] {
+    fn leaf(&self, i: usize) -> (&Prepared, &Geom) {
+        (&self[i].p, &self[i].geom)
+    }
 }
 
 impl Obj {
@@ -301,6 +310,9 @@ impl Fx {
 /// A scene prepared for tracing at one picture size.
 pub struct Tracer {
     objs: Vec<Obj>,
+    /// The groups with booleans, each traced as one solid of its members
+    /// (which are in `objs`, marked).
+    solids: Vec<csg::Solid>,
     /// Indices into `objs` of the Ground and Water half-spaces.
     planes: Vec<usize>,
     /// Indices into `objs` of the volume objects.
@@ -329,6 +341,9 @@ impl Tracer {
         let mut objs = Vec::new();
         let mut lamps = Vec::new();
         let lay = scene.layout();
+        let plan = csg::Plan::new(scene);
+        // Each object's index in `objs`, for the solids.
+        let mut obj_at = vec![None; scene.objects.len()];
         for (i, o) in scene.objects.iter().enumerate() {
             if !lay.shown[i] {
                 continue;
@@ -353,6 +368,7 @@ impl Tracer {
                         if vol.is_none() && matches!(kind, ObjectKind::Shape(Shape::CloudPlane)) {
                             continue;
                         }
+                        obj_at[i] = Some(objs.len());
                         objs.push(Obj {
                             p: Prepared::new(o.id, &geom, world),
                             geom,
@@ -360,15 +376,28 @@ impl Tracer {
                             m: o.material.clone(),
                             look,
                             vol,
+                            member: plan.member(i),
                         });
                     }
+                }
+            }
+        }
+        let mut solids = Vec::new();
+        if !plan.is_empty() {
+            for g in plan.tops() {
+                let leaf = |i: usize| obj_at[i];
+                if let Some(mut s) = csg::Solid::build(&plan, scene, g, &leaf, objs.as_slice()) {
+                    s.filled = objs[s.first].vol.is_some();
+                    solids.push(s);
                 }
             }
         }
         let planes = (0..objs.len())
             .filter(|&i| matches!(objs[i].geom, Geom::Prim(Shape::Ground | Shape::Water)))
             .collect();
-        let vols = (0..objs.len()).filter(|&i| objs[i].vol.is_some()).collect();
+        let vols = (0..objs.len())
+            .filter(|&i| objs[i].vol.is_some() && !objs[i].member)
+            .collect();
         let sky = SkyShade::new(&scene.sky);
         let sun_on = sky.sun_light().iter().any(|c| *c > 0.0);
         let moon = sky
@@ -379,6 +408,7 @@ impl Tracer {
         let (right, up, fwd) = scene.camera.ray_basis(w / h);
         Tracer {
             objs,
+            solids,
             planes,
             vols,
             deck: volume::Deck::new(&scene.sky),
@@ -399,6 +429,13 @@ impl Tracer {
     #[cfg(test)]
     pub(crate) fn nearest_hit(&self, ray: &Ray) -> Option<(u64, f32)> {
         self.nearest(ray).map(|(i, h, _)| (self.objs[i].p.id, h.t))
+    }
+
+    /// The nearest hit's object id, the hit, and whether the ray was inside.
+    #[cfg(test)]
+    pub(crate) fn nearest_detail(&self, ray: &Ray) -> Option<(u64, Hit, bool)> {
+        self.nearest(ray)
+            .map(|(i, h, inside)| (self.objs[i].p.id, h, inside))
     }
 
     /// The surface colour where `ray` first hits, unlit.

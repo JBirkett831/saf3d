@@ -9,10 +9,11 @@ use crate::{
         text_edit::{font_name, solid},
     },
     scene::{
-        Align, BEVEL_STYLES, BevelStyle, Brush, Drive, Lamp, LampShape, MAX_LAYERS, Mapping,
-        Material, Object, ObjectKind, Pattern, Quality, Shape, Style, TerrainSpec, TextSpec,
-        presets,
+        Align, BEVEL_STYLES, BevelStyle, Brush, Combine, Drive, Lamp, LampShape, MAX_LAYERS,
+        Mapping, Material, Object, ObjectKind, Pattern, Quality, Shape, Style, TerrainSpec,
+        TextSpec, presets,
     },
+    trace::csg,
     ui::{
         balls::{PREVIEW_KEY, ball_key},
         build::{B, PAD, Place, ROW, Row, button, num, toggle},
@@ -34,6 +35,14 @@ pub const PATTERNS: [(Pattern, &str); 10] = [
     (Pattern::Rust, "Rust"),
     (Pattern::Stripes, "Stripes"),
     (Pattern::Rings, "Rings"),
+];
+
+/// The Combine row's chips, in order.
+const COMBINES: [(Combine, &str); 4] = [
+    (Combine::Normal, "Normal"),
+    (Combine::Cuts, "Cuts"),
+    (Combine::Joins, "Joins"),
+    (Combine::KeepsOverlap, "Keeps overlap"),
 ];
 
 const QUALITIES: [(Quality, &str); 3] = [
@@ -470,6 +479,20 @@ impl B<'_> {
                 CHIPS_PER_LINE,
             ));
         }
+        let combines = ed.scene.as_ref().is_some_and(|s| csg::combinable(s, o.id));
+        if combines {
+            rows.push(Row::ChipLines(
+                "Combine",
+                COMBINES
+                    .iter()
+                    .map(|(c, name)| {
+                        let t = Target::Control(Control::Combine(*c));
+                        (name.to_string(), t, o.combine == *c)
+                    })
+                    .collect(),
+                2,
+            ));
+        }
         match &o.kind {
             ObjectKind::Light(l) => rows.extend(light_rows(ed, l)),
             ObjectKind::Terrain(_) => rows.extend(look_rows(o)),
@@ -486,7 +509,7 @@ impl B<'_> {
                 ));
             }
         }
-        let w = if solid(&o.kind).is_some() || many || (lamp && !point) {
+        let w = if solid(&o.kind).is_some() || many || combines || (lamp && !point) {
             300.0
         } else {
             270.0

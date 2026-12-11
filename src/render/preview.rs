@@ -14,13 +14,13 @@ use crate::geom::terrain_mesh::terrain_mesh;
 use crate::geom::{Geom, Picture, geom_key, geom_of, texture_of};
 use crate::mesh::{Mesh, mesh_for};
 use crate::scene::{
-    Drive, LampShape, Layout, Mapping, Material, Object, ObjectKind, Pattern, Rgb, Scene, Shape,
-    TerrainLook,
+    Combine, Drive, LampShape, Layout, Mapping, Material, Object, ObjectKind, Pattern, Rgb, Scene,
+    Shape, TerrainLook,
 };
 use crate::terrain::{self, Heights};
-use crate::trace::Frame;
 use crate::trace::shapes::layer_thickness;
 use crate::trace::sky::SkyShade;
+use crate::trace::{Frame, csg};
 use crate::view::{View, render_rect};
 
 /// Put in front of every shader source.
@@ -718,6 +718,7 @@ impl Preview {
         // One pass for every object's place, not a scan per object.
         let lay = scene.layout();
         let chosen = selection(scene, selected);
+        let plan = csg::Plan::new(scene);
         for (i, o) in scene.objects.iter().enumerate() {
             if !lay.shown[i] {
                 continue;
@@ -726,7 +727,8 @@ impl Preview {
                 o.kind,
                 ObjectKind::Shape(Shape::Ground | Shape::Water | Shape::Slab | Shape::CloudPlane)
             );
-            let vol = volume_look(&o.kind, &o.material);
+            // Cutters and overlaps show see-through, over a volume's look.
+            let vol = combine_look(&plan, i).or_else(|| volume_look(&o.kind, &o.material));
             // A cloud plane is only its cloud (as traced).
             if vol.is_none() && matches!(o.kind, ObjectKind::Shape(Shape::CloudPlane)) {
                 continue;
@@ -1449,6 +1451,20 @@ fn volume_look(kind: &ObjectKind, m: &Material) -> Option<(Rgb, f32)> {
     Some((v.colour, 1.0 - (-v.density.max(0.0) * 0.5).exp()))
 }
 
+/// A cutter draws see-through red, an overlap see-through blue (as
+/// [`volume_look`]'s colour and alpha), so what they shape stays in view.
+pub(crate) fn combine_look(plan: &csg::Plan, i: usize) -> Option<(Rgb, f32)> {
+    match plan.tint(i)? {
+        Combine::Cuts => Some((CUTS_TINT, 0.25)),
+        Combine::KeepsOverlap => Some((OVERLAP_TINT, 0.25)),
+        _ => None,
+    }
+}
+
+/// The preview's cutter red and overlap blue (linear).
+const CUTS_TINT: Rgb = [0.85, 0.06, 0.05];
+const OVERLAP_TINT: Rgb = [0.05, 0.2, 0.85];
+
 /// Drawn blended, after the solid shapes.
 fn see_through(m: &Material) -> bool {
     m.clear > 0.0 && m.mirror < 1.0
@@ -1868,6 +1884,42 @@ mod tests {
         // The shader takes it as the alpha.
         assert!(MESH_ONLY.contains(&"opacity"));
         assert!(PREVIEW_FRAG.contains("if (opacity >= 0.0)"));
+    }
+
+    #[test]
+    fn cutters_red_overlaps_blue_see_through() {
+        use crate::scene::{Combine, ObjectKind, Transform};
+        let mut s = crate::scene::new_scene();
+        let mut add = |k| s.add(k, Transform::default(), Material::default());
+        let (a, b, c, d) = (
+            add(ObjectKind::Shape(Shape::Cube)),
+            add(ObjectKind::Shape(Shape::Sphere)),
+            add(ObjectKind::Shape(Shape::Cone)),
+            add(ObjectKind::Shape(Shape::Disc)),
+        );
+        let (sub, x) = (add(ObjectKind::Group), add(ObjectKind::Shape(Shape::Cube)));
+        let g = add(ObjectKind::Group);
+        let set = |s: &mut Scene, id, up, c| {
+            let o = s.get_mut(id).unwrap();
+            o.parent = Some(up);
+            o.combine = c;
+        };
+        set(&mut s, a, g, Combine::Joins);
+        set(&mut s, b, g, Combine::Cuts);
+        set(&mut s, c, g, Combine::KeepsOverlap);
+        set(&mut s, d, g, Combine::Cuts);
+        set(&mut s, sub, g, Combine::Cuts);
+        set(&mut s, x, sub, Combine::Joins);
+        let plan = csg::Plan::new(&s);
+        let look = |id| combine_look(&plan, s.objects.iter().position(|o| o.id == id).unwrap());
+        assert_eq!(look(a), None);
+        assert_eq!(look(b), Some((CUTS_TINT, 0.25)));
+        assert_eq!(look(c), Some((OVERLAP_TINT, 0.25)));
+        // A flat thing can't cut: drawn as itself.
+        assert_eq!(look(d), None);
+        // A joined part of a cutting sub-group cuts.
+        assert_eq!(look(x), Some((CUTS_TINT, 0.25)));
+        const { assert!(CUTS_TINT[0] > 5.0 * CUTS_TINT[2] && OVERLAP_TINT[2] > 4.0 * OVERLAP_TINT[0]) };
     }
 
     #[test]

@@ -3172,3 +3172,413 @@ fn sky3d_reference_speed() {
     eprintln!("reference + sky 3D clouds, 1920x1080 Good: {took:?}");
     assert!(took <= Duration::from_secs(90), "took {took:?}");
 }
+
+// ---- Booleans --------------------------------------------------------------------
+
+const GREEN: Rgb = [0.03, 0.8, 0.03];
+
+/// A group at `at` holding `kids` with their Combine; returns its id.
+fn group_of(s: &mut Scene, at: Transform, kids: &[(u64, crate::scene::Combine)]) -> u64 {
+    let g = s.add(ObjectKind::Group, at, Material::default());
+    for (k, c) in kids {
+        let o = s.get_mut(*k).unwrap();
+        o.parent = Some(g);
+        o.combine = *c;
+    }
+    g
+}
+
+fn down_at(x: f32, z: f32) -> Ray {
+    Ray {
+        o: Vec3::new(x, 5.0, z),
+        d: Vec3::NEG_Y,
+    }
+}
+
+/// A red cube (−1..1) with a green sphere (radius 0.8 at its top face's
+/// centre) cutting it: (scene, cube, sphere).
+fn cut_cube() -> (Scene, u64, u64) {
+    use crate::scene::Combine::{Cuts, Joins};
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 4.0, 4.0), Vec3::ZERO, 40.0));
+    let cube = add(&mut s, Shape::Cube, place(Vec3::ZERO, 1.0), matte(RED));
+    let ball = add(
+        &mut s,
+        Shape::Sphere,
+        place(Vec3::new(0.0, 1.0, 0.0), 0.8),
+        matte(GREEN),
+    );
+    group_of(&mut s, Transform::default(), &[(cube, Joins), (ball, Cuts)]);
+    (s, cube, ball)
+}
+
+#[test]
+fn cut_cube_by_sphere_shows_cavity() {
+    let (s, cube, ball) = cut_cube();
+    let t = Tracer::new(&s, (64, 36));
+    // Straight down the middle: into the cavity, onto its floor (the
+    // sphere's inside, at y = 0.2), not the sphere's top at 1.8.
+    let (id, h, inside) = t.nearest_detail(&down_at(0.0, 0.0)).expect("the cavity");
+    assert_eq!(id, ball);
+    assert!((h.t - 4.8).abs() < 1e-3, "{}", h.t);
+    assert!(!inside, "entering the solid at the cavity floor");
+    // The cut face looks out of the solid: up, toward the ray.
+    assert!(h.n.y > 0.99, "{:?}", h.n);
+    // Beside the cavity, the cube's top.
+    let (id, h, _) = t.nearest_detail(&down_at(0.9, 0.9)).expect("the top");
+    assert_eq!(id, cube);
+    assert!((h.t - 4.0).abs() < 1e-3);
+    // Nothing of the sphere stands above the cube.
+    let (id, _, _) = t.nearest_detail(&down_at(0.6, 0.0)).expect("the cavity");
+    assert_eq!(id, ball);
+    let p = down_at(0.6, 0.0).at(t.nearest_hit(&down_at(0.6, 0.0)).unwrap().1);
+    assert!(p.y < 1.0, "{p:?}");
+    // Light gets out of the cavity through its mouth (shadows use the
+    // same solid); out of the cube's side it doesn't.
+    let up = Ray {
+        o: Vec3::new(0.0, 0.5, 0.0),
+        d: Vec3::Y,
+    };
+    assert_eq!(t.transmit(&up, f32::INFINITY), [1.0; 3]);
+    let side = Ray {
+        o: Vec3::new(0.0, 0.5, 0.0),
+        d: Vec3::X,
+    };
+    assert_eq!(t.transmit(&side, f32::INFINITY), [0.0; 3]);
+    // A picture of it is finite and shows both colours.
+    let img = image(&s, 64, 36);
+    assert!(img.iter().all(|c| finite(*c)));
+    assert!(img.iter().any(|c| is_red(*c)));
+    assert!(img.iter().any(|c| c[1] > 2.0 * c[0] && c[1] > 2.0 * c[2]));
+}
+
+#[test]
+fn cut_surface_takes_cutter_material() {
+    let (s, _, _) = cut_cube();
+    let t = Tracer::new(&s, (64, 36));
+    let floor = t.hit_colour(&down_at(0.0, 0.0)).unwrap();
+    assert_eq!(floor, GREEN);
+    let top = t.hit_colour(&down_at(0.9, 0.9)).unwrap();
+    assert_eq!(top, RED);
+    // A group of cuts alone shows nothing.
+    let mut only = s.clone();
+    for o in &mut only.objects {
+        if o.parent.is_some() {
+            o.combine = crate::scene::Combine::Cuts;
+        }
+    }
+    let t = Tracer::new(&only, (64, 36));
+    assert!(t.nearest_hit(&down_at(0.0, 0.0)).is_none());
+    assert!(t.nearest_hit(&down_at(0.9, 0.9)).is_none());
+}
+
+#[test]
+fn overlap_sphere_cube_is_lens() {
+    use crate::scene::Combine::KeepsOverlap;
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, 40.0));
+    let ball = add(&mut s, Shape::Sphere, place(Vec3::ZERO, 1.0), matte(RED));
+    let cube = add(
+        &mut s,
+        Shape::Cube,
+        place(Vec3::new(1.0, 0.0, 0.0), 1.0),
+        matte(GREEN),
+    );
+    group_of(
+        &mut s,
+        Transform::default(),
+        &[(ball, KeepsOverlap), (cube, KeepsOverlap)],
+    );
+    let t = Tracer::new(&s, (64, 36));
+    let toward = |x: f32| Ray {
+        o: Vec3::new(x, 0.0, 6.0),
+        d: Vec3::NEG_Z,
+    };
+    // In both: the sphere's face.
+    let (id, h, _) = t.nearest_detail(&toward(0.5)).expect("the overlap");
+    assert_eq!(id, ball);
+    assert!((h.t - (6.0 - 0.75f32.sqrt())).abs() < 1e-3, "{}", h.t);
+    // In one only: nothing.
+    assert!(t.nearest_hit(&toward(-0.5)).is_none());
+    assert!(t.nearest_hit(&toward(1.5)).is_none());
+    // From −x: the cube's face at x = 0 bounds it.
+    let along = Ray {
+        o: Vec3::new(-5.0, 0.0, 0.0),
+        d: Vec3::X,
+    };
+    let (id, h, _) = t.nearest_detail(&along).expect("the flat side");
+    assert_eq!(id, cube);
+    assert!((h.t - 5.0).abs() < 1e-3);
+    assert!(h.n.x < -0.99);
+}
+
+#[test]
+fn joins_union() {
+    use crate::scene::Combine::{Joins, Normal};
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, 40.0));
+    let a = add(&mut s, Shape::Sphere, place(Vec3::ZERO, 1.0), matte(RED));
+    let b = add(
+        &mut s,
+        Shape::Sphere,
+        place(Vec3::new(1.0, 0.0, 0.0), 1.0),
+        matte(GREEN),
+    );
+    let c = add(
+        &mut s,
+        Shape::Cube,
+        place(Vec3::new(0.0, 0.0, 0.5), 0.2),
+        matte(GREY),
+    );
+    group_of(
+        &mut s,
+        Transform::default(),
+        &[(a, Joins), (b, Joins), (c, Normal)],
+    );
+    let t = Tracer::new(&s, (64, 36));
+    // From a's centre toward b: a's own surface inside b is gone; the ray
+    // leaves through b's far side.
+    let out = Ray {
+        o: Vec3::ZERO,
+        d: Vec3::X,
+    };
+    let (id, h, inside) = t.nearest_detail(&out).expect("b's far side");
+    assert_eq!(id, b);
+    assert!((h.t - 2.0).abs() < 1e-3, "{}", h.t);
+    assert!(inside);
+    // From outside along x: a's near side.
+    let along = Ray {
+        o: Vec3::new(-5.0, 0.0, 0.0),
+        d: Vec3::X,
+    };
+    let (id, h, _) = t.nearest_detail(&along).unwrap();
+    assert_eq!((id, (h.t - 4.0).abs() < 1e-3), (a, true));
+    // A Normal member is itself, inside the union or not.
+    let (id, _, _) = t
+        .nearest_detail(&Ray {
+            o: Vec3::new(0.0, 0.0, 0.0),
+            d: Vec3::Z,
+        })
+        .unwrap();
+    assert_eq!(id, c);
+    // A sub-group with booleans takes part as one solid: here it cuts.
+    use crate::scene::Combine::Cuts;
+    let mut n = s.clone();
+    n.get_mut(c).unwrap().combine = Normal;
+    let d = add(
+        &mut n,
+        Shape::Sphere,
+        place(Vec3::new(1.0, 0.0, 0.0), 0.5),
+        matte(GREY),
+    );
+    let e = add(
+        &mut n,
+        Shape::Cube,
+        place(Vec3::new(1.0, 0.0, 0.0), 0.3),
+        matte(GREY),
+    );
+    let inner = group_of(&mut n, Transform::default(), &[(d, Joins), (e, Cuts)]);
+    let outer = n
+        .objects
+        .iter()
+        .find(|o| o.kind == ObjectKind::Group)
+        .unwrap()
+        .id;
+    let g = n.get_mut(inner).unwrap();
+    g.parent = Some(outer);
+    g.combine = Cuts;
+    let t = Tracer::new(&n, (64, 36));
+    // Down x = 1.4 through b: the sub-solid (d less e) cuts a shell from
+    // 0.3 out to 0.5 round b's centre.
+    let ray = Ray {
+        o: Vec3::new(1.4, 0.0, 5.0),
+        d: Vec3::NEG_Z,
+    };
+    let (id, h, _) = t.nearest_detail(&ray).unwrap();
+    assert_eq!(id, b);
+    assert!((h.t - (5.0 - 0.84f32.sqrt())).abs() < 1e-3, "{}", h.t);
+    // Down x = 1.0: b, then the shell's cut; past it the cube e (not a
+    // cutter of b any more, since e is cut from d) leaves b whole there.
+    let ray = Ray {
+        o: Vec3::new(1.0, 0.0, 5.0),
+        d: Vec3::NEG_Z,
+    };
+    let spans_hit = t.nearest_detail(&ray).unwrap();
+    assert_eq!(spans_hit.0, b);
+    assert!((spans_hit.1.t - 4.0).abs() < 1e-3);
+    let inside = Ray {
+        o: Vec3::new(1.0, 0.0, 0.7),
+        d: Vec3::NEG_Z,
+    };
+    // From inside b (above the shell), the shell's outer face (d's,
+    // turned round: out of the solid, into the shell) is next, at z = 0.5.
+    let (id, h, inside_b) = t.nearest_detail(&inside).unwrap();
+    assert_eq!(id, d);
+    assert!((h.t - 0.2).abs() < 1e-3, "{}", h.t);
+    assert!(inside_b);
+    assert!(h.n.z < -0.99, "{:?}", h.n);
+}
+
+/// A slot cut clean through a cube, its faces on the cube's (top, front
+/// and back), the whole group turned and moved so nothing lines up
+/// exactly: the slot shows its floor, with at most a thin seam, and the
+/// picture has no NaN, opaque or glass.
+#[test]
+fn csg_coincident_and_glass() {
+    use crate::scene::Combine::{Cuts, Joins};
+    let build = |base: Material| {
+        let mut s = empty(Camera::look_at(
+            Vec3::new(0.3, 4.0, 3.5),
+            Vec3::new(0.3, 0.6, 0.0),
+            40.0,
+        ));
+        let cube = add(&mut s, Shape::Cube, place(Vec3::ZERO, 0.7), base);
+        let slot = s.add(
+            ObjectKind::Shape(Shape::Cube),
+            // Turned a quarter, so its faces' sums round differently.
+            Transform {
+                pos: Vec3::new(0.0, 0.35, 0.0),
+                turn: Vec3::new(0.0, 90.0, 0.0),
+                size: Vec3::new(0.7, 0.35, 0.35),
+            },
+            matte(GREEN),
+        );
+        let at = Transform {
+            pos: Vec3::new(0.3, 0.6, -0.1),
+            turn: Vec3::new(13.0, 33.0, 7.0),
+            size: Vec3::splat(1.0),
+        };
+        let g = group_of(&mut s, at, &[(cube, Joins), (slot, Cuts)]);
+        (s, g, cube, slot)
+    };
+    let (s, g, cube, slot) = build(matte(RED));
+    let t = Tracer::new(&s, (64, 36));
+    let world = s.world_matrix(g);
+    let along = |v: Vec3| world.transform_vector3(v).normalize();
+    // Down into the slot over a grid: its floor (the cutter's), never the
+    // cube's top.
+    let (mut seam, mut n) = (0, 0);
+    for i in 0..30 {
+        for j in 0..60 {
+            let x = -0.34 + 0.68 * i as f32 / 29.0;
+            let z = -0.69 + 1.38 * j as f32 / 59.0;
+            let o = world.transform_point3(Vec3::new(x, 3.0, z));
+            let ray = Ray {
+                o,
+                d: along(Vec3::NEG_Y),
+            };
+            n += 1;
+            match t.nearest_detail(&ray) {
+                Some((id, h, _)) if id == slot && (h.t - 3.0).abs() < 1e-3 => {}
+                Some((id, _, _)) => {
+                    assert!(id == cube || id == slot);
+                    seam += 1;
+                }
+                None => seam += 1,
+            }
+        }
+    }
+    assert!(seam * 100 <= n, "{seam} of {n} rays missed the slot floor");
+    // Along the slot (in through its open end, on the front face): clear
+    // through, nothing in the way.
+    let (mut blocked, mut m) = (0, 0);
+    for i in 1..10 {
+        for j in 1..10 {
+            let local = Vec3::new(-0.35 + 0.07 * i as f32, 0.07 * j as f32, 4.0);
+            let o = world.transform_point3(local);
+            m += 1;
+            if t.nearest_hit(&Ray {
+                o,
+                d: along(Vec3::NEG_Z),
+            })
+            .is_some()
+            {
+                blocked += 1;
+            }
+        }
+    }
+    assert!(
+        blocked * 100 <= m,
+        "{blocked} of {m} rays met a face in the slot"
+    );
+    // No NaN, opaque or glass.
+    for base in [matte(RED), preset("Glass").unwrap()] {
+        let (s, ..) = build(base);
+        let f = quick(&s, (64, 36), Quality::Good);
+        let img = image(&s, 64, 36);
+        assert!(img.iter().all(|c| finite(*c)), "a NaN or negative");
+        let green = |p: &[u8]| u16::from(p[1]) > 2 * u16::from(p[0].max(1));
+        assert!(f.rgba.chunks(4).any(green));
+    }
+}
+
+/// A fog cube cut by a sphere: the fog fills the cube less the sphere.
+#[test]
+fn csg_volume_fills_the_solid() {
+    let (mut s, cube, _) = cut_cube();
+    s.get_mut(cube).unwrap().material.volume = Some(crate::scene::Volume {
+        density: 3.0,
+        colour: [1.0; 3],
+        patchiness: 0.0,
+    });
+    let t = Tracer::new(&s, (64, 36));
+    // No surface at all: the fog has none, and the cut face is the fog's.
+    assert!(t.nearest_hit(&down_at(0.0, 0.0)).is_none());
+    // Down the middle the fog runs from the cavity's floor (y = 0.2) to
+    // the cube's bottom: 1.2 deep. Beside the cavity, 2.
+    let mid = t.transmit(&down_at(0.0, 0.0), f32::INFINITY)[0];
+    let edge = t.transmit(&down_at(0.9, 0.9), f32::INFINITY)[0];
+    assert!((mid - (-3.0f32 * 1.2).exp()).abs() < 0.01, "{mid}");
+    assert!((edge - (-3.0f32 * 2.0).exp()).abs() < 0.01, "{edge}");
+    // Seen, it is there: white fog in front of the sky.
+    let fog = t.shade(&down_at(0.9, 0.9), 0);
+    let mut bare = s.clone();
+    bare.objects.retain(|o| o.parent.is_none());
+    let sky = Tracer::new(&bare, (64, 36)).shade(&down_at(0.9, 0.9), 0);
+    assert!(fog != sky, "{fog:?} vs {sky:?}");
+}
+
+/// The reference scene plus a cube cut by 3 spheres and a sphere–cube
+/// overlap, 1920×1080 Good, in at most 30 s. `cargo test --release
+/// csg_reference_speed -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn csg_reference_speed() {
+    use crate::scene::Combine::{Cuts, Joins, KeepsOverlap};
+    let mut s = reference_scene();
+    let p = |n: &str| preset(n).unwrap();
+    let cube = add(
+        &mut s,
+        Shape::Cube,
+        place(Vec3::new(0.0, 0.8, 0.5), 0.7),
+        p("Marble"),
+    );
+    let mut kids = vec![(cube, Joins)];
+    for (x, y, z) in [(0.7, 1.5, 0.5), (-0.7, 0.8, 1.2), (0.0, 0.1, 1.2)] {
+        let b = add(
+            &mut s,
+            Shape::Sphere,
+            place(Vec3::new(x, y, z), 0.5),
+            p("Gold"),
+        );
+        kids.push((b, Cuts));
+    }
+    group_of(&mut s, Transform::default(), &kids);
+    let ball = add(
+        &mut s,
+        Shape::Sphere,
+        place(Vec3::new(-0.6, 2.4, -0.8), 0.7),
+        p("Glass"),
+    );
+    let box_ = add(
+        &mut s,
+        Shape::Cube,
+        place(Vec3::new(-0.1, 2.4, -0.8), 0.6),
+        p("Glass"),
+    );
+    group_of(
+        &mut s,
+        Transform::default(),
+        &[(ball, KeepsOverlap), (box_, KeepsOverlap)],
+    );
+    let took = timed(&s);
+    eprintln!("reference + booleans, 1920x1080 Good: {took:?}");
+    assert!(took <= Duration::from_secs(30), "took {took:?}");
+}

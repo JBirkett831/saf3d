@@ -6,7 +6,7 @@ use super::pattern::bumped_normal;
 use super::sample::{self, rand2, square_grid};
 use super::sky::MOON_RADIUS_DEG;
 use super::volume::T_STOP;
-use super::{Beam, Ctx, Hit, Lamp, MAX_DEPTH, Ray, Tracer, first_hit};
+use super::{Beam, Ctx, Hit, Lamp, MAX_DEPTH, Obj, Ray, Tracer, first_hit};
 use crate::geom::Geom;
 use crate::scene::material::Rgb;
 use glam::Vec3;
@@ -133,6 +133,22 @@ fn far_light(
     }
 }
 
+/// Light `tr` through `o`'s surface at `hit`: times its colour and
+/// see-through. False when nothing gets through.
+fn pass_through(o: &Obj, h: &Hit, tr: &mut Rgb) -> bool {
+    let m = o.material(h);
+    // Only a layer can change the see-through: without one,
+    // an opaque hit needs no colour.
+    let layered = (!m.layers.is_empty()).then(|| o.surface(&m, h));
+    let clear = layered.map_or(m.clear, |s| s.clear).clamp(0.0, 1.0);
+    if clear <= 0.0 {
+        return false;
+    }
+    let colour = layered.unwrap_or_else(|| o.surface(&m, h)).colour;
+    *tr = mul(*tr, scale(colour, clear));
+    !tr.iter().all(|c| *c < 1e-4)
+}
+
 impl Tracer {
     /// Linear colour seen along `ray` (unit direction), `depth` bounces in,
     /// as sample 0 of pixel (0, 0) at Draft.
@@ -150,11 +166,20 @@ impl Tracer {
         let mut best = None;
         let mut t_max = f32::INFINITY;
         for (i, o) in self.objs.iter().enumerate() {
-            // A volume has no surface.
-            if o.vol.is_some() {
+            // A volume has no surface; a solid's members are traced in it.
+            if o.vol.is_some() || o.member {
                 continue;
             }
             if let Some((h, inside)) = first_hit(&o.p, &o.geom, ray, T_MIN, t_max) {
+                t_max = h.t;
+                best = Some((i, h, inside));
+            }
+        }
+        for s in &self.solids {
+            if s.filled {
+                continue;
+            }
+            if let Some((i, h, inside)) = s.first_hit(self.objs.as_slice(), ray, T_MIN, t_max) {
                 t_max = h.t;
                 best = Some((i, h, inside));
             }
@@ -205,6 +230,9 @@ impl Tracer {
     fn transmit_objects(&self, ray: &Ray, dist: f32) -> Rgb {
         let mut tr = [1.0f32; 3];
         for o in &self.objs {
+            if o.member {
+                continue;
+            }
             if let Some(v) = &o.vol {
                 let k = self.volume_transmit(o, v, ray, T_MIN, dist);
                 if k < 1.0 {
@@ -215,20 +243,27 @@ impl Tracer {
                 }
                 continue;
             }
-            if let Some((h, _)) = first_hit(&o.p, &o.geom, ray, T_MIN, dist) {
-                let m = o.material(&h);
-                // Only a layer can change the see-through: without one,
-                // an opaque hit needs no colour.
-                let layered = (!m.layers.is_empty()).then(|| o.surface(&m, &h));
-                let clear = layered.map_or(m.clear, |s| s.clear).clamp(0.0, 1.0);
-                if clear <= 0.0 {
-                    return [0.0; 3];
+            if let Some((h, _)) = first_hit(&o.p, &o.geom, ray, T_MIN, dist)
+                && !pass_through(o, &h, &mut tr)
+            {
+                return [0.0; 3];
+            }
+        }
+        for s in &self.solids {
+            if s.filled {
+                let k = self.solid_transmit(s, ray, T_MIN, dist);
+                if k < 1.0 {
+                    tr = scale(tr, k);
+                    if tr.iter().all(|c| *c < 1e-4) {
+                        return [0.0; 3];
+                    }
                 }
-                let colour = layered.unwrap_or_else(|| o.surface(&m, &h)).colour;
-                tr = mul(tr, scale(colour, clear));
-                if tr.iter().all(|c| *c < 1e-4) {
-                    return [0.0; 3];
-                }
+                continue;
+            }
+            if let Some((i, h, _)) = s.first_hit(self.objs.as_slice(), ray, T_MIN, dist)
+                && !pass_through(&self.objs[i], &h, &mut tr)
+            {
+                return [0.0; 3];
             }
         }
         tr
@@ -276,7 +311,7 @@ impl Tracer {
     /// scattered light.
     fn trace(&self, ray: &Ray, depth: u32, weight: f32, ctx: Ctx) -> Rgb {
         let near = self.nearest(ray);
-        if self.vols.is_empty() && self.deck.is_none() {
+        if self.vols.is_empty() && self.deck.is_none() && !self.solids.iter().any(|s| s.filled) {
             return match near {
                 Some(n) => self.surface_light(ray, depth, weight, ctx, n),
                 None => self.miss(ray),

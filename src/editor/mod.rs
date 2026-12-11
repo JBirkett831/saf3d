@@ -25,12 +25,12 @@ use crate::{
         store::{Claim, Id, Recent, Store},
     },
     scene::{
-        Align, BevelStyle, Drive, Gel, Lamp, LampShape, Layer, Layout, MAX_LAYERS, Mapping,
-        Material, ObjectKind, Pattern, Quality, Rgb, Scene, Shape, TextSpec, Transform, Volume,
-        presets,
+        Align, BevelStyle, Combine, Drive, Gel, Lamp, LampShape, Layer, Layout, MAX_LAYERS,
+        Mapping, Material, ObjectKind, Pattern, Quality, Rgb, Scene, Shape, TextSpec, Transform,
+        Volume, presets,
     },
     terrain,
-    trace::{Frame, Prepared, bound, first_hit, shapes::stretch},
+    trace::{Frame, Prepared, bound, csg, first_hit, shapes::stretch},
     view::{Quick, View},
 };
 use glam::{Mat4, Vec3};
@@ -727,6 +727,9 @@ pub enum Control {
     Scatter,
     /// An Align chip: line the selection up along an axis (0 x, 1 y, 2 z).
     AlignTo(usize, Edge),
+    /// A Combine chip: how the selected thing takes part in its group's
+    /// solid.
+    Combine(Combine),
 }
 
 /// What a click landed on (topmost first in the UI scene).
@@ -1337,12 +1340,19 @@ impl Editor {
 
     /// The nearest shown object under `at` (itself, not its group);
     /// endless planes count. A light is a point, picked when the press is
-    /// near it on screen.
+    /// near it on screen. A group with booleans is picked as its solid
+    /// (traced): the member whose surface is hit. (A terrain member is
+    /// picked as itself: no mesh is built on the window thread.)
     fn pick(&self, at: (f32, f32)) -> Option<u64> {
         let scene = self.scene.as_ref()?;
         let ray = self.view.ray_at(at, self.win);
         let mut best: Option<(f32, u64)> = None;
         let lay = scene.layout();
+        let plan = csg::Plan::new(scene);
+        let booleans = !plan.is_empty();
+        // The solids' members, placed: picked through their solids.
+        let mut leaves: Vec<(Prepared, crate::geom::Geom)> = Vec::new();
+        let mut leaf_at = vec![None; scene.objects.len()];
         for (i, o) in scene.objects.iter().enumerate() {
             if !lay.shown[i] {
                 continue;
@@ -1363,6 +1373,11 @@ impl Editor {
                     .map(|(_, t)| t),
                 kind => geom_of(kind).and_then(|g| {
                     let p = Prepared::new(o.id, &g, world);
+                    if booleans && plan.member(i) {
+                        leaf_at[i] = Some(leaves.len());
+                        leaves.push((p, g));
+                        return None;
+                    }
                     first_hit(&p, &g, &ray, 1e-4, f32::INFINITY).map(|(h, _)| h.t)
                 }),
             };
@@ -1370,6 +1385,19 @@ impl Editor {
                 && best.is_none_or(|(b, _)| t < b)
             {
                 best = Some((t, o.id));
+            }
+        }
+        if booleans {
+            let leaf = |i: usize| leaf_at[i];
+            for g in plan.tops() {
+                let Some(s) = csg::Solid::build(&plan, scene, g, &leaf, leaves.as_slice()) else {
+                    continue;
+                };
+                if let Some((k, h, _)) = s.first_hit(leaves.as_slice(), &ray, 1e-4, f32::INFINITY)
+                    && best.is_none_or(|(b, _)| h.t < b)
+                {
+                    best = Some((h.t, leaves[k].0.id));
+                }
             }
         }
         best.map(|(_, id)| id)
@@ -2053,6 +2081,17 @@ impl Editor {
                         t.mapping = mapping;
                     }
                 })
+            }
+            Control::Combine(c) => {
+                if let Some(id) = self.selected
+                    && self.scene.as_ref().is_some_and(|s| csg::combinable(s, id))
+                {
+                    self.edit(|s| {
+                        if let Some(o) = s.get_mut(id) {
+                            o.combine = c;
+                        }
+                    });
+                }
             }
             Control::Gel(p) => self.edit_lamp(|l| {
                 l.gel = (p != Pattern::None).then(|| Gel {

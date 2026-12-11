@@ -2647,3 +2647,80 @@ fn slab_and_clouds_pill_has_thickness_only() {
         assert!(!texts(&s).iter().any(|t| t.starts_with("Thickness")));
     }
 }
+
+#[test]
+fn flat_members_hide_combine_row() {
+    use crate::scene::{Combine, Transform};
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Select));
+    let chips = [
+        (Combine::Normal, "Normal"),
+        (Combine::Cuts, "Cuts"),
+        (Combine::Joins, "Joins"),
+        (Combine::KeepsOverlap, "Keeps overlap"),
+    ];
+    let shows = |e: &Editor, id: u64| {
+        let mut e2 = Editor::new(Store::new(std::env::temp_dir()));
+        e2.on(Input::Resize(WIN), None);
+        e2.scene = e.scene.clone();
+        e2.set_tool(Some(Tool::Select));
+        e2.selected = Some(id);
+        let s = build(&e2, WIN);
+        let n = chips
+            .iter()
+            .filter(|(c, _)| has(&s, Target::Control(Control::Combine(*c))))
+            .count();
+        assert!(n == 0 || n == 4, "{n} chips");
+        n == 4
+    };
+    let ball = sphere(&e);
+    // At the top: no row.
+    assert!(!shows(&e, ball));
+    let sc = e.scene.as_mut().unwrap();
+    let mut add = |kind: ObjectKind| sc.add(kind, Transform::default(), Material::default());
+    let disc = add(ObjectKind::Shape(Shape::Disc));
+    let square = add(ObjectKind::Shape(Shape::Square));
+    let slab = add(ObjectKind::Shape(Shape::Slab));
+    let water = add(ObjectKind::Shape(Shape::Water));
+    let clouds = add(ObjectKind::Shape(Shape::CloudPlane));
+    let pic = add(ObjectKind::Picture(PictureSpec {
+        asset: "p.png".into(),
+        aspect: 1.0,
+    }));
+    let cube = add(ObjectKind::Shape(Shape::Cube));
+    let text = add(ObjectKind::Text(TextSpec::default()));
+    let light = add(ObjectKind::Light(crate::scene::Lamp::default()));
+    let plain = add(ObjectKind::Group);
+    let inner = add(ObjectKind::Shape(Shape::Sphere));
+    let g = add(ObjectKind::Group);
+    for k in [
+        ball, disc, square, slab, water, clouds, pic, cube, text, light, plain,
+    ] {
+        sc.get_mut(k).unwrap().parent = Some(g);
+    }
+    sc.get_mut(inner).unwrap().parent = Some(plain);
+    // In a group: closed bodies show it, in this order, Normal lit.
+    for k in [ball, cube, text] {
+        assert!(shows(&e, k), "{k}");
+    }
+    e.selected = Some(ball);
+    let s = build(&e, WIN);
+    in_order(&s, &["Combine", "Normal", "Cuts", "Joins", "Keeps overlap"]);
+    assert!(lit(&s).contains(&"Normal"));
+    assert!(!lit(&s).contains(&"Cuts"));
+    // Flat and endless things, pictures and lights don't.
+    for k in [disc, square, slab, water, clouds, pic, light] {
+        assert!(!shows(&e, k), "{k}");
+    }
+    // A sub-group only once it has booleans of its own.
+    assert!(!shows(&e, plain));
+    e.scene.as_mut().unwrap().get_mut(inner).unwrap().combine = Combine::Joins;
+    assert!(shows(&e, plain));
+    // A flat member marked anyway (an old file) is drawn as Normal: the
+    // group isn't a solid for it.
+    let sc = e.scene.as_mut().unwrap();
+    sc.get_mut(disc).unwrap().combine = Combine::Cuts;
+    let plan = crate::trace::csg::Plan::new(sc);
+    let i = sc.objects.iter().position(|o| o.id == disc).unwrap();
+    assert_eq!(plan.role[i], Combine::Normal);
+}

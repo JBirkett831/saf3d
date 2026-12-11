@@ -2,7 +2,7 @@
 //! replicate, align and randomize. Each is one undo step.
 
 use super::{Control, Editor, world_bounds_in};
-use crate::scene::{Layout, Material, ObjectKind, Scene, Transform};
+use crate::scene::{Combine, Layout, Material, ObjectKind, Scene, Transform};
 use glam::{EulerRot, Mat3, Mat4, Vec3};
 
 /// The pill a scene tool opens (in place of the tool's pill).
@@ -148,6 +148,8 @@ fn ungroup_in(s: &mut Scene, id: u64) -> Option<Vec<u64>> {
             o.at = t;
             o.parent = up;
             o.visible &= shown;
+            // Its boolean was with the group it left.
+            o.combine = Combine::Normal;
         }
     }
     s.objects.retain(|o| o.id != id);

@@ -3,6 +3,7 @@
 //! sun's and moon's light scattered toward them (single scattering, an
 //! even phase function) and the sky's ambient light.
 
+use super::csg::Solid;
 use super::noise::{fbm, noise3};
 use super::sample::{self, rand2};
 use super::shapes::{Prepared, local_point, spans};
@@ -266,6 +267,7 @@ impl Deck {
                 texs: Vec::new(),
                 // Its volume is the deck's own `vol`.
                 vol: None,
+                member: false,
             },
             vol,
             puff: 40.0 * sky.cloud_scale.max(1e-3),
@@ -308,6 +310,13 @@ impl Tracer {
                 self.objs[i]
                     .volume_spans(ray, 0.0, t_end)
                     .map(|(a, b)| (a, b, Some(i))),
+            );
+        }
+        for s in self.solids.iter().filter(|s| s.filled) {
+            segs.extend(
+                s.volume_spans(self.objs.as_slice(), ray, 0.0, t_end)
+                    .into_iter()
+                    .map(|(a, b)| (a, b, Some(s.first))),
             );
         }
         if let Some(d) = &self.deck {
@@ -397,6 +406,20 @@ impl Tracer {
         let field = |x: Vec3| o.density(v, ray, x);
         let tau: f32 = o
             .volume_spans(ray, t_min, dist)
+            .map(|(a, b)| optical_depth(ray, a, b, &field))
+            .sum();
+        (-tau).exp()
+    }
+
+    /// [`Tracer::volume_transmit`] for a solid filled by its first leaf's
+    /// volume: through the solid's stretches.
+    pub(super) fn solid_transmit(&self, s: &Solid, ray: &Ray, t_min: f32, dist: f32) -> f32 {
+        let o = &self.objs[s.first];
+        let Some(v) = &o.vol else { return 1.0 };
+        let field = |x: Vec3| o.density(v, ray, x);
+        let tau: f32 = s
+            .volume_spans(self.objs.as_slice(), ray, t_min, dist)
+            .into_iter()
             .map(|(a, b)| optical_depth(ray, a, b, &field))
             .sum();
         (-tau).exp()
@@ -491,6 +514,7 @@ mod tests {
             look: None,
             texs: Vec::new(),
             vol: Some(vol.clone()),
+            member: false,
         };
         let ray = Ray {
             o: Vec3::new(0.0, 0.0, 5.0),

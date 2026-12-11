@@ -106,6 +106,32 @@ impl ObjectKind {
         }
     }
 
+    /// It can take part in its group's solid (cut, join or keep overlap):
+    /// a closed body of its own. Flat shapes, pictures and the endless
+    /// Ground, Water, Slab and Clouds can't (a slab is closed, but endless:
+    /// left out too), nor can lights; a group can when it has booleans of
+    /// its own (see `trace::csg`).
+    pub fn can_combine(&self) -> bool {
+        match self {
+            ObjectKind::Shape(s) => !matches!(
+                s,
+                Shape::Disc
+                    | Shape::Square
+                    | Shape::Ground
+                    | Shape::Water
+                    | Shape::Slab
+                    | Shape::CloudPlane
+            ),
+            ObjectKind::Text(_)
+            | ObjectKind::Logo(_)
+            | ObjectKind::Model(_)
+            | ObjectKind::Rock(_)
+            | ObjectKind::Tree(_)
+            | ObjectKind::Terrain(_) => true,
+            ObjectKind::Light(_) | ObjectKind::Group | ObjectKind::Picture(_) => false,
+        }
+    }
+
     /// A volume in its material does something: it fills a closed solid,
     /// or it is a cloud plane's cloud.
     pub fn uses_volume(&self) -> bool {
