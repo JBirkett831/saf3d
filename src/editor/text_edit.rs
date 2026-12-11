@@ -212,20 +212,26 @@ impl Editor {
 
     /// Typed characters, up to [`TEXT_MAX`] in all.
     pub(super) fn type_text(&mut self, s: &str) {
+        self.append(true, s);
+    }
+
+    /// Adds `s`, up to [`TEXT_MAX`] in all; see `retype` for `replace`.
+    fn append(&mut self, replace: bool, s: &str) {
         if s.is_empty() {
             return;
         }
-        self.retype(true, |t| {
+        self.retype(replace, |t| {
             let room = TEXT_MAX.saturating_sub(t.chars().count());
             t.extend(s.chars().take(room));
         });
     }
 
     /// A key while typing: Shift+Enter starts a line, Enter is done, Esc
-    /// cancels, Backspace deletes the last character.
+    /// cancels, Backspace deletes the last character. Neither Shift+Enter
+    /// nor Backspace as the first key clears the text (R28, R35).
     pub(super) fn typing_key(&mut self, key: &Key, mods: Mods) {
         match key {
-            Key::Enter if mods.shift => self.type_text("\n"),
+            Key::Enter if mods.shift => self.append(false, "\n"),
             Key::Enter => self.finish_typing(),
             Key::Escape => self.cancel_typing(),
             Key::Backspace | Key::Delete => self.retype(false, |t| {

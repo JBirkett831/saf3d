@@ -1391,6 +1391,13 @@ fn typing_text_commits_once() {
     click(&mut e, Target::SceneBead);
     assert!(e.typing.is_none());
     assert_eq!(spec(&e, id).text, "Away");
+    // Shift+Enter first starts a second line under the text (R35).
+    press(&mut e, Control::TextEdit);
+    e.on(shift_enter(), None);
+    assert_eq!(e.typing.as_deref(), Some("Away\n"));
+    e.on(Input::Text("two".into()), None);
+    e.on(plain(Key::Enter), None);
+    assert_eq!(spec(&e, id).text, "Away\ntwo");
 }
 
 #[test]
