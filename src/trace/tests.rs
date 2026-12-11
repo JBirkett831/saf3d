@@ -527,6 +527,15 @@ fn same_render_twice_identical() {
 
 #[test]
 fn stop_returns_none_quickly() {
+    // Its own threads: on the shared pool, other tests' renders (which
+    // never stop) can hold the workers for seconds.
+    rayon::ThreadPoolBuilder::new()
+        .build()
+        .unwrap()
+        .install(stop_returns_none_quickly_here);
+}
+
+fn stop_returns_none_quickly_here() {
     let s = reference_scene();
     let stop = AtomicBool::new(true);
     let start = Instant::now();

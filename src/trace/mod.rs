@@ -442,7 +442,8 @@ struct Tile {
 }
 
 /// Traces `tiles` in parallel, each pixel block `block`×`block` filled from one
-/// pixel's colour. `None` if `stop` was set.
+/// pixel's colour. `None` if `stop` was set (looked at every row of blocks,
+/// so a slow tile doesn't hold up a stop).
 fn run_tiles(
     t: &Tracer,
     tiles: &[Tile],
@@ -454,11 +455,11 @@ fn run_tiles(
     tiles
         .par_iter()
         .map(|tile| {
-            if stop.load(Ordering::Relaxed) {
-                return None;
-            }
             let mut out = vec![255u8; (tile.w * tile.h * 4) as usize];
             for by in (tile.y..tile.y + tile.h).step_by(block as usize) {
+                if stop.load(Ordering::Relaxed) {
+                    return None;
+                }
                 for bx in (tile.x..tile.x + tile.w).step_by(block as usize) {
                     let sx = (bx + block / 2).min(size.0 - 1);
                     let sy = (by + block / 2).min(size.1 - 1);
