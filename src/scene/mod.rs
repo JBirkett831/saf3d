@@ -3,6 +3,7 @@
 pub mod material;
 pub mod presets;
 pub mod sky;
+pub mod terrain;
 pub mod text;
 
 use glam::{Mat3, Mat4, Vec3};
@@ -10,6 +11,7 @@ pub use material::{Material, Pattern, Rgb};
 use serde::{Deserialize, Serialize};
 pub use sky::Sky;
 use std::fmt;
+pub use terrain::{Brush, Style, TerrainLook, TerrainSpec, band_weights};
 pub use text::{Align, BEVEL_STYLES, Bevel, BevelStyle, LogoSpec, PictureSpec, TextSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -33,6 +35,8 @@ pub struct PointLight {
     pub range: f32,
 }
 
+// A terrain carries three materials; objects are few, so the size is fine.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ObjectKind {
     Shape(Shape),
@@ -40,6 +44,7 @@ pub enum ObjectKind {
     Text(TextSpec),
     Logo(LogoSpec),
     Picture(PictureSpec),
+    Terrain(TerrainSpec),
 }
 
 impl ObjectKind {
@@ -200,6 +205,7 @@ impl Scene {
             ObjectKind::Text(_) => "Text".to_string(),
             ObjectKind::Logo(_) => "Logo".to_string(),
             ObjectKind::Picture(_) => "Picture".to_string(),
+            ObjectKind::Terrain(_) => "Terrain".to_string(),
         };
         self.objects.push(Object {
             id,
@@ -243,13 +249,13 @@ impl Scene {
         let v: serde_json::Value =
             serde_json::from_str(s).map_err(|e| SceneError::Damaged(e.to_string()))?;
         if let Some(ver) = v.get("version").and_then(|x| x.as_u64())
-            && ver > 2
+            && ver > 3
         {
             return Err(SceneError::NewerVersion(ver.min(u64::from(u32::MAX)) as u32));
         }
         let mut sc: Scene =
             serde_json::from_value(v).map_err(|e| SceneError::Damaged(e.to_string()))?;
-        sc.version = 2;
+        sc.version = 3;
         let min_next = sc.objects.iter().map(|o| o.id + 1).max().unwrap_or(0);
         sc.next_id = sc.next_id.max(min_next);
         Ok(sc)
@@ -258,7 +264,7 @@ impl Scene {
 
 pub fn new_scene() -> Scene {
     let mut s = Scene {
-        version: 2,
+        version: 3,
         name: "Untitled scene".to_string(),
         objects: Vec::new(),
         camera: Camera::look_at(Vec3::new(0.0, 2.2, 7.0), Vec3::new(0.0, 1.0, 0.0), 45.0),

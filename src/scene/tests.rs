@@ -14,10 +14,10 @@ fn json_round_trip() {
 #[test]
 fn newer_version_refused() {
     let mut s = new_scene();
-    s.version = 3;
+    s.version = 4;
     assert!(matches!(
         Scene::from_json(&s.to_json()),
-        Err(SceneError::NewerVersion(3))
+        Err(SceneError::NewerVersion(4))
     ));
 }
 
@@ -176,19 +176,107 @@ fn presets_all_named_in_order() {
 }
 
 #[test]
-fn v1_scene_loads_and_is_written_back_as_v2() {
+fn v1_scene_loads_and_is_written_back_as_v3() {
     let s = Scene::from_json(include_str!("../../tests/data/v1.json")).unwrap();
-    assert_eq!(s.version, 2);
+    assert_eq!(s.version, 3);
     assert_eq!(s.objects.len(), 2);
-    assert!(s.to_json().contains("\"version\": 2"));
+    assert!(s.to_json().contains("\"version\": 3"));
 }
 
 #[test]
-fn v3_scene_is_newer() {
+fn v2_scene_upgrades_to_v3() {
     let json = new_scene()
         .to_json()
-        .replace("\"version\": 2", "\"version\": 3");
-    assert_eq!(Scene::from_json(&json), Err(SceneError::NewerVersion(3)));
+        .replace("\"version\": 3", "\"version\": 2");
+    let s = Scene::from_json(&json).unwrap();
+    assert_eq!(s.version, 3);
+    assert!(s.to_json().contains("\"version\": 3"));
+}
+
+#[test]
+fn v4_is_newer() {
+    let json = new_scene()
+        .to_json()
+        .replace("\"version\": 3", "\"version\": 4");
+    assert_eq!(Scene::from_json(&json), Err(SceneError::NewerVersion(4)));
+}
+
+#[test]
+fn terrain_round_trip() {
+    let mut s = new_scene();
+    let spec = TerrainSpec {
+        heights: "0123456789abcdef-12.png".into(),
+        res: 512,
+        style: Style::Dunes,
+        roughness: 0.3,
+        seed: 77,
+        brush: Brush::Flatten,
+        brush_size: 0.2,
+        strength: 0.4,
+        erosion: 0.6,
+        look: TerrainLook::default(),
+    };
+    let id = s.add(
+        ObjectKind::Terrain(spec),
+        Transform::default(),
+        Material::default(),
+    );
+    assert_eq!(s.get(id).unwrap().name, "Terrain");
+    assert!(s.get(id).unwrap().kind.is_body());
+    assert_eq!(Scene::from_json(&s.to_json()).unwrap(), s);
+}
+
+#[test]
+fn terrain_look_defaults_and_bands() {
+    let l = TerrainLook::default();
+    assert_eq!(
+        (
+            l.flats.name.as_str(),
+            l.cliffs.name.as_str(),
+            l.peaks.name.as_str()
+        ),
+        ("Grass", "Rock", "Snow")
+    );
+    assert_eq!((l.cliff_slope, l.snow_line), (35.0, 0.75));
+    assert_eq!(band_weights(0.2, 0.0, &l), (0.0, 0.0));
+    assert_eq!(band_weights(0.2, 60.0, &l), (1.0, 0.0));
+    assert_eq!(band_weights(0.95, 0.0, &l), (0.0, 1.0));
+    // Steep high ground is cliff, not snow.
+    assert_eq!(band_weights(0.95, 60.0, &l), (1.0, 0.0));
+    let (wc, wp) = band_weights(0.75, 35.0, &l);
+    assert!((wc - 0.5).abs() < 1e-6 && (wp - 0.25).abs() < 1e-6);
+    assert_eq!(l.material_at(0.2, 0.0), l.flats);
+    assert_eq!(l.material_at(0.2, 60.0), l.cliffs);
+    assert_eq!(l.material_at(0.95, 0.0), l.peaks);
+}
+
+#[test]
+fn mix_lerps_numbers_and_switches_pattern() {
+    let a = Material {
+        colour: [0.0, 0.2, 1.0],
+        gloss: 0.0,
+        shine: 10.0,
+        pattern: Pattern::None,
+        metal: false,
+        ..Material::default()
+    };
+    let b = Material {
+        name: "B".into(),
+        colour: [1.0, 0.2, 0.0],
+        gloss: 1.0,
+        shine: 30.0,
+        pattern: Pattern::Marble,
+        metal: true,
+        ..Material::default()
+    };
+    assert_eq!(a.mix(&b, 0.0), a);
+    assert_eq!(a.mix(&b, 1.0), b);
+    let m = a.mix(&b, 0.25);
+    assert_eq!(m.colour, [0.25, 0.2, 0.75]);
+    assert_eq!((m.gloss, m.shine), (0.25, 15.0));
+    assert_eq!((m.pattern, m.metal), (Pattern::None, false));
+    let m = a.mix(&b, 0.5);
+    assert_eq!((m.pattern, m.metal), (Pattern::Marble, true));
 }
 
 #[test]

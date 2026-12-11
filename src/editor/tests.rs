@@ -294,7 +294,7 @@ fn a_newer_scene_is_never_opened() {
     let file = dir.path().join("scenes").join(&id.0).join("scene.json");
     let newer = std::fs::read_to_string(&file)
         .unwrap()
-        .replace("\"version\": 2", "\"version\": 3");
+        .replace("\"version\": 3", "\"version\": 4");
     std::fs::write(&file, &newer).unwrap();
     let mut e = Editor::new(Store::new(dir.path().to_path_buf()));
     assert!(e.recent.is_empty(), "the gallery skips it");

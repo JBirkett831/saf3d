@@ -199,7 +199,8 @@ fn build(kind: &ObjectKind, key: u64) -> Option<Geom> {
             };
             Geom::Picture(Arc::new(PictureGeom { pic, half, key }))
         }
-        ObjectKind::Shape(_) | ObjectKind::Light(_) => return None,
+        // Terrain has its own geometry (stage 3, later tasks).
+        ObjectKind::Shape(_) | ObjectKind::Light(_) | ObjectKind::Terrain(_) => return None,
     })
 }
 
@@ -209,6 +210,7 @@ pub fn missing_assets(scene: &Scene) -> bool {
     scene.objects.iter().any(|o| match &o.kind {
         ObjectKind::Logo(l) => assets::path(&l.asset).is_none(),
         ObjectKind::Picture(p) => assets::path(&p.asset).is_none(),
+        ObjectKind::Terrain(t) => assets::path(&t.heights).is_none(),
         _ => false,
     })
 }
