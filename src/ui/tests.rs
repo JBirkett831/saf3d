@@ -1264,7 +1264,7 @@ fn object_beads_for_text_logo_and_picture() {
     let sc = e.scene.as_ref().unwrap();
     assert!(images.contains(&ball_key(&sc.get(t).unwrap().material)));
     assert!(images.contains(&"pic:00000000000000aa-7.png".to_string()));
-    let _ = p;
+    assert!(has(&s, Target::Object(p)));
 }
 
 #[test]

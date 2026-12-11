@@ -790,9 +790,14 @@ impl Editor {
     /// The kept copy is due: the save to make, when it is (2 s after the
     /// last change and never mid-drag, or at once when `force`d). It carries
     /// the last finished render as the thumbnail, once.
+    /// Text being typed in isn't kept until it's done; a forced save
+    /// finishes it first.
     pub fn due_save(&mut self, force: bool) -> Option<Job> {
+        if force {
+            self.finish_typing();
+        }
         let at = self.changed_at?;
-        if !force && (at.elapsed() < SAVE_AFTER || self.busy()) {
+        if !force && (at.elapsed() < SAVE_AFTER || self.busy() || self.typing.is_some()) {
             return None;
         }
         let (id, scene) = (self.id.clone()?, self.scene.clone()?);
@@ -1057,6 +1062,9 @@ impl Editor {
     /// floats 3 up. One undo step; it's selected. `name` replaces the
     /// kind's own name.
     fn add_object(&mut self, kind: ObjectKind, material: Material, name: Option<String>) {
+        // Typing in progress is its own undo step, before this one.
+        self.finish_typing();
+        self.font_search = None;
         let ray = self
             .view
             .ray_at((self.win.0 / 2.0, self.win.1 / 2.0), self.win);
@@ -1616,7 +1624,9 @@ impl Editor {
     ) {
         if matches!(on, Some(Target::FontPick(_) | Target::FontSearch)) {
             let notch = if pixels { delta.1 / 20.0 } else { delta.1 };
-            self.scroll_fonts(if notch > 0.0 { -1 } else { 1 });
+            if notch != 0.0 {
+                self.scroll_fonts(if notch > 0.0 { -1 } else { 1 });
+            }
             return;
         }
         // A scroll that changes the scene comes after the typing's step.

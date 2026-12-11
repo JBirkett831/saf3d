@@ -1347,9 +1347,24 @@ fn typing_text_commits_once() {
     assert_eq!(spec(&e, id).text, "Text", "one undo step");
     e.redo();
     assert_eq!(spec(&e, id).text, "Hi\nyo");
-    // Emptied: a note, and the old text stays (no undo step).
+    // The first Backspace takes only the last character (R28).
     press(&mut e, Control::TextEdit);
     e.on(plain(Key::Backspace), None);
+    assert_eq!(e.typing.as_deref(), Some("Hi\ny"));
+    assert_eq!(spec(&e, id).text, "Hi\ny");
+    // Delete deletes a character too, never the object; Ctrl+Z waits.
+    let steps = e.undo.len();
+    e.on(plain(Key::Delete), None);
+    assert_eq!(e.typing.as_deref(), Some("Hi\n"));
+    assert!(scene(&e).get(id).is_some());
+    e.on(key('z', true, false), None);
+    assert_eq!(e.typing.as_deref(), Some("Hi\n"));
+    assert_eq!(spec(&e, id).text, "Hi\n");
+    assert_eq!(e.undo.len(), steps);
+    // Emptied: a note, and the old text stays (no undo step).
+    for _ in 0..5 {
+        e.on(plain(Key::Backspace), None);
+    }
     assert_eq!(e.typing.as_deref(), Some(""));
     let fx = e.on(plain(Key::Enter), None);
     assert!(
@@ -1533,7 +1548,7 @@ fn add_logo_from_svg() {
     assert_eq!(scene(&e).objects.len(), n);
     assert_eq!(
         e.add_logo("junk.svg", b"not an svg"),
-        Err("Saf3D can't open that picture.".into())
+        Err("Saf3D can't open that SVG.".into())
     );
     // Lines beside shapes: added, with a note.
     let both = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect x="1" y="1" width="8" height="4"/><path d="M1 8 L9 8" stroke="black" fill="none"/></svg>"#;
@@ -1674,13 +1689,16 @@ fn open_scene_with_missing_asset_notes() {
         })
         .collect();
     let fallback = crate::geom::outline::resolve_family("").0;
+    let want = format!(
+        "A picture or logo this scene uses is missing. \
+         The font \"No Such Family Here\" isn't installed; using {fallback}."
+    );
     assert_eq!(
         notes,
-        [
-            "A picture or logo this scene uses is missing.".to_string(),
-            format!("The font \"No Such Family Here\" isn't installed; using {fallback}."),
-        ]
+        std::slice::from_ref(&want),
+        "one note, so none is hidden"
     );
+    assert_eq!(e.note.as_ref().map(|n| n.0.as_str()), Some(want.as_str()));
     // A scene with neither says nothing.
     let (mut e2, d2) = ed();
     let store = Store::new(d2.path().to_path_buf());
@@ -1712,4 +1730,76 @@ fn frame_fits_the_real_bounds() {
     }
     e.on(key('f', false, false), None);
     assert!(wide > 4.0 * e.view.dist, "{wide} vs {}", e.view.dist);
+}
+
+#[test]
+fn typing_is_kept_only_when_done() {
+    let (mut e, _d) = open();
+    let id = add_text(&mut e);
+    e.due_save(true);
+    press(&mut e, Control::TextEdit);
+    e.on(Input::Text("New".into()), None);
+    assert!(e.due_save(false).is_none(), "not while typing");
+    for _ in 0..3 {
+        e.on(plain(Key::Backspace), None);
+    }
+    assert_eq!(spec(&e, id).text, "", "emptied, shown live");
+    // Closing forces a save: the typing finishes, and empty keeps the old text.
+    let job = e.due_save(true).expect("a save");
+    let ObjectKind::Text(t) = &job.scene.get(id).unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(t.text, "Text");
+    assert!(e.typing.is_none());
+    // A typed text is committed and kept.
+    press(&mut e, Control::TextEdit);
+    e.on(Input::Text("Kept".into()), None);
+    let job = e.due_save(true).expect("a save");
+    let ObjectKind::Text(t) = &job.scene.get(id).unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(t.text, "Kept");
+    e.undo();
+    assert_eq!(spec(&e, id).text, "Text", "its own undo step");
+}
+
+#[test]
+fn adding_a_logo_ends_the_typing_first() {
+    assets::test_dir();
+    let (mut e, _d) = open();
+    let id = add_text(&mut e);
+    press(&mut e, Control::TextEdit);
+    e.on(Input::Text("Typed".into()), None);
+    e.families = vec!["Inter".into()];
+    assert_eq!(e.add_logo("star.svg", SQUARE_SVG), Ok(()));
+    assert!(e.typing.is_none() && e.font_search.is_none());
+    let n = scene(&e).objects.len();
+    e.undo();
+    assert_eq!(
+        scene(&e).objects.len(),
+        n - 1,
+        "the first undo takes the logo"
+    );
+    assert_eq!(spec(&e, id).text, "Typed", "and only the logo");
+    e.undo();
+    assert_eq!(spec(&e, id).text, "Text");
+}
+
+#[test]
+fn sideways_scroll_leaves_the_font_list() {
+    let (mut e, _d) = open();
+    add_text(&mut e);
+    e.families = (0..30).map(|i| format!("F{i}")).collect();
+    press(&mut e, Control::Font);
+    let first = e.font_search.as_ref().unwrap().first;
+    e.on(
+        Input::Scroll {
+            at: (0.0, 0.0),
+            delta: (5.0, 0.0),
+            pixels: true,
+            mods: Mods::default(),
+        },
+        Some(Target::FontPick(0)),
+    );
+    assert_eq!(e.font_search.as_ref().unwrap().first, first);
 }

@@ -28,6 +28,7 @@ pub const FILE_MAX: usize = 32 << 20;
 
 pub const EMPTY_TEXT: &str = "Text can't be empty.";
 pub const CANT_OPEN: &str = "Saf3D can't open that picture.";
+pub const CANT_OPEN_SVG: &str = "Saf3D can't open that SVG.";
 pub const NOTHING_FILLED: &str = "That SVG has no filled shapes to make solid.";
 pub const LINES_LEFT_OUT: &str =
     "Lines in the SVG are left out; only filled shapes are made solid.";
@@ -180,15 +181,16 @@ impl Editor {
         }
     }
 
-    /// Change the typed text with `f` and show it.
-    fn retype(&mut self, f: impl FnOnce(&mut String)) {
+    /// Change the typed text with `f` and show it. Before the first
+    /// key, `replace` clears the whole text first.
+    fn retype(&mut self, replace: bool, f: impl FnOnce(&mut String)) {
         let (Some(text), Some(t)) = (&mut self.typing, &mut self.typing_of) else {
             return;
         };
-        if t.fresh {
+        if t.fresh && replace {
             text.clear();
-            t.fresh = false;
         }
+        t.fresh = false;
         f(text);
         let (id, text) = (t.id, text.clone());
         self.show_text(id, text);
@@ -199,20 +201,20 @@ impl Editor {
         if s.is_empty() {
             return;
         }
-        self.retype(|t| {
+        self.retype(true, |t| {
             let room = TEXT_MAX.saturating_sub(t.chars().count());
             t.extend(s.chars().take(room));
         });
     }
 
     /// A key while typing: Shift+Enter starts a line, Enter is done, Esc
-    /// cancels, Backspace deletes (everything, before the first key).
+    /// cancels, Backspace deletes the last character.
     pub(super) fn typing_key(&mut self, key: &Key, mods: Mods) {
         match key {
             Key::Enter if mods.shift => self.type_text("\n"),
             Key::Enter => self.finish_typing(),
             Key::Escape => self.cancel_typing(),
-            Key::Backspace | Key::Delete => self.retype(|t| {
+            Key::Backspace | Key::Delete => self.retype(false, |t| {
                 t.pop();
             }),
             Key::Char(_) => {}
@@ -334,11 +336,11 @@ impl Editor {
             return Ok(());
         }
         if svg.len() > FILE_MAX {
-            return Err(CANT_OPEN.into());
+            return Err(CANT_OPEN_SVG.into());
         }
         let out = outline::svg_outline(svg).map_err(|e| match e {
             SvgProblem::NothingFilled => NOTHING_FILLED.to_string(),
-            SvgProblem::Unreadable => CANT_OPEN.to_string(),
+            SvgProblem::Unreadable => CANT_OPEN_SVG.to_string(),
         })?;
         let asset =
             assets::put(svg, "svg").map_err(|e| format!("That file couldn't be kept: {e}"))?;
@@ -410,8 +412,9 @@ impl Editor {
                 }
             }
         }
-        for n in notes {
-            self.say(n);
+        // One note: a second `say` would hide the first.
+        if !notes.is_empty() {
+            self.say(notes.join(" "));
         }
     }
 }
