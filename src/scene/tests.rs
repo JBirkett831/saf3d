@@ -184,7 +184,7 @@ fn v1_scene_loads_and_is_written_back_as_v6() {
 }
 
 #[test]
-fn v2_to_v4_scenes_upgrade_to_v6() {
+fn v2_to_v5_scenes_upgrade_to_v6() {
     for old in ["2", "3", "4", "5"] {
         let json = new_scene()
             .to_json()
@@ -925,6 +925,7 @@ fn new_fields_round_trip() {
     assert!(by(tree).kind.is_body() && by(rock).kind.is_body());
     assert!(by(blob).kind.holds_volume());
     assert_eq!(by(blob).combine, Combine::KeepsOverlap);
+    assert_eq!(by(blob).name, "Blob");
     assert!(back.asset_names().any(|n| n == "leaf.png"));
     // Defaults.
     assert_eq!(TreeSpec::default().kind, TreeKind::Leafy);

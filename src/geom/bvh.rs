@@ -625,6 +625,33 @@ mod tests {
     }
 
     #[test]
+    fn bvh_tags_survive_leaf_reordering() {
+        // 32 triangles along x, tags 0..4 scrambled; the ray hits each.
+        let n = 32usize;
+        let mut mesh = Mesh::default();
+        for i in 0..n {
+            let x = i as f32 * 2.0;
+            let b = mesh.pos.len() as u32;
+            mesh.pos.extend([
+                Vec3::new(x, 0.0, 0.0),
+                Vec3::new(x + 1.0, 0.0, 0.0),
+                Vec3::new(x, 1.0, 0.0),
+            ]);
+            mesh.tri.push([b, b + 1, b + 2]);
+            mesh.tag.push(((i * 7) % 5) as u8);
+        }
+        let bvh = Bvh::new(&mesh);
+        for i in (0..n).rev() {
+            let ray = Ray {
+                o: Vec3::new(i as f32 * 2.0 + 0.2, 0.2, 1.0),
+                d: Vec3::NEG_Z,
+            };
+            let h = bvh.first(&mesh, &ray, 0.0, f32::INFINITY).unwrap().0;
+            assert_eq!(h.tag, ((i * 7) % 5) as u8, "triangle {i}");
+        }
+    }
+
+    #[test]
     fn empty_mesh_never_hits() {
         let mesh = Mesh::default();
         let bvh = Bvh::new(&mesh);
