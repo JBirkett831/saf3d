@@ -7,9 +7,12 @@ use crate::{
         ColourFor, Control, Editor, NOTE_FOR, ObjectAction, RenameOf, SceneAction, StartAction,
         Target, Tool, numbers,
     },
+    scene::ObjectKind,
     ui::{
-        balls::ball_key,
-        layout::{BEAD_R, bottom_pill, object_beads, pill_at, scene_bead, tool_beads},
+        balls::{ball_key, pic_key},
+        layout::{
+            BEAD_R, bottom_pill, object_beads, pill_at, pill_right_of, scene_bead, tool_beads,
+        },
         scene::{Area, Item, Scene, UI_SIZE},
     },
 };
@@ -47,6 +50,8 @@ pub(super) enum Row {
     Swatch(String, [u8; 3], Target),
     /// Buttons side by side.
     Cells(Vec<(String, Target, bool)>),
+    /// A name, then buttons side by side.
+    Chips(&'static str, Vec<(String, Target, bool)>),
     /// The sun dome.
     Dome,
 }
@@ -66,6 +71,8 @@ pub(super) struct Stacked {
     pub w: f32,
     /// Where each colour chip is.
     pub chips: Vec<(ColourFor, (f32, f32))>,
+    /// Each row's middle (y).
+    pub rows: Vec<f32>,
 }
 
 /// Where a pill opens.
@@ -75,6 +82,8 @@ pub(super) enum Place {
     Beside((f32, f32)),
     /// Under the scene bead.
     Below((f32, f32)),
+    /// Just right of this point (another pill's right side).
+    RightOf((f32, f32)),
 }
 
 impl B<'_> {
@@ -238,13 +247,16 @@ impl B<'_> {
         let c = match place {
             Place::Beside(a) => pill_at(a, size, self.ed.win),
             Place::Below(a) => (a.0, a.1 + BEAD_R + 10.0 + h / 2.0),
+            Place::RightOf(a) => pill_right_of(a, size, self.ed.win),
         };
         self.pill(c, size);
         let mut y = c.1 - h / 2.0 + PAD / 2.0;
         let mut chips = Vec::new();
+        let mut ys = Vec::new();
         for r in rows {
             let ry = y + r.height() / 2.0;
             y += r.height();
+            ys.push(ry);
             match r {
                 Row::Line(text, t, on) => self.row((c.0, ry), w, text, t, on),
                 Row::Triple(label, cs, unit) => {
@@ -271,10 +283,24 @@ impl B<'_> {
                         self.row((x, ry), cw, text, t, on);
                     }
                 }
+                Row::Chips(label, cells) => {
+                    let label_w = 84.0;
+                    self.label(c.0 - w / 2.0 + label_w / 2.0, ry, label, 0.07);
+                    let cw = (w - label_w - PAD / 2.0) / cells.len().max(1) as f32;
+                    for (k, (text, t, on)) in cells.into_iter().enumerate() {
+                        let x = c.0 - w / 2.0 + label_w + cw * (k as f32 + 0.5);
+                        self.row((x, ry), cw, text, t, on);
+                    }
+                }
                 Row::Dome => self.sun_dome((c.0, ry)),
             }
         }
-        Stacked { c, w, chips }
+        Stacked {
+            c,
+            w,
+            chips,
+            rows: ys,
+        }
     }
 
     /// The wheel for the open picker, if one of `chips` is it, beside the
@@ -504,6 +530,15 @@ fn editing(b: &mut B, win: (f32, f32)) {
             alpha: a,
         });
         match &o.kind {
+            ObjectKind::Picture(pic) => b.s.items.push(Item::Image {
+                x: p.0,
+                y: p.1,
+                w: BEAD_R * 1.7,
+                h: BEAD_R * 1.7,
+                key: pic_key(&pic.asset),
+                round: true,
+                alpha: a,
+            }),
             k if k.is_body() => b.s.items.push(Item::Image {
                 x: p.0,
                 y: p.1,
@@ -591,13 +626,13 @@ fn editing(b: &mut B, win: (f32, f32)) {
         }
         Some(Target::Object(id)) => {
             if let Some((i, p)) = slots.beads.iter().find(|(i, _)| scene.objects[*i].id == id) {
-                let visible = scene.objects[*i].visible;
-                let rows = ObjectAction::MENU
-                    .iter()
+                let o = &scene.objects[*i];
+                let rows = ObjectAction::menu(&o.kind)
+                    .into_iter()
                     .map(|a| {
                         (
-                            a.label(visible).to_string(),
-                            Target::ObjectMenu(id, *a),
+                            a.label(o.visible).to_string(),
+                            Target::ObjectMenu(id, a),
                             false,
                         )
                     })

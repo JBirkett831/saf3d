@@ -2,7 +2,7 @@ use super::{balls::*, build::build, scene::*};
 use crate::{
     editor::*,
     io::store::Store,
-    scene::{Material, ObjectKind, Pattern, PointLight, Shape},
+    scene::{Material, ObjectKind, Pattern, PictureSpec, PointLight, Shape, TextSpec},
     trace::Frame,
 };
 use std::time::{Duration, Instant};
@@ -86,7 +86,7 @@ fn frame(pass: u32, passes: u32, done: bool) -> Frame {
 }
 
 #[test]
-fn scene_menu_copy_in_order() {
+fn scene_menu_order() {
     let (mut e, _d) = open();
     e.menu = Some(Target::SceneBead);
     let s = build(&e, WIN);
@@ -99,6 +99,7 @@ fn scene_menu_copy_in_order() {
             "Render",
             "Render size…",
             "Save PNG…",
+            "Export model…",
             "Undo",
             "Redo"
         ]
@@ -115,15 +116,27 @@ fn scene_menu_copy_in_order() {
 }
 
 #[test]
-fn add_pill_copy_in_order() {
+fn add_menu_order() {
     let (mut e, _d) = open();
     e.set_tool(Some(Tool::Add));
     let s = build(&e, WIN);
     assert_eq!(
         texts(&s),
         [
-            "Sphere", "Cube", "Cylinder", "Cone", "Torus", "Pyramid", "Disc", "Square", "Ground",
-            "Water", "Light"
+            "Sphere",
+            "Cube",
+            "Cylinder",
+            "Cone",
+            "Torus",
+            "Pyramid",
+            "Disc",
+            "Square",
+            "Ground",
+            "Water",
+            "Light",
+            "Text",
+            "Logo…",
+            "Picture…"
         ]
     );
     let order: Vec<_> = s
@@ -138,20 +151,48 @@ fn add_pill_copy_in_order() {
 }
 
 #[test]
-fn object_menu_copy() {
+fn object_menu_order() {
     let (mut e, _d) = open();
     let id = sphere(&e);
     e.menu = Some(Target::Object(id));
     let s = build(&e, WIN);
     assert_eq!(
         texts(&s),
-        ["Duplicate", "Rename", "Hide", "Edit material", "Delete"]
+        [
+            "Duplicate",
+            "Rename",
+            "Hide",
+            "Edit material",
+            "Export…",
+            "Delete"
+        ]
     );
     for a in ObjectAction::MENU {
         assert!(has(&s, Target::ObjectMenu(id, a)), "{a:?}");
     }
     e.scene.as_mut().unwrap().get_mut(id).unwrap().visible = false;
     assert_eq!(texts(&build(&e, WIN))[2], "Show");
+    // Ground: no Export…; a light: neither Edit material nor Export….
+    let g = shape_id(&e, Shape::Ground);
+    e.menu = Some(Target::Object(g));
+    assert_eq!(
+        texts(&build(&e, WIN)),
+        ["Duplicate", "Rename", "Hide", "Edit material", "Delete"]
+    );
+    let l = e.scene.as_mut().unwrap().add(
+        ObjectKind::Light(PointLight {
+            colour: [1.0; 3],
+            strength: 5.0,
+            range: 20.0,
+        }),
+        Default::default(),
+        Material::default(),
+    );
+    e.menu = Some(Target::Object(l));
+    let s = build(&e, WIN);
+    assert_eq!(texts(&s), ["Duplicate", "Rename", "Hide", "Delete"]);
+    assert!(!has(&s, Target::ObjectMenu(l, ObjectAction::Export)));
+    assert!(!has(&s, Target::ObjectMenu(l, ObjectAction::EditMaterial)));
 }
 
 #[test]
@@ -317,6 +358,14 @@ fn every_bead_and_pill_is_inside_the_oval() {
             Default::default(),
             crate::scene::presets::preset("Gold").unwrap(),
         );
+        let text = e.scene.as_mut().unwrap().add(
+            ObjectKind::Text(TextSpec {
+                text: "Two\nlines".into(),
+                ..Default::default()
+            }),
+            Default::default(),
+            crate::scene::presets::preset("Gold").unwrap(),
+        );
         e.selected = Some(id);
         type State = Box<dyn Fn(&mut Editor)>;
         let mut states: Vec<State> = vec![Box::new(|_| {})];
@@ -343,6 +392,20 @@ fn every_bead_and_pill_is_inside_the_oval() {
         states.push(Box::new(move |e| {
             e.selected = Some(light);
             e.picker = Some(ColourFor::Light);
+        }));
+        states.push(Box::new(move |e| {
+            e.set_tool(Some(Tool::Select));
+            e.selected = Some(text);
+        }));
+        states.push(Box::new(move |e| {
+            e.set_tool(Some(Tool::Select));
+            e.selected = Some(text);
+            e.families = (0..40).map(|i| format!("Family {i}")).collect();
+            e.font_search = Some(FontSearch::default());
+        }));
+        states.push(Box::new(move |e| {
+            e.font_search = None;
+            e.selected = Some(id);
         }));
         states.push(Box::new(|e| e.sizes_open = true));
         states.push(Box::new(|e| e.menu = Some(Target::SceneBead)));
@@ -1008,4 +1071,238 @@ fn preview_renders_off_thread_and_waits_150ms() {
     balls.sync(&e, t3 + Duration::from_secs(5));
     assert_eq!(balls.asked(), 2);
     assert!(balls.wake_in(t3).is_none());
+}
+
+// ---- Text, logos and pictures ------------------------------------------------
+
+fn add_kind(e: &mut Editor, kind: ObjectKind) -> u64 {
+    let id = e.scene.as_mut().unwrap().add(
+        kind,
+        Default::default(),
+        crate::scene::presets::preset("Gold").unwrap(),
+    );
+    e.selected = Some(id);
+    e.set_tool(Some(Tool::Select));
+    id
+}
+
+fn text_kind(text: &str) -> ObjectKind {
+    ObjectKind::Text(TextSpec {
+        text: text.into(),
+        font: "Some Font".into(),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn line_rows_only_for_multiline() {
+    let (mut e, _d) = open();
+    let id = add_kind(&mut e, text_kind("Hello"));
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Text  Hello",
+            "Font  Some Font",
+            "Bold",
+            "Italic",
+            "Depth",
+            "Front bevel",
+            "Flat",
+            "Round",
+            "Chisel",
+            "Step",
+            "Size",
+            "Back bevel",
+            "Flat",
+            "Round",
+            "Chisel",
+            "Step",
+            "Size",
+            "Letter spacing",
+            "Position",
+            "Turn",
+            "Size",
+            "Edit material",
+        ],
+    );
+    let t = texts(&s);
+    assert!(!t.iter().any(|x| x.starts_with("Line spacing")), "{t:?}");
+    assert!(!t.iter().any(|x| x.starts_with("Align")), "{t:?}");
+    for c in [
+        Control::TextEdit,
+        Control::Font,
+        Control::Bold,
+        Control::Italic,
+        Control::Depth,
+        Control::BevelSize(Side::Front),
+        Control::BevelSize(Side::Back),
+        Control::LetterSpacing,
+    ] {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+    for side in [Side::Front, Side::Back] {
+        for st in crate::scene::BEVEL_STYLES {
+            assert!(has(&s, Target::Control(Control::BevelStyle(side, st))));
+        }
+    }
+    // Two lines: line spacing and align, and the first line with "…".
+    if let ObjectKind::Text(t) = &mut e.scene.as_mut().unwrap().get_mut(id).unwrap().kind {
+        t.text = "Hello\nthere".into();
+    }
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Text  Hello…",
+            "Letter spacing",
+            "Line spacing",
+            "Align",
+            "Left",
+            "Center",
+            "Right",
+            "Position",
+        ],
+    );
+    assert!(has(&s, Target::Control(Control::LineSpacing)));
+    for a in [
+        crate::scene::Align::Left,
+        crate::scene::Align::Center,
+        crate::scene::Align::Right,
+    ] {
+        assert!(has(&s, Target::Control(Control::Align(a))));
+    }
+    // While typing, the row shows what's typed, with a cursor.
+    e.typing = Some("Hel".into());
+    assert!(texts(&build(&e, WIN)).iter().any(|t| t == "Text  Hel|"));
+}
+
+#[test]
+fn logo_and_picture_pills() {
+    let (mut e, _d) = open();
+    add_kind(
+        &mut e,
+        ObjectKind::Logo(crate::scene::LogoSpec {
+            asset: "0000000000000000-1.svg".into(),
+            depth: 0.3,
+            front: TextSpec::default().front,
+            back: TextSpec::default().back,
+        }),
+    );
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Depth",
+            "Front bevel",
+            "Size",
+            "Back bevel",
+            "Size",
+            "Position",
+            "Edit material",
+        ],
+    );
+    assert!(!has(&s, Target::Control(Control::Font)));
+    assert!(!has(&s, Target::Control(Control::LetterSpacing)));
+    add_kind(
+        &mut e,
+        ObjectKind::Picture(PictureSpec {
+            asset: "0000000000000000-1.png".into(),
+            aspect: 1.0,
+        }),
+    );
+    let s = build(&e, WIN);
+    in_order(&s, &["Position", "Turn", "Size", "Edit material"]);
+    assert!(!has(&s, Target::Control(Control::Depth)));
+    assert!(!texts(&s).iter().any(|t| t.contains("bevel")));
+}
+
+#[test]
+fn font_list_shows_matches() {
+    let (mut e, _d) = open();
+    add_kind(&mut e, text_kind("Hi"));
+    e.families = vec!["Inter".into(), "Noto Sans".into(), "Some Font".into()];
+    e.font_search = Some(FontSearch::default());
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &["Type to search fonts", "Inter", "Noto Sans", "Some Font"],
+    );
+    for i in 0..3 {
+        assert!(has(&s, Target::FontPick(i)));
+    }
+    assert!(has(&s, Target::FontSearch));
+    e.font_search = Some(FontSearch {
+        query: "zz".into(),
+        first: 0,
+    });
+    let s = build(&e, WIN);
+    in_order(&s, &["Search: zz|", "No fonts match"]);
+    assert!(!has(&s, Target::FontPick(0)));
+}
+
+#[test]
+fn object_beads_for_text_logo_and_picture() {
+    let (mut e, _d) = open();
+    let t = add_kind(&mut e, text_kind("Hi"));
+    let p = add_kind(
+        &mut e,
+        ObjectKind::Picture(PictureSpec {
+            asset: "00000000000000aa-7.png".into(),
+            aspect: 1.0,
+        }),
+    );
+    let s = build(&e, WIN);
+    let images: Vec<String> = s
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Image { key, .. } => Some(key.clone()),
+            _ => None,
+        })
+        .collect();
+    let sc = e.scene.as_ref().unwrap();
+    assert!(images.contains(&ball_key(&sc.get(t).unwrap().material)));
+    assert!(images.contains(&"pic:00000000000000aa-7.png".to_string()));
+    let _ = p;
+}
+
+#[test]
+fn picture_beads_show_the_picture() {
+    crate::io::assets::test_dir();
+    let (mut e, _d) = open();
+    // 8 × 4: red on the left half, blue on the right.
+    let mut px = Vec::new();
+    for _ in 0..4 {
+        for x in 0..8 {
+            px.extend(if x < 4 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            });
+        }
+    }
+    let asset = crate::io::assets::put(&crate::io::png::encode_png(8, 4, &px), "png").unwrap();
+    add_kind(
+        &mut e,
+        ObjectKind::Picture(PictureSpec {
+            asset: asset.clone(),
+            aspect: 2.0,
+        }),
+    );
+    let (paint, _) = painter();
+    let mut balls = Balls::with_paint(|| {}, paint);
+    let key = format!("pic:{asset}");
+    let pics = sync_until(&mut balls, &e, |p| p.iter().any(|p| p.key == key));
+    let pic = pics.iter().find(|p| p.key == key).unwrap();
+    assert_eq!((pic.w, pic.h), (THUMB, THUMB));
+    assert_eq!(pic.rgba.len(), (THUMB * THUMB * 4) as usize);
+    // The middle square: red left, blue right.
+    let at = |x: u32, y: u32| &pic.rgba[((y * THUMB + x) * 4) as usize..][..4];
+    assert_eq!(at(4, 32), [255, 0, 0, 255]);
+    assert_eq!(at(THUMB - 4, 32), [0, 0, 255, 255]);
+    // Kept, not decoded again.
+    let again = balls.sync(&e, Instant::now());
+    let b = again.iter().find(|p| p.key == key).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&pic.rgba, &b.rgba));
 }

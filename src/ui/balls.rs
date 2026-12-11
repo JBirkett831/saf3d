@@ -1,5 +1,7 @@
 //! The material balls the UI shows: a 64 px one on each object bead and
-//! preset bead, and a 96 px live preview in the material pill.
+//! preset bead, and a 96 px live preview in the material pill. A picture
+//! object's bead shows the picture instead (`pic:<asset>`), its middle
+//! square at 64 px, read and scaled on a worker too.
 //!
 //! `build()` stays pure: it only names a picture (`ball:<hash>`, or
 //! `preview`). This is the other half, the app's. Once per redraw the app
@@ -20,7 +22,9 @@
 
 use crate::{
     editor::Editor,
-    scene::{Material, presets},
+    geom::Picture,
+    io::assets,
+    scene::{Material, ObjectKind, presets},
     trace::material_ball,
 };
 use std::{
@@ -78,8 +82,69 @@ pub fn ball_key(m: &Material) -> String {
     format!("ball:{:016x}", material_key(m))
 }
 
+/// The renderer's key for a picture object's bead.
+pub fn pic_key(asset: &str) -> String {
+    format!("pic:{asset}")
+}
+
+/// The middle square of `pic`, `side` px square (box filtered).
+fn square_thumb(pic: &Picture, side: u32) -> Vec<u8> {
+    let sq = pic.w.min(pic.h);
+    let (x0, y0) = ((pic.w - sq) / 2, (pic.h - sq) / 2);
+    // Source rows or columns [from, to) for output pixel `o`.
+    let span = |o: u32| {
+        let from = (o as u64 * sq as u64 / side as u64) as u32;
+        let to = ((o as u64 + 1) * sq as u64).div_ceil(side as u64) as u32;
+        (from, to.max(from + 1).min(sq))
+    };
+    let mut out = Vec::with_capacity((side * side * 4) as usize);
+    for oy in 0..side {
+        let (ya, yb) = span(oy);
+        for ox in 0..side {
+            let (xa, xb) = span(ox);
+            let mut sum = [0u32; 4];
+            for y in ya..yb {
+                for x in xa..xb {
+                    let i = (((y0 + y) * pic.w + x0 + x) * 4) as usize;
+                    for (k, s) in sum.iter_mut().enumerate() {
+                        *s += u32::from(pic.rgba[i + k]);
+                    }
+                }
+            }
+            let n = (yb - ya) * (xb - xa);
+            out.extend(sum.map(|s| ((s + n / 2) / n) as u8));
+        }
+    }
+    out
+}
+
+/// The bead picture of asset `name`, or `None` if it can't be read.
+fn picture_thumb(name: &str) -> Option<Vec<u8>> {
+    let pic = Picture::decode(&std::fs::read(assets::path(name)?).ok()?)?;
+    Some(square_thumb(&pic, THUMB))
+}
+
+/// The pictures picture objects' beads show.
+fn wanted_pics(ed: &Editor) -> Vec<&str> {
+    let Some(s) = &ed.scene else {
+        return Vec::new();
+    };
+    let mut v: Vec<&str> = s
+        .objects
+        .iter()
+        .filter_map(|o| match &o.kind {
+            ObjectKind::Picture(p) => Some(p.asset.as_str()),
+            _ => None,
+        })
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// Every material with a bead on screen now, with its object (presets
-/// have none): the objects', and (with the material pill open) the presets'.
+/// have none): the objects' (pictures show themselves instead), and (with
+/// the material pill open) the presets'.
 fn wanted(ed: &Editor) -> Vec<(Option<u64>, Material)> {
     let Some(s) = &ed.scene else {
         return Vec::new();
@@ -87,7 +152,7 @@ fn wanted(ed: &Editor) -> Vec<(Option<u64>, Material)> {
     let mut v: Vec<_> = s
         .objects
         .iter()
-        .filter(|o| o.kind.is_body())
+        .filter(|o| o.kind.is_body() && !matches!(o.kind, ObjectKind::Picture(_)))
         .map(|o| (Some(o.id), o.material.clone()))
         .collect();
     if ed.material_open && ed.tool_open {
@@ -114,6 +179,8 @@ enum Done {
     Thumb(u64, Vec<u8>),
     /// (preview round, look, picture)
     Preview(u64, u64, Vec<u8>),
+    /// A picture bead's picture (`None`: it couldn't be read).
+    Pic(String, Option<Vec<u8>>),
 }
 
 pub struct Balls {
@@ -127,6 +194,11 @@ pub struct Balls {
     last: HashMap<u64, (u64, Arc<Vec<u8>>)>,
     to_thumbs: Sender<(u64, Material)>,
     to_preview: Sender<(u64, u64, Material)>,
+    to_pics: Sender<String>,
+    /// Picture beads' pictures by asset; `None` for one that can't be read.
+    pics: HashMap<String, Option<Arc<Vec<u8>>>>,
+    /// Picture beads asked of the worker and not back yet.
+    pics_pending: HashSet<String>,
     from_worker: Receiver<Done>,
     /// The newest preview back from the worker.
     shown: Option<(u64, Arc<Vec<u8>>)>,
@@ -154,6 +226,19 @@ impl Balls {
         let (tx, from_worker) = channel();
         let (to_thumbs, thumbs_rx) = channel::<(u64, Material)>();
         let (to_preview, preview_rx) = channel::<(u64, u64, Material)>();
+        let (to_pics, pics_rx) = channel::<String>();
+        {
+            let (tx, wake) = (tx.clone(), wake.clone());
+            std::thread::spawn(move || {
+                while let Ok(name) = pics_rx.recv() {
+                    let px = picture_thumb(&name);
+                    if tx.send(Done::Pic(name, px)).is_err() {
+                        break;
+                    }
+                    wake();
+                }
+            });
+        }
         {
             let (tx, wake, paint) = (tx.clone(), wake.clone(), paint.clone());
             // Each worker ends when the `Balls` is dropped (its channel closes).
@@ -189,6 +274,9 @@ impl Balls {
             last: HashMap::new(),
             to_thumbs,
             to_preview,
+            to_pics,
+            pics: HashMap::new(),
+            pics_pending: HashSet::new(),
             from_worker,
             shown: None,
             sent: None,
@@ -203,6 +291,7 @@ impl Balls {
     /// preview, as far as the workers have drawn them. Unchanged ones come
     /// back as the same `Arc`. Never draws a ball itself.
     pub fn sync(&mut self, ed: &Editor, now: Instant) -> Vec<Pic> {
+        let mut pics = Vec::new();
         while let Ok(done) = self.from_worker.try_recv() {
             match done {
                 Done::Thumb(k, px) => {
@@ -213,10 +302,33 @@ impl Balls {
                     self.shown = Some((k, Arc::new(px)));
                 }
                 Done::Preview(..) => {}
+                Done::Pic(name, px) => {
+                    self.pics_pending.remove(&name);
+                    self.pics.insert(name, px.map(Arc::new));
+                }
             }
         }
 
-        let mut pics = Vec::new();
+        let shown_pics = wanted_pics(ed);
+        for name in &shown_pics {
+            match self.pics.get(*name) {
+                Some(Some(px)) => pics.push(Pic {
+                    key: pic_key(name),
+                    version: 1,
+                    w: THUMB,
+                    h: THUMB,
+                    rgba: px.clone(),
+                }),
+                Some(None) => {}
+                None => {
+                    if self.pics_pending.insert(name.to_string()) {
+                        let _ = self.to_pics.send(name.to_string());
+                    }
+                }
+            }
+        }
+        self.pics.retain(|k, _| shown_pics.contains(&k.as_str()));
+
         let (mut keep, mut named) = (HashSet::new(), HashSet::new());
         let busy = ed.busy();
         for (obj, m) in wanted(ed) {

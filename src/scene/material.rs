@@ -41,6 +41,26 @@ pub struct Material {
     pub metal: bool,
 }
 
+impl Default for Material {
+    /// Plain white matte: no pattern, no highlight, no mirror, opaque.
+    fn default() -> Self {
+        Material {
+            name: "White".to_string(),
+            colour: [1.0; 3],
+            colour2: [1.0; 3],
+            pattern: Pattern::None,
+            pattern_scale: 1.0,
+            gloss: 0.0,
+            shine: 10.0,
+            mirror: 0.0,
+            clear: 0.0,
+            bend: 1.5,
+            bump: 0.0,
+            metal: false,
+        }
+    }
+}
+
 /// One sRGB byte as linear light.
 pub(crate) fn lin(c: u8) -> f32 {
     let c = f32::from(c) / 255.0;

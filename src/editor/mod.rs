@@ -7,6 +7,7 @@ pub mod colour;
 pub mod gizmo;
 pub mod numbers;
 pub mod render_job;
+pub mod text_edit;
 
 use std::{
     collections::HashMap,
@@ -21,13 +22,16 @@ use crate::{
         store::{Claim, Id, Recent, Store},
     },
     scene::{
-        Material, ObjectKind, Pattern, PointLight, Quality, Rgb, Scene, Shape, Transform, presets,
+        Align, BevelStyle, Material, ObjectKind, Pattern, PointLight, Quality, Rgb, Scene, Shape,
+        TextSpec, Transform, presets,
     },
     trace::{Frame, Prepared, bound, first_hit},
     view::{Quick, View},
 };
 use glam::Vec3;
 use render_job::RenderState;
+use text_edit::Typing;
+pub use text_edit::{FONT_ROWS, FontSearch};
 
 /// Kept scenes are saved this long after the last change.
 pub const SAVE_AFTER: Duration = Duration::from_secs(2);
@@ -185,6 +189,12 @@ pub enum Effect {
     Spawn(Vec<String>),
     /// Ask the Save picker for the last render's PNG.
     PickSave { name: String },
+    /// Ask the Open picker for a file, then call [`Editor::add_logo`] or
+    /// [`Editor::add_picture`] with it.
+    PickOpen(OpenFor),
+    /// Ask the Save picker where to export the scene (or only object
+    /// `only`) as a 3D model; `name` is the suggested file name.
+    PickExport { name: String, only: Option<u64> },
     /// Render this scene as render `generation` (stopping any other).
     StartRender(u64, Scene),
     /// Stop the running render; its last frame stays up.
@@ -196,6 +206,13 @@ pub enum Effect {
     Note(String),
 }
 
+/// What an Open picker is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenFor {
+    Logo,
+    Picture,
+}
+
 /// The scene bead's pill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SceneAction {
@@ -205,18 +222,20 @@ pub enum SceneAction {
     Render,
     RenderSize,
     SavePng,
+    ExportModel,
     Undo,
     Redo,
 }
 
 impl SceneAction {
-    pub const MENU: [SceneAction; 8] = [
+    pub const MENU: [SceneAction; 9] = [
         SceneAction::Gallery,
         SceneAction::New,
         SceneAction::Rename,
         SceneAction::Render,
         SceneAction::RenderSize,
         SceneAction::SavePng,
+        SceneAction::ExportModel,
         SceneAction::Undo,
         SceneAction::Redo,
     ];
@@ -229,6 +248,7 @@ impl SceneAction {
             SceneAction::Render => "Render",
             SceneAction::RenderSize => "Render size…",
             SceneAction::SavePng => "Save PNG…",
+            SceneAction::ExportModel => "Export model…",
             SceneAction::Undo => "Undo",
             SceneAction::Redo => "Redo",
         }
@@ -265,17 +285,32 @@ pub enum ObjectAction {
     Rename,
     Hide,
     EditMaterial,
+    Export,
     Delete,
 }
 
 impl ObjectAction {
-    pub const MENU: [ObjectAction; 5] = [
+    pub const MENU: [ObjectAction; 6] = [
         ObjectAction::Duplicate,
         ObjectAction::Rename,
         ObjectAction::Hide,
         ObjectAction::EditMaterial,
+        ObjectAction::Export,
         ObjectAction::Delete,
     ];
+
+    /// The menu for an object of `kind`: lights have no material and don't
+    /// export, nor do the endless planes.
+    pub fn menu(kind: &ObjectKind) -> Vec<ObjectAction> {
+        ObjectAction::MENU
+            .into_iter()
+            .filter(|a| match a {
+                ObjectAction::EditMaterial => kind.is_body(),
+                ObjectAction::Export => exports(kind),
+                _ => true,
+            })
+            .collect()
+    }
 
     /// `visible`: whether the object shows now (Hide or Show).
     pub fn label(self, visible: bool) -> &'static str {
@@ -285,9 +320,15 @@ impl ObjectAction {
             ObjectAction::Hide if visible => "Hide",
             ObjectAction::Hide => "Show",
             ObjectAction::EditMaterial => "Edit material",
+            ObjectAction::Export => "Export…",
             ObjectAction::Delete => "Delete",
         }
     }
+}
+
+/// Whether an object of `kind` can be exported (bodies, not endless planes).
+fn exports(kind: &ObjectKind) -> bool {
+    kind.is_body() && !matches!(kind, ObjectKind::Shape(s) if is_plane(*s))
 }
 
 /// An item in the Add pill.
@@ -295,10 +336,15 @@ impl ObjectAction {
 pub enum AddItem {
     Shape(Shape),
     Light,
+    Text,
+    /// Picks an SVG first.
+    Logo,
+    /// Picks a picture first.
+    Picture,
 }
 
 impl AddItem {
-    pub const MENU: [AddItem; 11] = [
+    pub const MENU: [AddItem; 14] = [
         AddItem::Shape(Shape::Sphere),
         AddItem::Shape(Shape::Cube),
         AddItem::Shape(Shape::Cylinder),
@@ -310,6 +356,9 @@ impl AddItem {
         AddItem::Shape(Shape::Ground),
         AddItem::Shape(Shape::Water),
         AddItem::Light,
+        AddItem::Text,
+        AddItem::Logo,
+        AddItem::Picture,
     ];
 
     pub fn label(self) -> &'static str {
@@ -325,6 +374,9 @@ impl AddItem {
             AddItem::Shape(Shape::Ground) => "Ground",
             AddItem::Shape(Shape::Water) => "Water",
             AddItem::Light => "Light",
+            AddItem::Text => "Text",
+            AddItem::Logo => "Logo…",
+            AddItem::Picture => "Picture…",
         }
     }
 }
@@ -350,6 +402,13 @@ pub enum ColourFor {
     Clouds,
     /// The selected light's colour.
     Light,
+}
+
+/// Which face of an extruded text or logo a bevel is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Front,
+    Back,
 }
 
 /// The settings in pills: numbers first, then buttons and toggles.
@@ -386,6 +445,11 @@ pub enum Control {
     LightStrength,
     LightRange,
     TorusMinor,
+    /// A text or logo's depth.
+    Depth,
+    BevelSize(Side),
+    LetterSpacing,
+    LineSpacing,
     LookThrough,
     CameraFromView,
     QuickView(Quick),
@@ -401,6 +465,14 @@ pub enum Control {
     RenderStop,
     RenderSave,
     RenderBack,
+    /// Start typing the selected text's text.
+    TextEdit,
+    /// Open (or close) the font list.
+    Font,
+    Bold,
+    Italic,
+    BevelStyle(Side, BevelStyle),
+    Align(Align),
 }
 
 /// What a click landed on (topmost first in the UI scene).
@@ -423,6 +495,10 @@ pub enum Target {
     Start(StartAction),
     Recent(usize),
     Forget(usize),
+    /// The font list's search line.
+    FontSearch,
+    /// A font in the list (an index into [`Editor::families`]).
+    FontPick(usize),
     /// Inside a pill or menu but on nothing: keeps clicks off the view.
     Backing,
 }
@@ -507,6 +583,15 @@ pub struct Editor {
     pub renaming: Option<(RenameOf, String)>,
     /// The name so far of a material being kept as a preset.
     pub naming_preset: Option<String>,
+    /// The selected text's text being typed (shown live, one undo step
+    /// when it's done).
+    pub typing: Option<String>,
+    /// Which text is being typed into, and how it was.
+    typing_of: Option<Typing>,
+    /// Installed font families, read when the font list first opens.
+    pub families: Vec<String>,
+    /// The font list is open.
+    pub font_search: Option<FontSearch>,
     /// Each wheel's colour (hue and saturation kept even at black).
     hsv: HashMap<ColourFor, [f32; 3]>,
     gesture: Gesture,
@@ -603,6 +688,10 @@ impl Editor {
             entering: None,
             renaming: None,
             naming_preset: None,
+            typing: None,
+            typing_of: None,
+            families: Vec::new(),
+            font_search: None,
             hsv: HashMap::new(),
             gesture: Gesture::None,
             undo: Vec::new(),
@@ -651,6 +740,7 @@ impl Editor {
             .map_err(|_| io::Error::other("it's open in another drop"))?;
         let scene = self.store.load(&id)?;
         self.start(scene, id, Some(claim));
+        self.note_missing();
         Ok(())
     }
 
@@ -680,6 +770,9 @@ impl Editor {
         self.entering = None;
         self.renaming = None;
         self.naming_preset = None;
+        self.typing = None;
+        self.typing_of = None;
+        self.font_search = None;
     }
 
     pub fn say(&mut self, text: impl Into<String>) {
@@ -928,12 +1021,42 @@ impl Editor {
         best.map(|(_, id)| id)
     }
 
-    /// Add `item` where the view's centre ray meets the ground (else 6
-    /// units ahead), resting on y = 0; a light floats 3 up. It's selected.
+    /// Add `item` (see [`Editor::add_object`]). A logo or picture asks
+    /// for its file first.
     fn add(&mut self, item: AddItem) {
         if self.scene.is_none() {
             return;
         }
+        let preset = |name| presets::preset(name).expect("built-in preset");
+        let (kind, material) = match item {
+            AddItem::Logo => return self.out.push(Effect::PickOpen(OpenFor::Logo)),
+            AddItem::Picture => return self.out.push(Effect::PickOpen(OpenFor::Picture)),
+            AddItem::Light => (
+                ObjectKind::Light(PointLight {
+                    colour: [1.0; 3],
+                    strength: 1.0,
+                    range: 5.0,
+                }),
+                preset("Plastic"),
+            ),
+            AddItem::Shape(s) => (
+                ObjectKind::Shape(s),
+                preset(match s {
+                    Shape::Ground => "Sand",
+                    Shape::Water => "Water",
+                    _ => "Plastic",
+                }),
+            ),
+            AddItem::Text => (ObjectKind::Text(TextSpec::default()), preset("Gold")),
+        };
+        self.add_object(kind, material, None);
+    }
+
+    /// Add an object where the view's centre ray meets the ground (else 6
+    /// units ahead), resting on y = 0 by the bottom of its bounds; a light
+    /// floats 3 up. One undo step; it's selected. `name` replaces the
+    /// kind's own name.
+    fn add_object(&mut self, kind: ObjectKind, material: Material, name: Option<String>) {
         let ray = self
             .view
             .ray_at((self.win.0 / 2.0, self.win.1 / 2.0), self.win);
@@ -942,33 +1065,23 @@ impl Editor {
             .filter(|t| *t > 0.0)
             .unwrap_or(ADD_AHEAD);
         let p = ray.at(t);
-        let preset = |name| presets::preset(name).expect("built-in preset");
-        let (kind, y, material) = match item {
-            AddItem::Light => (
-                ObjectKind::Light(PointLight {
-                    colour: [1.0; 3],
-                    strength: 1.0,
-                    range: 5.0,
-                }),
-                3.0,
-                preset("Plastic"),
-            ),
-            AddItem::Shape(s) => (
-                ObjectKind::Shape(s),
-                rest_height(s),
-                preset(match s {
-                    Shape::Ground => "Sand",
-                    Shape::Water => "Water",
-                    _ => "Plastic",
-                }),
-            ),
+        let y = match &kind {
+            ObjectKind::Light(_) => 3.0,
+            ObjectKind::Shape(s) => rest_height(*s),
+            k => text_edit::local_bounds(k).map_or(0.0, |(lo, _)| -lo.y),
         };
         let at = Transform {
             pos: Vec3::new(p.x, y, p.z),
             ..Transform::default()
         };
         let mut new = None;
-        self.edit(|s| new = Some(s.add(kind, at, material)));
+        self.edit(|s| {
+            let id = s.add(kind, at, material);
+            if let (Some(o), Some(name)) = (s.get_mut(id), name) {
+                o.name = name;
+            }
+            new = Some(id);
+        });
         self.selected = new;
     }
 
@@ -998,6 +1111,15 @@ impl Editor {
                 self.tool_open = true;
                 self.picker = None;
                 self.material_open = shape;
+            }
+            ObjectAction::Export => {
+                if exports(&o.kind) {
+                    let name = format!("{}.glb", safe_file_name(&o.name));
+                    self.out.push(Effect::PickExport {
+                        name,
+                        only: Some(id),
+                    });
+                }
             }
             ObjectAction::Delete => {
                 self.edit(|s| s.remove(id));
@@ -1105,7 +1227,13 @@ impl Editor {
                 ),
                 None => (o.at.pos, PLANE_FRAME),
             },
-            _ => (o.at.pos, 1.0),
+            kind => match text_edit::local_bounds(kind) {
+                Some((lo, hi)) => (
+                    o.at.matrix().transform_point3((lo + hi) / 2.0),
+                    (hi - lo).length() / 2.0 * o.at.size.abs().max_element(),
+                ),
+                None => (o.at.pos, 1.0),
+            },
         };
         let balls: Vec<_> = match self.selected.and_then(|id| s.get(id)) {
             Some(o) => vec![ball(o)],
@@ -1264,6 +1392,10 @@ impl Editor {
                     self.say("Render the scene first, then save it as a PNG.");
                 }
             }
+            SceneAction::ExportModel => {
+                let name = format!("{}.glb", safe_file_name(&scene.name));
+                self.out.push(Effect::PickExport { name, only: None });
+            }
             SceneAction::Undo => self.undo(),
             SceneAction::Redo => self.redo(),
         }
@@ -1313,6 +1445,12 @@ impl Editor {
             Control::RenderStop => self.stop_render(),
             Control::RenderSave => self.scene_action(SceneAction::SavePng),
             Control::RenderBack => self.leave_render(),
+            Control::TextEdit
+            | Control::Font
+            | Control::Bold
+            | Control::Italic
+            | Control::BevelStyle(..)
+            | Control::Align(_) => self.text_control(c),
             _ => {}
         }
     }
@@ -1369,10 +1507,15 @@ impl Editor {
         let text = s.chars().filter(|c| !c.is_control());
         if let Some((_, digits)) = &mut self.entering {
             digits.extend(text.filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-'));
+        } else if let Some(fs) = &mut self.font_search {
+            fs.query.extend(text);
+            fs.first = 0;
         } else if let Some((_, name)) = &mut self.renaming {
             name.extend(text);
         } else if let Some(name) = &mut self.naming_preset {
             name.extend(text);
+        } else if self.typing.is_some() {
+            self.type_text(&text.collect::<String>());
         }
     }
 
@@ -1407,6 +1550,12 @@ impl Editor {
                 _ => {}
             }
             return;
+        }
+        if self.font_search.is_some() {
+            return self.font_key(&key);
+        }
+        if self.typing.is_some() {
+            return self.typing_key(&key, mods);
         }
         // Mid-drag, keys wait: the drag holds on to its object. While the
         // render shows, the scene is out of sight: only Esc and Ctrl+R act.
@@ -1465,6 +1614,15 @@ impl Editor {
         mods: Mods,
         on: Option<Target>,
     ) {
+        if matches!(on, Some(Target::FontPick(_) | Target::FontSearch)) {
+            let notch = if pixels { delta.1 / 20.0 } else { delta.1 };
+            self.scroll_fonts(if notch > 0.0 { -1 } else { 1 });
+            return;
+        }
+        // A scroll that changes the scene comes after the typing's step.
+        if matches!(on, Some(Target::Control(_))) || self.look_through {
+            self.finish_typing();
+        }
         if let Some(Target::Control(c)) = on {
             let notch = if pixels { delta.1 / 20.0 } else { delta.1 };
             if notch == 0.0 {
@@ -1505,6 +1663,24 @@ impl Editor {
             self.finish_rename();
             self.finish_naming();
         }
+        if !matches!(
+            on,
+            Some(Target::Backing | Target::Control(Control::TextEdit))
+        ) {
+            self.finish_typing();
+        }
+        let fonts_open = self.font_search.is_some();
+        if !matches!(
+            on,
+            Some(
+                Target::Backing
+                    | Target::FontSearch
+                    | Target::FontPick(_)
+                    | Target::Control(Control::Font)
+            )
+        ) {
+            self.font_search = None;
+        }
         if let Some((c, _)) = &self.entering
             && on != Some(Target::Control(*c))
         {
@@ -1521,7 +1697,7 @@ impl Editor {
             return self.press_target(t, at, button);
         }
         // On the view: first it closes what's open.
-        if self.menu.is_some() || self.picker.is_some() || self.sizes_open {
+        if self.menu.is_some() || self.picker.is_some() || self.sizes_open || fonts_open {
             self.menu = None;
             self.picker = None;
             self.sizes_open = false;
@@ -1665,7 +1841,8 @@ impl Editor {
                     self.recent = self.store.recent();
                 }
             }
-            Target::Backing => {}
+            Target::FontPick(i) => self.pick_font(i),
+            Target::FontSearch | Target::Backing => {}
         }
     }
 

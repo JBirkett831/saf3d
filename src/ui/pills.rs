@@ -2,8 +2,15 @@
 //! and the material pill.
 
 use crate::{
-    editor::{AddItem, ColourFor, Control, ObjectAction, RENDER_SIZES, Target, Tool},
-    scene::{Material, ObjectKind, Pattern, Quality, Shape, presets},
+    editor::{
+        AddItem, ColourFor, Control, Editor, FONT_ROWS, ObjectAction, RENDER_SIZES, Side, Target,
+        Tool,
+        text_edit::{font_name, solid},
+    },
+    scene::{
+        Align, BEVEL_STYLES, BevelStyle, Material, ObjectKind, Pattern, Quality, Shape, TextSpec,
+        presets,
+    },
     ui::{
         balls::{PREVIEW_KEY, ball_key},
         build::{B, PAD, Place, ROW, Row, button, num, toggle},
@@ -32,6 +39,60 @@ const QUALITIES: [(Quality, &str); 3] = [
     (Quality::Good, "Good"),
     (Quality::Best, "Best"),
 ];
+
+const BEVEL_NAMES: [&str; 4] = ["Flat", "Round", "Chisel", "Step"];
+
+const ALIGNS: [(Align, &str); 3] = [
+    (Align::Left, "Left"),
+    (Align::Center, "Center"),
+    (Align::Right, "Right"),
+];
+
+/// Characters of a text shown in its row.
+const TEXT_SHOWN: usize = 24;
+
+/// The text row: the first line (with "…" if there's more), or while
+/// typing the end of what's typed, with a cursor.
+fn text_row(ed: &Editor, t: &TextSpec) -> Row {
+    let target = Target::Control(Control::TextEdit);
+    if let Some(typed) = &ed.typing {
+        let last = typed.rsplit('\n').next().unwrap_or("");
+        let n = last.chars().count();
+        let tail: String = last.chars().skip(n.saturating_sub(TEXT_SHOWN)).collect();
+        let more = if n > TEXT_SHOWN || typed.contains('\n') {
+            "…"
+        } else {
+            ""
+        };
+        return Row::Line(format!("Text  {more}{tail}|"), target, true);
+    }
+    let first = t.text.lines().next().unwrap_or("");
+    let head: String = first.chars().take(TEXT_SHOWN).collect();
+    let more = if head.len() < first.len() || t.text.contains('\n') {
+        "…"
+    } else {
+        ""
+    };
+    Row::Line(format!("Text  {head}{more}"), target, false)
+}
+
+/// A row of bevel style chips for `side`.
+fn bevel_row(label: &'static str, side: Side, now: BevelStyle) -> Row {
+    Row::Chips(
+        label,
+        BEVEL_STYLES
+            .iter()
+            .zip(BEVEL_NAMES)
+            .map(|(st, name)| {
+                (
+                    name.to_string(),
+                    Target::Control(Control::BevelStyle(side, *st)),
+                    *st == now,
+                )
+            })
+            .collect(),
+    )
+}
 
 /// Preset beads per row in the material pill, and their pitch.
 const PER_ROW: usize = 7;
@@ -81,14 +142,56 @@ impl B<'_> {
         };
         let moves_only = matches!(o.kind, ObjectKind::Light(_))
             || matches!(o.kind, ObjectKind::Shape(Shape::Ground | Shape::Water));
-        let mut rows = vec![
-            Row::Line(o.name.clone(), Target::Backing, false),
-            Row::Triple(
-                "Position",
-                [Control::PosX, Control::PosY, Control::PosZ],
-                "",
-            ),
-        ];
+        let mut rows = vec![Row::Line(o.name.clone(), Target::Backing, false)];
+        let text = match &o.kind {
+            ObjectKind::Text(t) => Some(t),
+            _ => None,
+        };
+        let mut font_row = None;
+        if let Some(t) = text {
+            rows.push(text_row(ed, t));
+            font_row = Some(rows.len());
+            rows.push(Row::Line(
+                format!("Font  {}", font_name(t)),
+                Target::Control(Control::Font),
+                ed.font_search.is_some(),
+            ));
+            rows.push(Row::Cells(vec![
+                ("Bold".into(), Target::Control(Control::Bold), t.bold),
+                ("Italic".into(), Target::Control(Control::Italic), t.italic),
+            ]));
+        }
+        if let Some((_, front, back)) = solid(&o.kind) {
+            rows.push(num(ed, Control::Depth, "Depth", ""));
+            rows.push(bevel_row("Front bevel", Side::Front, front.style));
+            rows.push(num(ed, Control::BevelSize(Side::Front), "Size", ""));
+            rows.push(bevel_row("Back bevel", Side::Back, back.style));
+            rows.push(num(ed, Control::BevelSize(Side::Back), "Size", ""));
+        }
+        if let Some(t) = text {
+            rows.push(num(ed, Control::LetterSpacing, "Letter spacing", ""));
+            if t.text.contains('\n') {
+                rows.push(num(ed, Control::LineSpacing, "Line spacing", ""));
+                rows.push(Row::Chips(
+                    "Align",
+                    ALIGNS
+                        .iter()
+                        .map(|(a, name)| {
+                            (
+                                name.to_string(),
+                                Target::Control(Control::Align(*a)),
+                                t.align == *a,
+                            )
+                        })
+                        .collect(),
+                ));
+            }
+        }
+        rows.push(Row::Triple(
+            "Position",
+            [Control::PosX, Control::PosY, Control::PosZ],
+            "",
+        ));
         if !moves_only {
             rows.push(Row::Triple(
                 "Turn",
@@ -118,8 +221,41 @@ impl B<'_> {
                 ));
             }
         }
-        let st = self.stack(Place::Beside(at), 270.0, rows);
+        let w = if solid(&o.kind).is_some() {
+            300.0
+        } else {
+            270.0
+        };
+        let st = self.stack(Place::Beside(at), w, rows);
         self.wheel_for(&st);
+        if let (Some(k), Some(t)) = (font_row, text)
+            && let Some(y) = st.rows.get(k)
+        {
+            self.font_list((st.c.0 + st.w / 2.0, *y), t);
+        }
+    }
+
+    /// The font list beside the text pill: a search line, then the fonts
+    /// that match.
+    fn font_list(&mut self, at: (f32, f32), t: &TextSpec) {
+        let ed = self.ed;
+        let Some(fs) = &ed.font_search else { return };
+        let search = if fs.query.is_empty() {
+            "Type to search fonts".to_string()
+        } else {
+            format!("Search: {}|", fs.query)
+        };
+        let mut rows = vec![(search, Target::FontSearch, !fs.query.is_empty())];
+        let found = ed.font_matches();
+        if found.is_empty() {
+            rows.push(("No fonts match".into(), Target::FontSearch, false));
+        }
+        let now = font_name(t);
+        for &i in found.iter().skip(fs.first).take(FONT_ROWS) {
+            let name = &ed.families[i];
+            rows.push((name.clone(), Target::FontPick(i), *name == now));
+        }
+        self.list(Place::RightOf(at), 200.0, rows);
     }
 
     fn camera_pill(&mut self, at: (f32, f32)) {

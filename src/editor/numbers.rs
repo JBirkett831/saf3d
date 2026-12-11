@@ -1,7 +1,10 @@
 //! The number rows in pills: what each shows, its range and step, and
 //! setting it exactly (typed) or by nudges (dragged or scrolled).
 
-use super::{Control, Editor, MAX_RENDER, MIN_RENDER, TOO_BIG};
+use super::{
+    Control, Editor, MAX_RENDER, MIN_RENDER, Side, TOO_BIG,
+    text_edit::{solid, solid_mut},
+};
 use crate::scene::{ObjectKind, Shape};
 
 /// A number row: its step and range in the units it shows; the scene keeps
@@ -52,6 +55,10 @@ pub fn spec(c: Control) -> Option<Num> {
         LightStrength => num(0.1, 0.0, 1000.0),
         LightRange => num(0.1, 0.1, 10_000.0),
         TorusMinor => num(0.01, 0.01, 1.0),
+        Depth => num(0.01, 0.01, 5.0),
+        BevelSize(_) => num(0.01, 0.0, 0.2),
+        LetterSpacing => num(0.01, -0.3, 1.0),
+        LineSpacing => num(0.05, 0.5, 3.0),
         _ => return None,
     })
 }
@@ -67,6 +74,10 @@ impl Editor {
         let m = || o().filter(|o| o.kind.is_body()).map(|o| &o.material);
         let l = || match &o()?.kind {
             ObjectKind::Light(l) => Some(l),
+            _ => None,
+        };
+        let t = || match &o()?.kind {
+            ObjectKind::Text(t) => Some(t),
             _ => None,
         };
         let v = match c {
@@ -104,6 +115,11 @@ impl Editor {
                 ObjectKind::Shape(Shape::Torus { minor }) => minor,
                 _ => return None,
             },
+            Depth => solid(&o()?.kind)?.0,
+            BevelSize(Side::Front) => solid(&o()?.kind)?.1.size,
+            BevelSize(Side::Back) => solid(&o()?.kind)?.2.size,
+            LetterSpacing => t()?.spacing,
+            LineSpacing => t()?.line_spacing,
             _ => return None,
         };
         Some(v * n.scale)
@@ -174,6 +190,24 @@ impl Editor {
                     TorusMinor => {
                         if let ObjectKind::Shape(Shape::Torus { minor }) = &mut o.kind {
                             *minor = v;
+                        }
+                    }
+                    Depth | BevelSize(_) => {
+                        if let Some((d, front, back)) = solid_mut(&mut o.kind) {
+                            match c {
+                                Depth => *d = v,
+                                BevelSize(Side::Front) => front.size = v,
+                                _ => back.size = v,
+                            }
+                        }
+                    }
+                    LetterSpacing | LineSpacing => {
+                        if let ObjectKind::Text(t) = &mut o.kind {
+                            if c == LetterSpacing {
+                                t.spacing = v;
+                            } else {
+                                t.line_spacing = v;
+                            }
                         }
                     }
                     _ if o.kind.is_body() => {

@@ -205,6 +205,7 @@ fn copy_in_order() {
             "Render",
             "Render size…",
             "Save PNG…",
+            "Export model…",
             "Undo",
             "Redo"
         ]
@@ -213,14 +214,33 @@ fn copy_in_order() {
     assert_eq!(
         add,
         [
-            "Sphere", "Cube", "Cylinder", "Cone", "Torus", "Pyramid", "Disc", "Square", "Ground",
-            "Water", "Light"
+            "Sphere",
+            "Cube",
+            "Cylinder",
+            "Cone",
+            "Torus",
+            "Pyramid",
+            "Disc",
+            "Square",
+            "Ground",
+            "Water",
+            "Light",
+            "Text",
+            "Logo…",
+            "Picture…"
         ]
     );
     let menu: Vec<_> = ObjectAction::MENU.iter().map(|a| a.label(true)).collect();
     assert_eq!(
         menu,
-        ["Duplicate", "Rename", "Hide", "Edit material", "Delete"]
+        [
+            "Duplicate",
+            "Rename",
+            "Hide",
+            "Edit material",
+            "Export…",
+            "Delete"
+        ]
     );
     assert_eq!(ObjectAction::Hide.label(false), "Show");
     assert_eq!(
@@ -1237,4 +1257,459 @@ fn renamed_scene_shows_in_gallery_after_save() {
     e.store.save(&job.id, &job.scene, None).unwrap();
     e.close_scene();
     assert_eq!(e.recent[0].name, "Harbor");
+}
+
+// ---- Text, logos and pictures ------------------------------------------------
+
+use crate::geom::{Geom, geom_of};
+use crate::io::assets;
+use crate::scene::{Align, BevelStyle, LogoSpec, PictureSpec, TextSpec};
+
+fn spec(e: &Editor, id: u64) -> &TextSpec {
+    match &obj(e, id).kind {
+        ObjectKind::Text(t) => t,
+        k => panic!("not text: {k:?}"),
+    }
+}
+
+fn shift_enter() -> Input {
+    Input::Key {
+        key: Key::Enter,
+        mods: mods(false, true),
+        down: true,
+    }
+}
+
+/// The lowest y of an object's real bounds, at its size (no turn).
+fn bottom(o: &crate::scene::Object) -> f32 {
+    let lo = match geom_of(&o.kind).expect("has geometry") {
+        Geom::Mesh(m) => m.bvh.bounds().0.y,
+        Geom::Picture(p) => -p.half.y,
+        Geom::Prim(_) => panic!("a primitive"),
+    };
+    o.at.pos.y + lo * o.at.size.y
+}
+
+/// Adds a text (Add, then Text) and returns its id.
+fn add_text(e: &mut Editor) -> u64 {
+    click(e, Target::Add(AddItem::Text));
+    e.selected.unwrap()
+}
+
+#[test]
+fn add_text_defaults_and_selects() {
+    let (mut e, _d) = open();
+    let n = scene(&e).objects.len();
+    e.set_tool(Some(Tool::Add));
+    let fx = click(&mut e, Target::Add(AddItem::Text));
+    assert!(fx.iter().all(|f| !matches!(f, Effect::PickOpen(_))));
+    let o = scene(&e).objects.last().unwrap();
+    assert_eq!(o.kind, ObjectKind::Text(TextSpec::default()));
+    assert_eq!(o.name, "Text");
+    assert_eq!(o.material.name, "Gold");
+    assert_eq!(e.selected, Some(o.id));
+    assert!(o.at.pos.y > 0.1, "lifted: {}", o.at.pos.y);
+    assert!(bottom(o).abs() < 1e-4, "rests on y = 0: {}", bottom(o));
+    e.undo();
+    assert_eq!(scene(&e).objects.len(), n, "one undo step");
+}
+
+#[test]
+fn logo_and_picture_ask_for_a_file() {
+    let (mut e, _d) = open();
+    let n = scene(&e).objects.len();
+    let fx = click(&mut e, Target::Add(AddItem::Logo));
+    assert!(fx.contains(&Effect::PickOpen(OpenFor::Logo)), "{fx:?}");
+    let fx = click(&mut e, Target::Add(AddItem::Picture));
+    assert!(fx.contains(&Effect::PickOpen(OpenFor::Picture)), "{fx:?}");
+    assert_eq!(scene(&e).objects.len(), n, "nothing added yet");
+}
+
+#[test]
+fn typing_text_commits_once() {
+    let (mut e, _d) = open();
+    let id = add_text(&mut e);
+    e.set_tool(Some(Tool::Size));
+    press(&mut e, Control::TextEdit);
+    assert_eq!(e.typing.as_deref(), Some("Text"), "starts from the text");
+    e.on(Input::Text("Hi".into()), None);
+    assert_eq!(e.typing.as_deref(), Some("Hi"), "the first key replaces it");
+    assert_eq!(spec(&e, id).text, "Hi", "shown live");
+    // Letters never reach the tool shortcuts.
+    e.on(key('v', false, false), None);
+    assert_eq!(e.tool, Some(Tool::Size));
+    e.on(shift_enter(), None);
+    e.on(Input::Text("yo".into()), None);
+    e.on(plain(Key::Enter), None);
+    assert!(e.typing.is_none());
+    assert_eq!(spec(&e, id).text, "Hi\nyo");
+    e.undo();
+    assert_eq!(spec(&e, id).text, "Text", "one undo step");
+    e.redo();
+    assert_eq!(spec(&e, id).text, "Hi\nyo");
+    // Emptied: a note, and the old text stays (no undo step).
+    press(&mut e, Control::TextEdit);
+    e.on(plain(Key::Backspace), None);
+    assert_eq!(e.typing.as_deref(), Some(""));
+    let fx = e.on(plain(Key::Enter), None);
+    assert!(
+        fx.contains(&Effect::Note("Text can't be empty.".into())),
+        "{fx:?}"
+    );
+    assert!(e.typing.is_none());
+    assert_eq!(spec(&e, id).text, "Hi\nyo");
+    // Esc cancels.
+    press(&mut e, Control::TextEdit);
+    e.on(Input::Text("Zzz".into()), None);
+    e.on(plain(Key::Backspace), None);
+    assert_eq!(spec(&e, id).text, "Zz");
+    e.on(esc(), None);
+    assert!(e.typing.is_none());
+    assert_eq!(spec(&e, id).text, "Hi\nyo");
+    assert_eq!(e.tool, Some(Tool::Size), "Esc only stopped the typing");
+    e.undo();
+    assert_eq!(spec(&e, id).text, "Text", "neither left an undo step");
+    // Clicking away keeps what was typed.
+    e.redo();
+    press(&mut e, Control::TextEdit);
+    e.on(Input::Text("Away".into()), None);
+    click(&mut e, Target::SceneBead);
+    assert!(e.typing.is_none());
+    assert_eq!(spec(&e, id).text, "Away");
+}
+
+#[test]
+fn text_cap_1000() {
+    let (mut e, _d) = open();
+    let id = add_text(&mut e);
+    press(&mut e, Control::TextEdit);
+    e.on(Input::Text("a".repeat(999)), None);
+    e.on(Input::Text("bcd".into()), None);
+    e.on(shift_enter(), None);
+    assert_eq!(e.typing.as_ref().unwrap().chars().count(), 1000);
+    e.on(plain(Key::Enter), None);
+    assert_eq!(spec(&e, id).text, format!("{}b", "a".repeat(999)));
+}
+
+#[test]
+fn bevel_and_numbers_apply() {
+    let (mut e, _d) = open();
+    let id = add_text(&mut e);
+    let steps = e.undo.len();
+    press(&mut e, Control::BevelStyle(Side::Front, BevelStyle::Chisel));
+    assert_eq!(spec(&e, id).front.style, BevelStyle::Chisel);
+    assert_eq!(e.undo.len(), steps + 1, "one undo step");
+    e.set_number(Control::BevelSize(Side::Front), 0.1);
+    assert!((spec(&e, id).front.size - 0.1).abs() < 1e-6);
+    e.set_number(Control::BevelSize(Side::Back), 1.0);
+    assert_eq!(spec(&e, id).back.size, 0.2);
+    press(&mut e, Control::BevelStyle(Side::Back, BevelStyle::Step));
+    assert_eq!(spec(&e, id).back.style, BevelStyle::Step);
+    e.set_number(Control::Depth, 9.0);
+    assert_eq!(spec(&e, id).depth, 5.0);
+    e.set_number(Control::Depth, 0.0);
+    assert_eq!(spec(&e, id).depth, 0.01);
+    e.set_number(Control::LetterSpacing, -1.0);
+    assert_eq!(spec(&e, id).spacing, -0.3);
+    e.set_number(Control::LetterSpacing, 2.0);
+    assert_eq!(spec(&e, id).spacing, 1.0);
+    e.set_number(Control::LineSpacing, 0.1);
+    assert_eq!(spec(&e, id).line_spacing, 0.5);
+    e.set_number(Control::LineSpacing, 10.0);
+    assert_eq!(spec(&e, id).line_spacing, 3.0);
+    press(&mut e, Control::Bold);
+    press(&mut e, Control::Italic);
+    press(&mut e, Control::Align(Align::Left));
+    let t = spec(&e, id);
+    assert!(!t.bold && t.italic);
+    assert_eq!(t.align, Align::Left);
+    // A logo takes the depth and bevels, not the text's settings.
+    let logo = e.scene.as_mut().unwrap().add(
+        ObjectKind::Logo(LogoSpec {
+            asset: "0000000000000000-1.svg".into(),
+            depth: 0.3,
+            front: TextSpec::default().front,
+            back: TextSpec::default().back,
+        }),
+        Default::default(),
+        crate::scene::presets::preset("Chrome").unwrap(),
+    );
+    e.selected = Some(logo);
+    e.set_number(Control::Depth, 1.5);
+    press(&mut e, Control::BevelStyle(Side::Front, BevelStyle::Step));
+    e.set_number(Control::BevelSize(Side::Back), 0.05);
+    match &obj(&e, logo).kind {
+        ObjectKind::Logo(l) => {
+            assert_eq!(l.depth, 1.5);
+            assert_eq!(l.front.style, BevelStyle::Step);
+            assert!((l.back.size - 0.05).abs() < 1e-6);
+        }
+        k => panic!("{k:?}"),
+    }
+    assert_eq!(e.number(Control::LetterSpacing), None);
+    // A sphere has none of them.
+    e.selected = Some(sphere(&e));
+    assert_eq!(e.number(Control::Depth), None);
+    assert_eq!(e.number(Control::BevelSize(Side::Front)), None);
+}
+
+#[test]
+fn font_search_filters() {
+    let (mut e, _d) = open();
+    let id = add_text(&mut e);
+    e.set_tool(Some(Tool::Select));
+    e.families = vec![
+        "Inter".into(),
+        "Noto Sans".into(),
+        "Noto Serif".into(),
+        "Mono".into(),
+    ];
+    press(&mut e, Control::Font);
+    assert!(e.font_search.is_some());
+    assert_eq!(e.font_matches().len(), 4);
+    e.on(Input::Text("serif".into()), None);
+    assert_eq!(e.font_matches(), vec![2]);
+    // Letters go to the search, not to tool shortcuts.
+    e.on(key('s', false, false), None);
+    assert_eq!(e.tool, Some(Tool::Select));
+    e.on(plain(Key::Backspace), None);
+    assert_eq!(e.font_search.as_ref().unwrap().query, "seri");
+    let steps = e.undo.len();
+    e.on(plain(Key::Enter), None);
+    assert_eq!(spec(&e, id).font, "Noto Serif");
+    assert!(e.font_search.is_none());
+    assert_eq!(e.undo.len(), steps + 1, "one undo step");
+    // Click the font row again: the list closes.
+    press(&mut e, Control::Font);
+    press(&mut e, Control::Font);
+    assert!(e.font_search.is_none());
+    press(&mut e, Control::Font);
+    e.on(down((0.0, 0.0)), Some(Target::FontPick(3)));
+    assert_eq!(spec(&e, id).font, "Mono");
+    assert!(e.font_search.is_none());
+    // Esc closes the list and nothing else.
+    press(&mut e, Control::Font);
+    e.on(esc(), None);
+    assert!(e.font_search.is_none());
+    assert_eq!(e.tool, Some(Tool::Select));
+}
+
+const SQUARE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect x="1" y="1" width="8" height="4"/></svg>"#;
+
+#[test]
+fn add_logo_from_svg() {
+    assets::test_dir();
+    let (mut e, _d) = open();
+    let n = scene(&e).objects.len();
+    assert_eq!(e.add_logo("star.svg", SQUARE_SVG), Ok(()));
+    let o = scene(&e).objects.last().unwrap();
+    assert_eq!(o.name, "star");
+    assert_eq!(e.selected, Some(o.id));
+    assert_eq!(o.material.name, "Chrome");
+    let ObjectKind::Logo(l) = &o.kind else {
+        panic!("{:?}", o.kind)
+    };
+    assert_eq!(l.depth, 0.3);
+    assert_eq!((l.front.style, l.front.size), (BevelStyle::Round, 0.04));
+    assert_eq!((l.back.style, l.back.size), (BevelStyle::Flat, 0.0));
+    assert_eq!(
+        std::fs::read(assets::path(&l.asset).expect("kept")).unwrap(),
+        SQUARE_SVG
+    );
+    assert!(bottom(o).abs() < 1e-4, "rests on y = 0: {}", bottom(o));
+    assert!(
+        e.take_effects()
+            .iter()
+            .all(|f| !matches!(f, Effect::Note(_)))
+    );
+    e.undo();
+    assert_eq!(scene(&e).objects.len(), n, "one undo step");
+    // Lines only: refused, nothing added.
+    let lines = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M1 1 L9 9" stroke="black" fill="none"/></svg>"#;
+    assert_eq!(
+        e.add_logo("lines.svg", lines),
+        Err("That SVG has no filled shapes to make solid.".into())
+    );
+    assert_eq!(scene(&e).objects.len(), n);
+    assert_eq!(
+        e.add_logo("junk.svg", b"not an svg"),
+        Err("Saf3D can't open that picture.".into())
+    );
+    // Lines beside shapes: added, with a note.
+    let both = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect x="1" y="1" width="8" height="4"/><path d="M1 8 L9 8" stroke="black" fill="none"/></svg>"#;
+    assert_eq!(e.add_logo("both.svg", both), Ok(()));
+    assert_eq!(scene(&e).objects.len(), n + 1);
+    assert!(e.take_effects().contains(&Effect::Note(
+        "Lines in the SVG are left out; only filled shapes are made solid.".into()
+    )));
+}
+
+#[test]
+fn add_picture() {
+    assets::test_dir();
+    let (mut e, _d) = open();
+    let n = scene(&e).objects.len();
+    let png = crate::io::png::encode_png(3, 2, &[200u8; 3 * 2 * 4]);
+    assert_eq!(e.add_picture("photo.png", &png), Ok(()));
+    let o = scene(&e).objects.last().unwrap();
+    assert_eq!(o.name, "photo");
+    assert_eq!(e.selected, Some(o.id));
+    let ObjectKind::Picture(p) = &o.kind else {
+        panic!("{:?}", o.kind)
+    };
+    assert!((p.aspect - 1.5).abs() < 1e-6);
+    assert!(p.asset.ends_with(".png"));
+    assert!(assets::path(&p.asset).is_some());
+    assert_eq!(o.material, crate::scene::Material::default());
+    assert_eq!(o.material.gloss, 0.0);
+    assert!(bottom(o).abs() < 1e-4, "rests on y = 0: {}", bottom(o));
+    e.undo();
+    assert_eq!(scene(&e).objects.len(), n, "one undo step");
+    assert_eq!(
+        e.add_picture("x.png", b"not a picture"),
+        Err("Saf3D can't open that picture.".into())
+    );
+    assert_eq!(scene(&e).objects.len(), n);
+}
+
+#[test]
+fn export_effects() {
+    let (mut e, _d) = open();
+    let fx = click(&mut e, Target::SceneMenu(SceneAction::ExportModel));
+    assert!(
+        fx.contains(&Effect::PickExport {
+            name: "Untitled scene.glb".into(),
+            only: None
+        }),
+        "{fx:?}"
+    );
+    let id = sphere(&e);
+    let fx = click(&mut e, Target::ObjectMenu(id, ObjectAction::Export));
+    assert!(
+        fx.contains(&Effect::PickExport {
+            name: "Sphere.glb".into(),
+            only: Some(id)
+        }),
+        "{fx:?}"
+    );
+    // Not for the endless ground.
+    let g = ground(&e);
+    let fx = click(&mut e, Target::ObjectMenu(g, ObjectAction::Export));
+    assert!(fx.iter().all(|f| !matches!(f, Effect::PickExport { .. })));
+}
+
+#[test]
+fn object_menus_by_kind() {
+    let (e, _d) = open();
+    let s = scene(&e);
+    let labels = |id| -> Vec<&str> {
+        let o = s.get(id).unwrap();
+        ObjectAction::menu(&o.kind)
+            .into_iter()
+            .map(|a| a.label(true))
+            .collect()
+    };
+    assert_eq!(
+        labels(sphere(&e)),
+        [
+            "Duplicate",
+            "Rename",
+            "Hide",
+            "Edit material",
+            "Export…",
+            "Delete"
+        ]
+    );
+    assert_eq!(
+        labels(ground(&e)),
+        ["Duplicate", "Rename", "Hide", "Edit material", "Delete"]
+    );
+    let light = ObjectKind::Light(crate::scene::PointLight {
+        colour: [1.0; 3],
+        strength: 1.0,
+        range: 5.0,
+    });
+    let l: Vec<_> = ObjectAction::menu(&light)
+        .into_iter()
+        .map(|a| a.label(true))
+        .collect();
+    assert_eq!(l, ["Duplicate", "Rename", "Hide", "Delete"]);
+}
+
+#[test]
+fn open_scene_with_missing_asset_notes() {
+    assets::test_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().to_path_buf());
+    let id = store.create();
+    let mut s = crate::scene::new_scene();
+    let gold = crate::scene::presets::preset("Gold").unwrap();
+    s.add(
+        ObjectKind::Picture(PictureSpec {
+            asset: "00000000000000ff-9.png".into(),
+            aspect: 1.0,
+        }),
+        Default::default(),
+        gold.clone(),
+    );
+    for _ in 0..2 {
+        s.add(
+            ObjectKind::Text(TextSpec {
+                font: "No Such Family Here".into(),
+                ..Default::default()
+            }),
+            Default::default(),
+            gold.clone(),
+        );
+    }
+    store.save(&id, &s, None).unwrap();
+    let mut e = Editor::new(Store::new(dir.path().to_path_buf()));
+    e.open_kept(id).unwrap();
+    let notes: Vec<_> = e
+        .take_effects()
+        .into_iter()
+        .filter_map(|f| match f {
+            Effect::Note(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    let fallback = crate::geom::outline::resolve_family("").0;
+    assert_eq!(
+        notes,
+        [
+            "A picture or logo this scene uses is missing.".to_string(),
+            format!("The font \"No Such Family Here\" isn't installed; using {fallback}."),
+        ]
+    );
+    // A scene with neither says nothing.
+    let (mut e2, d2) = ed();
+    let store = Store::new(d2.path().to_path_buf());
+    let id = store.create();
+    store.save(&id, &crate::scene::new_scene(), None).unwrap();
+    e2.open_kept(id).unwrap();
+    assert!(e2.take_effects().is_empty());
+}
+
+#[test]
+fn frame_fits_the_real_bounds() {
+    let (mut e, _d) = open();
+    let id = add_text(&mut e);
+    let at = Vec3::new(4.0, 2.0, -3.0);
+    {
+        let o = e.scene.as_mut().unwrap().get_mut(id).unwrap();
+        o.at.pos = at;
+        o.kind = ObjectKind::Text(TextSpec {
+            text: "WWWWWWWWWWWW".into(),
+            ..Default::default()
+        });
+    }
+    e.on(key('f', false, false), None);
+    let wide = e.view.dist;
+    assert!((e.view.target - at).length() < 0.2, "{:?}", e.view.target);
+    // A one-letter text frames much closer.
+    if let ObjectKind::Text(t) = &mut e.scene.as_mut().unwrap().get_mut(id).unwrap().kind {
+        t.text = "W".into();
+    }
+    e.on(key('f', false, false), None);
+    assert!(wide > 4.0 * e.view.dist, "{wide} vs {}", e.view.dist);
 }

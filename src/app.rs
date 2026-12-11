@@ -292,6 +292,8 @@ impl App {
                 }
                 // Drawn from `Editor::note`.
                 Effect::Note(_) => {}
+                // The Open picker and export arrive with the app wiring.
+                Effect::PickOpen(_) | Effect::PickExport { .. } => {}
             }
         }
     }

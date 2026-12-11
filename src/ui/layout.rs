@@ -146,7 +146,22 @@ pub fn bottom_pill(win: (f32, f32), size: (f32, f32)) -> (f32, f32) {
 pub fn pill_at(anchor: (f32, f32), size: (f32, f32), win: (f32, f32)) -> (f32, f32) {
     let mid = (win.0 / 2.0, win.1 / 2.0);
     let side = if anchor.0 <= mid.0 { 1.0 } else { -1.0 };
-    let mut c = (anchor.0 + side * (BEAD_R + 12.0 + size.0 / 2.0), anchor.1);
+    pull_inside(
+        (anchor.0 + side * (BEAD_R + 12.0 + size.0 / 2.0), anchor.1),
+        size,
+        win,
+    )
+}
+
+/// Where a pill of `size` opens with its left side just right of `edge`,
+/// centred on its height, pulled toward the middle until it's inside the oval.
+pub fn pill_right_of(edge: (f32, f32), size: (f32, f32), win: (f32, f32)) -> (f32, f32) {
+    pull_inside((edge.0 + 6.0 + size.0 / 2.0, edge.1), size, win)
+}
+
+/// `c`, or nearer the middle until a pill of `size` there is inside the oval.
+fn pull_inside(mut c: (f32, f32), size: (f32, f32), win: (f32, f32)) -> (f32, f32) {
+    let mid = (win.0 / 2.0, win.1 / 2.0);
     for _ in 0..60 {
         if corners_inside(c, size, win) {
             return c;
