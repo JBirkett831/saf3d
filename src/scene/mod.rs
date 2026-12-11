@@ -296,7 +296,7 @@ impl Scene {
     }
 
     /// `id`'s parent, if that is another object that exists.
-    fn parent_of(&self, id: u64) -> Option<u64> {
+    pub fn parent_of(&self, id: u64) -> Option<u64> {
         let p = self.get(id)?.parent?;
         (p != id && self.get(p).is_some()).then_some(p)
     }

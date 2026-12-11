@@ -684,7 +684,7 @@ impl App {
             preview.draw(
                 &renderer.gl,
                 scene,
-                ed.selected,
+                &ed.selection(),
                 &ed.view,
                 win,
                 phys,

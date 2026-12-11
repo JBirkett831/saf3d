@@ -343,6 +343,8 @@ impl B<'_> {
         match &o.kind {
             ObjectKind::Light(l) => rows.extend(light_rows(ed, l)),
             ObjectKind::Terrain(_) => rows.extend(look_rows(o)),
+            // A group has no material of its own.
+            ObjectKind::Group => {}
             kind => {
                 if matches!(kind, ObjectKind::Shape(Shape::Torus { .. })) {
                     rows.push(num(ed, Control::TorusMinor, "Thickness", ""));

@@ -512,13 +512,15 @@ pub(crate) fn model_of(o: &Object, world: Mat4, eye: Vec3, reach: f32) -> Mat4 {
     }
 }
 
-/// `selected` and everything in it: drawn as selected.
-fn selection(scene: &Scene, selected: Option<u64>) -> HashSet<u64> {
-    selected.map_or_else(HashSet::new, |id| {
-        let mut v: HashSet<u64> = scene.descendants(id).into_iter().collect();
-        v.insert(id);
-        v
-    })
+/// Everything `selected` and everything in each: drawn as selected.
+fn selection(scene: &Scene, selected: &[u64]) -> HashSet<u64> {
+    let mut v = HashSet::new();
+    for id in selected {
+        if v.insert(*id) {
+            v.extend(scene.descendants(*id));
+        }
+    }
+    v
 }
 
 /// One body to draw this frame.
@@ -605,7 +607,7 @@ impl Preview {
         &mut self,
         gl: &glow::Context,
         scene: &Scene,
-        selected: Option<u64>,
+        selected: &[u64],
         view: &View,
         win: (f32, f32),
         phys: (u32, u32),
@@ -1512,6 +1514,36 @@ mod tests {
     use crate::geom::{Picture, PictureGeom};
     use crate::scene::TextSpec;
     use crate::terrain::Heights;
+
+    #[test]
+    fn every_selected_thing_and_whats_in_it_is_drawn_selected() {
+        let mut s = crate::scene::new_scene();
+        let a = s.add(
+            ObjectKind::Shape(Shape::Sphere),
+            Default::default(),
+            Default::default(),
+        );
+        let b = s.add(
+            ObjectKind::Shape(Shape::Cube),
+            Default::default(),
+            Default::default(),
+        );
+        let g = s.add(ObjectKind::Group, Default::default(), Default::default());
+        let c = s.add(
+            ObjectKind::Shape(Shape::Cone),
+            Default::default(),
+            Default::default(),
+        );
+        s.get_mut(c).unwrap().parent = Some(g);
+        let other = s.add(
+            ObjectKind::Shape(Shape::Torus { minor: 0.3 }),
+            Default::default(),
+            Default::default(),
+        );
+        assert_eq!(selection(&s, &[]), HashSet::new());
+        assert_eq!(selection(&s, &[a, b, g]), HashSet::from([a, b, g, c]));
+        assert!(!selection(&s, &[a, g]).contains(&other));
+    }
 
     #[test]
     fn preview_shaders_compile_source_has_main() {

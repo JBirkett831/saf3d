@@ -1707,9 +1707,33 @@ fn group_menu_items() {
             "Randomize…",
             "Rename",
             "Hide",
+            "Export…",
             "Delete"
         ]
     );
+    assert!(has(
+        &build(&e, WIN),
+        Target::ObjectMenu(grp, ObjectAction::Export)
+    ));
+}
+
+#[test]
+fn group_select_pill_has_no_material() {
+    let (mut e, _d) = open();
+    let grp =
+        e.scene
+            .as_mut()
+            .unwrap()
+            .add(ObjectKind::Group, Default::default(), Material::default());
+    e.set_tool(Some(Tool::Select));
+    e.selected = Some(grp);
+    let s = build(&e, WIN);
+    in_order(&s, &["Group", "Position", "Turn", "Size"]);
+    assert!(!texts(&s).iter().any(|t| t == "Edit material"));
+    assert!(!has(
+        &s,
+        Target::ObjectMenu(grp, ObjectAction::EditMaterial)
+    ));
 }
 
 #[test]

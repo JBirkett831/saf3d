@@ -1661,6 +1661,16 @@ fn export_effects() {
     let g = ground(&e);
     let fx = click(&mut e, Target::ObjectMenu(g, ObjectAction::Export));
     assert!(fx.iter().all(|f| !matches!(f, Effect::PickExport { .. })));
+    // A group (an imported model, say) exports whole.
+    let (grp, _) = grouped(&mut e);
+    let fx = click(&mut e, Target::ObjectMenu(grp, ObjectAction::Export));
+    assert!(
+        fx.contains(&Effect::PickExport {
+            name: "Group.glb".into(),
+            only: Some(grp)
+        }),
+        "{fx:?}"
+    );
 }
 
 #[test]
@@ -1718,6 +1728,7 @@ fn object_menus_by_kind() {
             "Randomize…",
             "Rename",
             "Hide",
+            "Export…",
             "Delete"
         ]
     );
@@ -1762,7 +1773,7 @@ fn open_scene_with_missing_asset_notes() {
         .collect();
     let fallback = crate::geom::outline::resolve_family("").0;
     let want = format!(
-        "A picture or logo this scene uses is missing. \
+        "A picture, logo or model this scene uses is missing. \
          The font \"No Such Family Here\" isn't installed; using {fallback}."
     );
     assert_eq!(
@@ -3173,7 +3184,7 @@ fn group_keeps_world_placement() {
     // A top-level thing keeps its own turn and size exactly.
     assert_eq!(s.get(a).unwrap().at.turn, Vec3::new(10.0, 20.0, 30.0));
     assert_eq!(s.get(a).unwrap().at.size, Vec3::new(1.0, 2.0, 1.0));
-    assert_eq!(s.children(old), Vec::<u64>::new(), "it left its old group");
+    assert!(s.get(old).is_none(), "it left its old group, which went");
     // One thing alone doesn't group.
     let n = scene(&e).objects.len();
     e.also.clear();
@@ -3970,5 +3981,211 @@ fn model_500_parts_cost() {
         "keep_model {keep:.2} ms, add_model {add:.2} ms; median layout {:.3} → {:.3} ms, \
          bead build {:.3} → {:.3} ms",
         before.0, after.0, before.1, after.1
+    );
+}
+
+// ---- Final fix wave (stage 4a) ----------------------------------------------
+
+/// Adds a model of three one-triangle parts (one material each) and turns
+/// and sizes its group. Returns the group and its parts.
+fn model3(e: &mut Editor) -> (u64, Vec<u64>) {
+    crate::io::assets::test_dir();
+    let mut file = String::new();
+    for i in 0..3 {
+        let b = i * 3;
+        file += &format!(
+            "v {i} 0 0\nv {i}.5 0 0\nv {i} 1 {i}\nusemtl m{i}\nf {} {} {}\n",
+            b + 1,
+            b + 2,
+            b + 3
+        );
+    }
+    let (asset, parts) = text_edit::keep_model("three.obj", file.as_bytes()).unwrap();
+    e.add_model("three.obj", asset, &parts);
+    let g = e.selected.expect("the model is selected");
+    let s = e.scene.as_mut().unwrap();
+    let o = s.get_mut(g).unwrap();
+    o.at.turn = Vec3::new(10.0, 30.0, 0.0);
+    o.at.set_size(Vec3::splat(1.5));
+    o.at.pos += Vec3::new(1.0, 0.5, -2.0);
+    let kids = s.children(g);
+    assert_eq!(kids.len(), 3);
+    (g, kids)
+}
+
+/// No group in `s` is empty.
+fn no_empty_group(s: &Scene) -> bool {
+    s.objects
+        .iter()
+        .all(|o| o.kind != ObjectKind::Group || !s.children(o.id).is_empty())
+}
+
+#[test]
+fn grouping_parts_of_a_model_nests_in_it() {
+    let (mut e, _d) = open();
+    let (g, kids) = model3(&mut e);
+    let s = scene(&e);
+    let w: Vec<_> = kids.iter().map(|k| s.world_matrix(*k)).collect();
+    let turns: Vec<_> = kids.iter().map(|k| s.get(*k).unwrap().at.clone()).collect();
+    let (p, q) = (
+        world_bounds(s, kids[0]).unwrap(),
+        world_bounds(s, kids[1]).unwrap(),
+    );
+    let mid = (p.0.min(q.0) + p.1.max(q.1)) / 2.0;
+    e.selected = Some(kids[0]);
+    e.also = vec![kids[1]];
+    let steps = e.undo.len();
+    e.group_selection();
+    assert_eq!(e.undo.len(), steps + 1, "one step");
+    let s = scene(&e);
+    let n = e.selected.expect("the new group is selected");
+    assert_eq!(s.get(n).unwrap().kind, ObjectKind::Group);
+    assert_eq!(s.get(n).unwrap().parent, Some(g), "inside the model");
+    assert_eq!(s.children(g), vec![n, kids[2]]);
+    assert_eq!(s.children(n), vec![kids[0], kids[1]]);
+    assert!(
+        (s.world_matrix(n).w_axis.truncate() - mid).length() < 1e-4,
+        "its origin is the middle of their bounds"
+    );
+    for (k, w) in kids.iter().zip(&w) {
+        assert!(near_m(s.world_matrix(*k), *w), "{k} moved");
+    }
+    // In the model's frame they only moved: turn and size exact.
+    for (k, was) in kids[..2].iter().zip(&turns) {
+        let now = &s.get(*k).unwrap().at;
+        assert_eq!((now.turn, now.size), (was.turn, was.size));
+    }
+    // Moving the model takes them along.
+    assert!(s.top_level(kids[0]) == g && s.top_level(kids[1]) == g);
+}
+
+#[test]
+fn grouping_leaves_no_empty_group() {
+    let (mut e, _d) = open();
+    let (g, kids) = model3(&mut e);
+    // Every part of the model: a group in it, not an empty shell beside.
+    e.selected = Some(kids[0]);
+    e.also = kids[1..].to_vec();
+    e.group_selection();
+    let s = scene(&e);
+    let n = e.selected.unwrap();
+    assert_eq!(s.get(n).unwrap().parent, Some(g));
+    assert_eq!(s.children(g), vec![n]);
+    assert_eq!(s.children(n), kids);
+    assert!(no_empty_group(s));
+    e.undo();
+    // Parts with something outside the model: the new group is at the
+    // top, and the emptied model goes, in the same step.
+    let sph = sphere(&e);
+    let before = scene(&e).clone();
+    let w: Vec<_> = kids.iter().map(|k| before.world_matrix(*k)).collect();
+    e.selected = Some(kids[0]);
+    e.also = vec![kids[1], kids[2], sph];
+    let steps = e.undo.len();
+    e.group_selection();
+    assert_eq!(e.undo.len(), steps + 1, "one step");
+    let s = scene(&e);
+    let n = e.selected.unwrap();
+    assert_eq!(s.get(n).unwrap().parent, None);
+    assert!(s.get(g).is_none(), "the emptied model is gone");
+    assert!(no_empty_group(s));
+    for (k, w) in kids.iter().zip(&w) {
+        assert!(near_m(s.world_matrix(*k), *w), "{k} moved");
+    }
+    e.undo();
+    assert_eq!(scene(&e), &before, "undo brings it back");
+}
+
+#[test]
+fn ungrouping_leaves_no_empty_group() {
+    let (mut e, _d) = open();
+    let s = e.scene.as_mut().unwrap();
+    let outer = s.add(ObjectKind::Group, Default::default(), Material::default());
+    let inner = s.add(ObjectKind::Group, Default::default(), Material::default());
+    s.get_mut(inner).unwrap().parent = Some(outer);
+    let steps = e.undo.len();
+    e.ungroup(inner);
+    assert_eq!(e.undo.len(), steps + 1);
+    let s = scene(&e);
+    assert!(s.get(inner).is_none() && s.get(outer).is_none());
+    assert!(no_empty_group(s));
+}
+
+#[test]
+fn deleting_a_groups_last_thing_deletes_the_group() {
+    let (mut e, _d) = open();
+    let (g, c) = grouped(&mut e);
+    // The group sits alone in another.
+    let s = e.scene.as_mut().unwrap();
+    let outer = s.add(ObjectKind::Group, Default::default(), Material::default());
+    s.get_mut(g).unwrap().parent = Some(outer);
+    let d = s.add(
+        ObjectKind::Shape(Shape::Cube),
+        Default::default(),
+        Material::default(),
+    );
+    s.get_mut(d).unwrap().parent = Some(g);
+    let before = scene(&e).clone();
+    // Not the last: the group stays.
+    e.select(Some(d));
+    click(&mut e, Target::ObjectMenu(d, ObjectAction::Delete));
+    assert!(scene(&e).get(g).is_some());
+    // The last: it and the group it was alone in go, in one step.
+    e.select(Some(c));
+    let steps = e.undo.len();
+    click(&mut e, Target::ObjectMenu(c, ObjectAction::Delete));
+    assert_eq!(e.undo.len(), steps + 1);
+    let s = scene(&e);
+    assert!(s.get(c).is_none() && s.get(g).is_none() && s.get(outer).is_none());
+    assert!(no_empty_group(s));
+    assert_eq!(e.selected, None);
+    e.undo();
+    e.undo();
+    assert_eq!(scene(&e), &before);
+}
+
+#[test]
+fn replicate_and_randomize_keep_light_size() {
+    let (mut e, _d) = open();
+    let l = e.scene.as_mut().unwrap().add(
+        ObjectKind::Light(crate::scene::Lamp::point([1.0; 3], 5.0, 20.0)),
+        at(Vec3::new(0.0, 3.0, 0.0), Vec3::ZERO, Vec3::ONE),
+        Material::default(),
+    );
+    let n = scene(&e).objects.len();
+    e.replicate(l, 2, at(Vec3::X, Vec3::ZERO, Vec3::splat(2.0)));
+    let s = scene(&e);
+    for (k, o) in s.objects[n..].iter().enumerate() {
+        assert_eq!(o.at.size, Vec3::ONE, "a light has no size");
+        assert_eq!(o.at.pos, Vec3::new(1.0 + k as f32, 3.0, 0.0));
+    }
+    e.select(Some(l));
+    e.randomize([1.0, 0.5, 0.5], 3);
+    let o = obj(&e, l);
+    assert_eq!(o.at.size, Vec3::ONE, "a light has no size");
+    assert_ne!(o.at.pos, Vec3::new(0.0, 3.0, 0.0), "it still moves");
+}
+
+#[test]
+fn missing_model_note() {
+    assets::test_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().to_path_buf());
+    let id = store.create();
+    let mut s = crate::scene::new_scene();
+    s.add(
+        ObjectKind::Model(crate::scene::ModelSpec {
+            asset: "00000000000000ff-9.glb".into(),
+            part: 0,
+        }),
+        Default::default(),
+        Material::default(),
+    );
+    store.save(&id, &s, None).unwrap();
+    let mut e = Editor::new(Store::new(dir.path().to_path_buf()));
+    e.open_kept(id).unwrap();
+    assert_eq!(
+        e.note.as_ref().map(|n| n.0.as_str()),
+        Some("A picture, logo or model this scene uses is missing.")
     );
 }

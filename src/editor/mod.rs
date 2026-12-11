@@ -401,8 +401,8 @@ impl ObjectAction {
     ];
 
     /// The menu for an object of `kind`: lights have no material and don't
-    /// export, nor do the endless planes. `many`: it is one of two or more
-    /// selected (Group shows).
+    /// export, nor do the endless planes; groups export but have no
+    /// material. `many`: it is one of two or more selected (Group shows).
     pub fn menu(kind: &ObjectKind, many: bool) -> Vec<ObjectAction> {
         let group = *kind == ObjectKind::Group;
         ObjectAction::MENU
@@ -436,9 +436,11 @@ impl ObjectAction {
     }
 }
 
-/// Whether an object of `kind` can be exported (bodies, not endless planes).
+/// Whether an object of `kind` can be exported: bodies (not endless
+/// planes) and groups (with what shows in them).
 fn exports(kind: &ObjectKind) -> bool {
-    kind.is_body() && !matches!(kind, ObjectKind::Shape(s) if is_plane(*s))
+    (kind.is_body() && !matches!(kind, ObjectKind::Shape(s) if is_plane(*s)))
+        || *kind == ObjectKind::Group
 }
 
 /// An item in the Add pill.
@@ -1472,9 +1474,11 @@ impl Editor {
             }
             ObjectAction::Delete => {
                 self.edit(|s| {
+                    let ups: Vec<u64> = ids.iter().filter_map(|i| s.get(*i)?.parent).collect();
                     for i in &ids {
                         s.remove(*i);
                     }
+                    scene_tools::drop_empty_groups(s, ups);
                 });
                 self.prune_selection();
             }

@@ -29,8 +29,8 @@ The Add pill has Sphere, Cube, Cylinder, Cone, Torus, Pyramid, Disc, Square,
 Ground, Water, Terrain, Light, Spot light, Square light, Area light, Text,
 Logo…, Picture… and Model…. Right-click an object's bead for Duplicate,
 Group (with two or more selected), Ungroup (on a group), Replicate… and
-Randomize… (all but lights), Rename, Hide/Show, Edit material,
-Export… and Delete. The scene bead's pill has Back to gallery, New, Rename,
+Randomize… (all but lights), Rename, Hide/Show, Edit material (not on
+groups), Export… and Delete. The scene bead's pill has Back to gallery, New, Rename,
 Render, Render size…, Effects…, Save PNG…, Export model…, Undo and Redo.
 
 Scenes are kept for you automatically (2 seconds after your last change, and
@@ -117,7 +117,10 @@ solid.
 - **Group and Ungroup:** Group (Ctrl+G) puts the selection in a new group,
   and Ungroup (Ctrl+Shift+G) takes a group apart. Nothing moves in the
   world either way. A group shows as one bead with a group icon. Moving,
-  turning or sizing it moves its things with it. Groups can hold groups.
+  turning or sizing it moves its things with it. Groups can hold groups:
+  grouping things that are all in one group (two parts of a model, say)
+  makes the new group inside it. A group left with nothing in it, by
+  grouping, ungrouping or deleting its last thing, goes too.
 - **Picking inside a group:** clicking any of a group's things in the view
   selects the whole group. Alt+click selects just that thing, to change it
   on its own.
@@ -132,7 +135,8 @@ solid.
   far along each axis, at most, in world units), **Turn amount** (1 is up
   to half a turn, on every axis), **Size amount** (1 is up to 50% bigger
   or smaller, the same on every side) and **Seed**, then **Scatter**. The
-  same seed always gives the same scatter.
+  same seed always gives the same scatter. Lights only move and turn, in
+  both: they have no size.
 - **Align:** with two or more selected, the object pill gains an Align row:
   Left, Center X, Right, Bottom, Center Y, Top, Back, Center Z and Front.
   Each lines the others up with the leading object's edge or middle on that
@@ -208,7 +212,8 @@ pictures, the model is copied into Saf3D's own folder. Files bigger than
 ### Export
 
 Export model… in the scene bead's pill writes the whole scene for other 3D
-apps; Export… on an object's bead writes just that object. Pick glTF binary
+apps; Export… on an object's bead writes just that object (or a group,
+with what shows in it, such as one imported model). Pick glTF binary
 (`.glb`, one file, the default) or OBJ (`.obj`, with its `.mtl` and any
 picture PNGs beside it). The shapes, text, logos, pictures and models go
 out with one flat colour, shine and see-through amount per material; a

@@ -118,6 +118,18 @@ fn unit(seed: u32, id: u64, ch: u64) -> f32 {
     (h >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
 }
 
+/// Removes each of `ids` that is a group with nothing in it, and then
+/// each group above it left empty by that (R62, M6).
+pub(super) fn drop_empty_groups(s: &mut Scene, mut ids: Vec<u64>) {
+    while let Some(id) = ids.pop() {
+        let Some(o) = s.get(id) else { continue };
+        if o.kind == ObjectKind::Group && s.children(id).is_empty() {
+            ids.extend(s.parent_of(id));
+            s.objects.retain(|o| o.id != id);
+        }
+    }
+}
+
 /// Takes group `id` apart: its things keep their place, now in its
 /// parent; then it goes. Returns its things, or `None` (and changes
 /// nothing) if one of them can't keep its shape.
@@ -139,6 +151,7 @@ fn ungroup_in(s: &mut Scene, id: u64) -> Option<Vec<u64>> {
         }
     }
     s.objects.retain(|o| o.id != id);
+    drop_empty_groups(s, up.into_iter().collect());
     Some(kids)
 }
 
@@ -153,16 +166,21 @@ fn replicate_in(s: &mut Scene, id: u64, copies: u32, step: &Transform) {
         if let Some(o) = s.get_mut(c) {
             o.at.pos = start.pos + kf * step.pos;
             o.at.turn = start.turn + kf * step.turn;
-            o.at.set_size(start.size * step.size.powf(kf));
+            // Lights have no size (M4).
+            if !matches!(o.kind, ObjectKind::Light(_)) {
+                o.at.set_size(start.size * step.size.powf(kf));
+            }
         }
     }
 }
 
 impl Editor {
-    /// Put the selection in a new top-level group, where the first of them
-    /// was in the scene; its origin is the middle of their bounds. Each
-    /// keeps its place in the world. Needs two or more; refused with a
-    /// note if one would change shape.
+    /// Put the selection in a new group, where the first of them was in
+    /// the scene; its origin is the middle of their bounds. If they are all
+    /// in one group, the new one goes in it (R62); otherwise at the top. A
+    /// group they leave empty goes, in the same step. Each keeps its place
+    /// in the world. Needs two or more; refused with a note if one would
+    /// change shape.
     pub fn group_selection(&mut self) {
         let roots = self.roots();
         let Some(s) = &self.scene else { return };
@@ -177,8 +195,13 @@ impl Editor {
         else {
             return;
         };
+        // One shared parent: the new group goes in it, and its things are
+        // already in its frame (so they only move, exactly).
+        let ups: Vec<Option<u64>> = roots.iter().map(|id| s.parent_of(*id)).collect();
+        let up = ups[0].filter(|_| ups.iter().all(|p| *p == ups[0]));
+        let mid = (lo + hi) / 2.0;
         let at = Transform {
-            pos: (lo + hi) / 2.0,
+            pos: up.map_or(mid, |p| s.world_matrix(p).inverse().transform_point3(mid)),
             ..Transform::default()
         };
         let back = Mat4::from_translation(-at.pos);
@@ -186,7 +209,12 @@ impl Editor {
             .iter()
             .filter_map(|id| {
                 let at = &s.get(*id)?.at;
-                Some(in_frame(back * s.parent_matrix(*id), at).map(|t| (*id, t)))
+                let frame = if up.is_some() {
+                    back
+                } else {
+                    back * s.parent_matrix(*id)
+                };
+                Some(in_frame(frame, at).map(|t| (*id, t)))
             })
             .collect();
         let Some(kids) = kids else {
@@ -200,12 +228,18 @@ impl Editor {
                 let o = s.objects.pop().expect("just added");
                 s.objects.insert(i, o);
             }
+            if let Some(o) = s.get_mut(g) {
+                o.parent = up;
+            }
+            let mut left = Vec::new();
             for (id, t) in kids {
                 if let Some(o) = s.get_mut(id) {
+                    left.extend(o.parent);
                     o.at = t;
                     o.parent = Some(g);
                 }
             }
+            drop_empty_groups(s, left);
             group = Some(g);
         });
         self.select(group);
@@ -307,11 +341,15 @@ impl Editor {
             .iter()
             .filter_map(|id| {
                 let r = |ch: u64| unit(seed, *id, ch);
-                let mut t = s.get(*id)?.at.clone();
+                let o = s.get(*id)?;
+                let mut t = o.at.clone();
                 let d = Vec3::new(r(0), r(1), r(2)) * moves;
                 t.pos += s.parent_matrix(*id).inverse().transform_vector3(d);
                 t.turn += Vec3::new(r(3), r(4), r(5)) * turns * 180.0;
-                t.set_size(t.size * (1.0 + r(6) * sizes * 0.5));
+                // Lights have no size (M4).
+                if !matches!(o.kind, ObjectKind::Light(_)) {
+                    t.set_size(t.size * (1.0 + r(6) * sizes * 0.5));
+                }
                 Some((*id, t))
             })
             .collect();

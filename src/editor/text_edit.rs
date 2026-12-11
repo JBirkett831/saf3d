@@ -37,7 +37,7 @@ pub const LINES_LEFT_OUT: &str =
     "Lines in the SVG are left out; only filled shapes are made solid.";
 pub const CANT_OPEN_MODEL: &str = "Saf3D can't open that model.";
 pub const MODEL_TOO_BIG: &str = "That model is too big (largest is 2 million triangles).";
-pub const MISSING: &str = "A picture or logo this scene uses is missing.";
+pub const MISSING: &str = "A picture, logo or model this scene uses is missing.";
 
 /// The font list: what's searched for, and the first match shown.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -500,7 +500,7 @@ impl Editor {
         });
     }
 
-    /// After opening a kept scene: say if a logo or picture file is
+    /// After opening a kept scene: say if a logo, picture or model file is
     /// missing, and which fonts stand in for ones not installed.
     pub(super) fn note_missing(&mut self) {
         let Some(s) = &self.scene else { return };
