@@ -134,7 +134,7 @@ pub fn geom_of(kind: &ObjectKind) -> Option<Geom> {
         ObjectKind::Light(_) => return None,
         _ => {}
     }
-    let key = assets::fnv1a(serde_json::to_string(kind).ok()?.as_bytes());
+    let key = geom_key(kind)?;
     if let Some(g) = with_cache(|c| c.get(key)) {
         return Some(g);
     }
@@ -142,6 +142,12 @@ pub fn geom_of(kind: &ObjectKind) -> Option<Geom> {
     let g = build(kind, key)?;
     with_cache(|c| c.put(key, g.clone(), CACHE_MAX, CACHE_TRIS));
     Some(g)
+}
+
+/// The key `geom_of` caches `kind`'s geometry under: FNV-1a of its JSON.
+/// Cheap next to building it; the preview keys its GPU meshes by it.
+pub fn geom_key(kind: &ObjectKind) -> Option<u64> {
+    Some(assets::fnv1a(serde_json::to_string(kind).ok()?.as_bytes()))
 }
 
 fn build(kind: &ObjectKind, key: u64) -> Option<Geom> {

@@ -3,6 +3,8 @@
 // alpha out; sRGB.
 in vec3 v_world;
 in vec3 v_normal;
+in vec2 v_uv;
+in vec2 v_reach;
 out vec4 frag;
 
 uniform int kind;
@@ -21,9 +23,19 @@ uniform float lamp_range[8];
 uniform float fade_r;
 // The grid fades out by this distance from the eye.
 uniform float grid_far;
+// 1: a picture. Its colour comes from `tex` (sRGB, premultiplied) in place
+// of `albedo`, and it is cut out where alpha is under a half, as traced.
+uniform int textured;
+uniform sampler2D tex;
 
 // #111: the outline and the grid.
 const vec3 INK = vec3(17.0 / 255.0);
+
+// sRGB to linear, the inverse of to_srgb.
+vec3 to_linear(vec3 c) {
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(c / 12.92, hi, step(0.04045, c));
+}
 
 float grid_lines(vec2 g) {
     vec2 w = max(fwidth(g), vec2(1e-6));
@@ -40,6 +52,17 @@ void main() {
     vec3 d = -v;
 
     if (kind == 1) {
+        if (textured == 1) {
+            // The picture's cut-out, grown by the outline's reach.
+            float a = texture(tex, v_uv).a;
+            for (int i = 0; i < 8; i++) {
+                float t = float(i) * 0.7853982;
+                a = max(a, texture(tex, v_uv + v_reach * vec2(cos(t), sin(t))).a);
+            }
+            if (a < 0.5) {
+                discard;
+            }
+        }
         frag = vec4(INK, 1.0);
         return;
     }
@@ -49,6 +72,15 @@ void main() {
         float fade = 1.0 - smoothstep(grid_far * 0.25, grid_far, t);
         frag = vec4(INK, max(fine * 0.16, tens * 0.38) * fade);
         return;
+    }
+
+    vec3 base = albedo;
+    if (textured == 1) {
+        vec4 t = texture(tex, v_uv);
+        if (t.a < 0.5) {
+            discard;
+        }
+        base = to_linear(t.rgb / t.a);
     }
 
     vec3 n = normalize(v_normal);
@@ -90,11 +122,11 @@ void main() {
     // Reflections see the sky only.
     vec3 env = sky_background(reflect(d, n));
     float fres = 0.04 + 0.96 * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0);
-    vec3 c = albedo * diffuse * kd + spec;
-    c += env * mix(vec3(1.0), albedo, metal) * mirror;
+    vec3 c = base * diffuse * kd + spec;
+    c += env * mix(vec3(1.0), base, metal) * mirror;
     c += env * t_amt * fres;
     // A lighter tint of the body colour, so glass and water still show it.
-    c += albedo * diffuse * t_amt * 0.3;
+    c += base * diffuse * t_amt * 0.3;
     float a = 1.0 - 0.75 * t_amt * (1.0 - fres);
 
     c = sky_haze(c, d, t);

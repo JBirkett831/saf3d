@@ -3,14 +3,15 @@
 //! overlay. Shading is a quick stand-in for the tracer's (same sky, sun,
 //! lamps and haze; mirror and glass faked), in linear light with sRGB out.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use anyhow::{Context as _, anyhow};
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec2, Vec3};
 use glow::HasContext;
 
 use crate::editor::gizmo::Handle;
-use crate::mesh::mesh_for;
+use crate::geom::{Geom, Picture, geom_key, geom_of};
+use crate::mesh::{Mesh, mesh_for};
 use crate::scene::{Material, ObjectKind, Pattern, Scene, Shape};
 use crate::trace::Frame;
 use crate::trace::sky::SkyShade;
@@ -25,7 +26,7 @@ const SKY_FRAG: &str = include_str!("shaders/sky.frag");
 const LINE_FRAG: &str = include_str!("shaders/line.frag");
 
 /// Uniforms every program has (from preview.vert).
-const VERT_UNIFORMS: [&str; 7] = [
+const VERT_UNIFORMS: [&str; 8] = [
     "mvp",
     "model",
     "normal_mat",
@@ -33,6 +34,7 @@ const VERT_UNIFORMS: [&str; 7] = [
     "outline",
     "flat_outline",
     "centre",
+    "uv_per_unit",
 ];
 /// From sky.frag's shared part.
 const SKY_SHARED: [&str; 6] = [
@@ -44,7 +46,7 @@ const SKY_SHARED: [&str; 6] = [
     "haze_colour",
 ];
 const SKY_ONLY: [&str; 4] = ["viewport", "cam_right", "cam_up", "cam_fwd"];
-const MESH_ONLY: [&str; 14] = [
+const MESH_ONLY: [&str; 16] = [
     "kind",
     "albedo",
     "gloss",
@@ -59,8 +61,13 @@ const MESH_ONLY: [&str; 14] = [
     "lamp_range",
     "fade_r",
     "grid_far",
+    "textured",
+    "tex",
 ];
 const LINE_ONLY: [&str; 4] = ["colour", "textured", "rect", "tex"];
+
+/// A mesh not drawn for this many frames is freed.
+const KEEP_FRAMES: u64 = 120;
 
 /// Point lights the preview shades with (the rest are left out).
 const MAX_LAMPS: usize = 8;
@@ -112,8 +119,9 @@ fn sources() -> [(&'static str, String, String, Vec<&'static str>); 3] {
     ]
 }
 
-/// Which uploaded mesh a shape draws with: one per variant, the torus one
-/// per thickness (to 0.001), and one flat square for Square, Ground and Water.
+/// Which uploaded mesh an object draws with: one per shape variant, the
+/// torus one per thickness (to 0.001), one flat square for Square, Ground
+/// and Water, and texts, logos and pictures by their geometry's key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MeshKey {
     Sphere,
@@ -124,10 +132,17 @@ enum MeshKey {
     Pyramid,
     Disc,
     Square,
+    Geom(u64),
 }
 
-fn mesh_key(s: &Shape) -> MeshKey {
-    match s {
+/// `None` for lights (and a kind that can't be keyed).
+fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
+    let s = match kind {
+        ObjectKind::Shape(s) => s,
+        ObjectKind::Light(_) => return None,
+        k => return geom_key(k).map(MeshKey::Geom),
+    };
+    Some(match s {
         Shape::Sphere => MeshKey::Sphere,
         Shape::Cube => MeshKey::Cube,
         Shape::Cylinder => MeshKey::Cylinder,
@@ -136,6 +151,24 @@ fn mesh_key(s: &Shape) -> MeshKey {
         Shape::Pyramid => MeshKey::Pyramid,
         Shape::Disc => MeshKey::Disc,
         Shape::Square | Shape::Ground | Shape::Water => MeshKey::Square,
+    })
+}
+
+/// A picture's quad: `half` its half-size, facing +z, with the tracer's
+/// texture coordinates (u across, v down).
+fn picture_quad(half: Vec2) -> Mesh {
+    let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    Mesh {
+        pos: corners
+            .iter()
+            .map(|&(x, y)| Vec3::new(x * half.x, y * half.y, 0.0))
+            .collect(),
+        normal: vec![Vec3::Z; 4],
+        tri: vec![[0, 1, 2], [0, 2, 3]],
+        uv: corners
+            .iter()
+            .map(|&(x, y)| [(x + 1.0) * 0.5, (1.0 - y) * 0.5])
+            .collect(),
     }
 }
 
@@ -235,6 +268,7 @@ impl Prog {
             }
             gl.bind_attrib_location(program, 0, "pos");
             gl.bind_attrib_location(program, 1, "nrm");
+            gl.bind_attrib_location(program, 2, "uv");
             gl.link_program(program);
             if !gl.get_program_link_status(program) {
                 return Err(anyhow!("{name} link: {}", gl.get_program_info_log(program)));
@@ -304,6 +338,12 @@ struct GpuMesh {
     vbo: glow::Buffer,
     ebo: glow::Buffer,
     count: i32,
+    /// A picture's texture (premultiplied sRGB, mipmapped).
+    tex: Option<glow::Texture>,
+    /// A picture's change in uv per object-space x and y; zero otherwise.
+    uv_per_unit: [f32; 2],
+    /// The last frame that drew it.
+    seen: u64,
 }
 
 /// The render frame on the GPU, with its frame count and size.
@@ -319,13 +359,15 @@ pub struct Preview {
     mesh: Prog,
     line: Prog,
     meshes: HashMap<MeshKey, GpuMesh>,
+    /// 3D frames drawn, to free meshes that go unused.
+    frames: u64,
     /// Screen-space marks, rebuilt each draw: positions only.
     flat_vao: glow::VertexArray,
     flat_vbo: glow::Buffer,
     frame: Option<FrameTex>,
 }
 
-/// One shape to draw this frame.
+/// One body to draw this frame.
 struct Item<'a> {
     key: MeshKey,
     model: Mat4,
@@ -363,6 +405,8 @@ impl Preview {
         }
         // (Uniforms go to the program in use.)
         line.i32(gl, "tex", 0);
+        mesh.use_it(gl);
+        mesh.i32(gl, "tex", 0);
         sky.use_it(gl);
         sky.mat4(gl, "mvp", &Mat4::IDENTITY);
         Ok(Preview {
@@ -370,6 +414,7 @@ impl Preview {
             mesh,
             line,
             meshes: HashMap::new(),
+            frames: 0,
             flat_vao,
             flat_vbo,
             frame: None,
@@ -441,14 +486,11 @@ impl Preview {
         self.flat_draw(gl, &v);
 
         // Meshes.
-        let mut used = HashSet::new();
+        self.frames += 1;
         let mut items = Vec::new();
         let reach = (view.dist * 50.0).max(200.0);
         for o in scene.objects.iter().filter(|o| o.visible) {
-            let ObjectKind::Shape(s) = &o.kind else {
-                continue;
-            };
-            let plane = matches!(s, Shape::Ground | Shape::Water);
+            let plane = matches!(o.kind, ObjectKind::Shape(Shape::Ground | Shape::Water));
             let model = if plane {
                 // The world half-space's top, out to `reach` around the eye.
                 Mat4::from_translation(Vec3::new(eye.x, o.at.pos.y, eye.z))
@@ -456,16 +498,19 @@ impl Preview {
             } else {
                 o.at.matrix()
             };
-            let Some(key) = self.ensure(gl, s) else {
+            // Lights, and logos and pictures whose asset is missing, have none.
+            let Some(key) = self.ensure(gl, &o.kind) else {
                 continue;
             };
-            used.insert(key);
             items.push(Item {
                 key,
                 model,
                 m: &o.material,
                 plane,
-                flat: matches!(s, Shape::Disc | Shape::Square),
+                flat: matches!(
+                    o.kind,
+                    ObjectKind::Shape(Shape::Disc | Shape::Square) | ObjectKind::Picture(_)
+                ),
                 selected: selected == Some(o.id),
                 // See-through planes go under everything else see-through.
                 dist: if plane {
@@ -475,15 +520,19 @@ impl Preview {
                 },
             });
         }
-        // Torus meshes for thicknesses no longer in the scene go.
-        self.meshes.retain(|k, m| {
-            let keep = !matches!(k, MeshKey::Torus(_)) || used.contains(k);
+        // Meshes unused for a while (old texts, torus thicknesses…) go.
+        let now = self.frames;
+        self.meshes.retain(|_, m| {
+            let keep = now - m.seen < KEEP_FRAMES;
             if !keep {
                 // SAFETY: the objects belong to this context.
                 unsafe {
                     gl.delete_vertex_array(m.vao);
                     gl.delete_buffer(m.vbo);
                     gl.delete_buffer(m.ebo);
+                    if let Some(t) = m.tex {
+                        gl.delete_texture(t);
+                    }
                 }
             }
             keep
@@ -524,7 +573,7 @@ impl Preview {
             gl.polygon_offset(-1.0, -4.0);
         }
         if let Some(sq) = self
-            .ensure(gl, &Shape::Square)
+            .ensure(gl, &ObjectKind::Shape(Shape::Square))
             .and_then(|k| self.meshes.get(&k))
         {
             let model = Mat4::from_translation(Vec3::new(eye.x, 0.0, eye.z))
@@ -636,21 +685,51 @@ impl Preview {
         }
     }
 
-    /// Upload `s`'s mesh if it isn't yet; its key, or `None` if that failed.
-    fn ensure(&mut self, gl: &glow::Context, s: &Shape) -> Option<MeshKey> {
-        let key = mesh_key(s);
-        if let std::collections::hash_map::Entry::Vacant(e) = self.meshes.entry(key) {
-            match upload(gl, &mesh_for(s)) {
-                Ok(m) => {
-                    e.insert(m);
-                }
-                Err(err) => {
-                    eprintln!("saf3d: preview mesh: {err:#}");
-                    return None;
-                }
+    /// Upload `kind`'s mesh (and a picture's texture) if it isn't yet, and
+    /// mark it used this frame. Its key, or `None` for a light, a missing
+    /// asset or a failed upload.
+    fn ensure(&mut self, gl: &glow::Context, kind: &ObjectKind) -> Option<MeshKey> {
+        let key = mesh_key(kind)?;
+        let now = self.frames;
+        if let Some(m) = self.meshes.get_mut(&key) {
+            m.seen = now;
+            return Some(key);
+        }
+        let up = match geom_of(kind)? {
+            Geom::Prim(s) => upload(gl, &mesh_for(&s), None),
+            Geom::Mesh(g) => upload(gl, &g.mesh, None),
+            Geom::Picture(g) => upload(gl, &picture_quad(g.half), Some(&g.pic)).map(|mut m| {
+                m.uv_per_unit = [0.5 / g.half.x, -0.5 / g.half.y];
+                m
+            }),
+        };
+        match up {
+            Ok(mut m) => {
+                m.seen = now;
+                self.meshes.insert(key, m);
+                Some(key)
+            }
+            Err(err) => {
+                eprintln!("saf3d: preview mesh: {err:#}");
+                None
             }
         }
-        Some(key)
+    }
+
+    /// A picture's texture, or none, for the next body or outline.
+    fn texture(&self, gl: &glow::Context, gm: &GpuMesh) {
+        let p = &self.mesh;
+        p.i32(gl, "textured", i32::from(gm.tex.is_some()));
+        let [u, v] = gm.uv_per_unit;
+        // SAFETY: context current; the mesh program is in use and the
+        // texture belongs to this context.
+        unsafe {
+            gl.uniform_2_f32(p.u("uv_per_unit"), u, v);
+            if let Some(t) = gm.tex {
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            }
+        }
     }
 
     fn sky_uniforms(gl: &glow::Context, p: &Prog, scene: &Scene, sh: &SkyShade, eye: Vec3) {
@@ -724,6 +803,7 @@ impl Preview {
         p.f32(gl, "clear", m.clear.clamp(0.0, 1.0));
         p.f32(gl, "metal", if m.metal { 1.0 } else { 0.0 });
         p.f32(gl, "fade_r", if it.plane { reach } else { 0.0 });
+        self.texture(gl, gm);
         Self::front_face(gl, &it.model);
         // SAFETY: context current.
         unsafe {
@@ -738,7 +818,8 @@ impl Preview {
     }
 
     /// The selection's dark outline: the shape grown a few pixels, back
-    /// faces only (flat shapes: grown in their plane, just behind).
+    /// faces only (flat shapes: grown in their plane, just behind; a
+    /// picture's cut-out grown by as much).
     fn outline(&self, gl: &glow::Context, it: &Item, per_px: f32) {
         if it.plane {
             return;
@@ -757,6 +838,7 @@ impl Preview {
             "normal_mat",
             &Mat3::from_mat4(it.model).inverse().transpose(),
         );
+        self.texture(gl, gm);
         Self::front_face(gl, &it.model);
         // SAFETY: context current.
         unsafe {
@@ -896,12 +978,17 @@ fn see_through(m: &Material) -> bool {
     m.clear > 0.0 && m.mirror < 1.0
 }
 
-fn upload(gl: &glow::Context, m: &crate::mesh::Mesh) -> anyhow::Result<GpuMesh> {
+/// Uploads `m` (no uv: zeros), with `pic` as its texture if given.
+fn upload(gl: &glow::Context, m: &Mesh, pic: Option<&Picture>) -> anyhow::Result<GpuMesh> {
     let verts: Vec<u8> = m
         .pos
         .iter()
         .zip(&m.normal)
-        .flat_map(|(p, n)| [p.x, p.y, p.z, n.x, n.y, n.z])
+        .enumerate()
+        .flat_map(|(i, (p, n))| {
+            let uv = m.uv.get(i).copied().unwrap_or_default();
+            [p.x, p.y, p.z, n.x, n.y, n.z, uv[0], uv[1]]
+        })
         .flat_map(f32::to_ne_bytes)
         .collect();
     let idx: Vec<u8> = m
@@ -918,21 +1005,71 @@ fn upload(gl: &glow::Context, m: &crate::mesh::Mesh) -> anyhow::Result<GpuMesh> 
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &verts, glow::STATIC_DRAW);
         gl.enable_vertex_attrib_array(0);
-        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
+        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 32, 0);
         gl.enable_vertex_attrib_array(1);
-        gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
+        gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 32, 12);
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 32, 24);
         let ebo = gl.create_buffer().map_err(|e| anyhow!(e))?;
         gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
         gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &idx, glow::STATIC_DRAW);
         gl.bind_vertex_array(None);
+        let tex = pic.map(|p| upload_picture(gl, p)).transpose()?;
         Ok::<_, anyhow::Error>(GpuMesh {
             vao,
             vbo,
             ebo,
             count: (m.tri.len() * 3) as i32,
+            tex,
+            uv_per_unit: [0.0; 2],
+            seen: 0,
         })
     }
     .context("uploading a preview mesh")
+}
+
+/// `p` as a mipmapped texture, colour premultiplied by alpha so filtering
+/// doesn't bleed in the colour of clear pixels (the shader divides it out).
+fn upload_picture(gl: &glow::Context, p: &Picture) -> anyhow::Result<glow::Texture> {
+    if p.w == 0 || p.h == 0 || p.rgba.len() != p.w as usize * p.h as usize * 4 {
+        return Err(anyhow!("picture size doesn't match its pixels"));
+    }
+    let mut px = p.rgba.clone();
+    for c in px.as_chunks_mut::<4>().0 {
+        let a = u32::from(c[3]);
+        for v in &mut c[..3] {
+            *v = ((u32::from(*v) * a + 127) / 255) as u8;
+        }
+    }
+    // SAFETY: context current; the texture is made here, and the pixel
+    // slice is w*h*4 bytes (checked above).
+    unsafe {
+        let tex = gl.create_texture().map_err(|e| anyhow!(e))?;
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        for (k, v) in [
+            (glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR),
+            (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+        ] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+        }
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            p.w as i32,
+            p.h as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&px)),
+        );
+        gl.generate_mipmap(glow::TEXTURE_2D);
+        Ok(tex)
+    }
 }
 
 fn draw_mesh(gl: &glow::Context, m: &GpuMesh) {
@@ -947,6 +1084,8 @@ fn draw_mesh(gl: &glow::Context, m: &GpuMesh) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::{Picture, PictureGeom};
+    use crate::scene::{PointLight, TextSpec};
 
     #[test]
     fn preview_shaders_compile_source_has_main() {
@@ -969,15 +1108,66 @@ mod tests {
         }
         // The sky's own main is only built into the sky pass.
         assert!(SKY_FRAG.contains("#ifdef SKY_MAIN"));
+        // Pictures are cut out by their alpha.
+        assert!(PREVIEW_FRAG.contains("discard"));
     }
 
     #[test]
     fn meshes_keyed_per_variant_and_torus_thickness() {
-        assert_eq!(mesh_key(&Shape::Ground), mesh_key(&Shape::Square));
-        assert_eq!(mesh_key(&Shape::Water), mesh_key(&Shape::Square));
-        assert_ne!(mesh_key(&Shape::Sphere), mesh_key(&Shape::Cube));
-        let t = |minor| mesh_key(&Shape::Torus { minor });
+        let k = |s| mesh_key(&ObjectKind::Shape(s));
+        assert_eq!(k(Shape::Ground), k(Shape::Square));
+        assert_eq!(k(Shape::Water), k(Shape::Square));
+        assert_ne!(k(Shape::Sphere), k(Shape::Cube));
+        let t = |minor| k(Shape::Torus { minor });
         assert_eq!(t(0.25), t(0.2501));
         assert_ne!(t(0.25), t(0.3));
+        // Texts (and logos and pictures) key by their geometry.
+        let text = |s: &str| {
+            mesh_key(&ObjectKind::Text(TextSpec {
+                text: s.to_string(),
+                ..TextSpec::default()
+            }))
+        };
+        assert!(matches!(text("Saf3D"), Some(MeshKey::Geom(_))));
+        assert_eq!(text("Saf3D"), text("Saf3D"));
+        assert_ne!(text("Saf3D"), text("Saf3E"));
+        assert_ne!(text("Saf3D"), k(Shape::Cube));
+        // Lights have no mesh.
+        assert_eq!(
+            mesh_key(&ObjectKind::Light(PointLight {
+                colour: [1.0; 3],
+                strength: 1.0,
+                range: 1.0,
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn picture_quad_matches_the_tracers_uv() {
+        let half = Vec2::new(1.0, 0.5);
+        let q = picture_quad(half);
+        assert_eq!((q.pos.len(), q.uv.len(), q.tri.len()), (4, 4, 2));
+        let pg = PictureGeom {
+            pic: Picture {
+                w: 1,
+                h: 1,
+                rgba: vec![0; 4],
+            },
+            half,
+            key: 0,
+        };
+        for (p, uv) in q.pos.iter().zip(&q.uv) {
+            assert_eq!(p.z, 0.0);
+            assert_eq!(p.x.abs(), half.x);
+            assert_eq!(p.y.abs(), half.y);
+            assert_eq!(pg.uv(*p), (uv[0], uv[1]));
+        }
+        // Counter-clockwise seen from +z, the way its normals face.
+        for t in &q.tri {
+            let [a, b, c] = t.map(|i| q.pos[i as usize]);
+            assert!((b - a).cross(c - a).z > 0.0);
+            assert!(t.iter().all(|&i| q.normal[i as usize] == Vec3::Z));
+        }
     }
 }
