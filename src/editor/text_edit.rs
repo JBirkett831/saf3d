@@ -456,7 +456,9 @@ impl Editor {
         let mut group = None;
         self.edit(|s| {
             let g = s.add(ObjectKind::Group, Transform::default(), Material::default());
-            let mut kids = Vec::new();
+            // Its things follow it: `objects[at..]`. Each is set by index,
+            // not looked up by id (a 2,000-part model).
+            let first = s.objects.len();
             for (i, (n, m)) in parts.iter().enumerate() {
                 let spec = ModelSpec {
                     asset: asset.clone(),
@@ -466,12 +468,10 @@ impl Editor {
                     name: cap(&m.name),
                     ..m.clone()
                 };
-                let id = s.add(ObjectKind::Model(spec), Transform::default(), material);
-                if let Some(o) = s.get_mut(id) {
-                    o.name = cap(n);
-                    o.parent = Some(g);
-                }
-                kids.push(id);
+                s.add(ObjectKind::Model(spec), Transform::default(), material);
+                let o = s.objects.last_mut().expect("just added");
+                o.name = cap(n);
+                o.parent = Some(g);
             }
             // With the group where it is (at the origin, size 1), its world
             // box is the model's own.
@@ -483,16 +483,14 @@ impl Editor {
                 }
                 None => (Vec3::ZERO, 0.0, 1.0),
             };
-            for id in kids {
-                if let Some(o) = s.get_mut(id) {
-                    o.at.pos = -mid;
-                }
+            for o in &mut s.objects[first..] {
+                o.at.pos = -mid;
             }
-            if let Some(o) = s.get_mut(g) {
-                o.name = stem(name, "Model");
-                o.at.pos = Vec3::new(at.x, half * k, at.z);
-                o.at.set_size(Vec3::splat(k));
-            }
+            let o = &mut s.objects[first - 1];
+            o.name = stem(name, "Model");
+            o.at.set_size(Vec3::splat(k));
+            // At its size as kept (a huge model stops at the smallest size).
+            o.at.pos = Vec3::new(at.x, half * o.at.size.y, at.z);
             group = Some(g);
         });
         self.select(group);

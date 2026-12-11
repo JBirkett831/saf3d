@@ -2,7 +2,7 @@
 //! its buffers inside), read as one mesh and material per part.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -16,8 +16,15 @@ use crate::scene::Material;
 pub const TRI_MAX: usize = 2_000_000;
 /// Model files bigger than this aren't opened.
 pub const FILE_MAX: usize = 64 << 20;
+/// The most parts a model has.
+pub const PART_MAX: usize = 2_000;
 /// The most glTF vertices read, all parts together.
 const VERT_MAX: usize = 3 * TRI_MAX;
+/// The most JSON objects (`{`) in a glTF: a few MB of `{}` costs the glTF
+/// crate hundreds of MB.
+const JSON_OBJECTS_MAX: usize = 1_000_000;
+/// The most `.mtl` files read for one OBJ.
+const MTL_FILES: usize = 64;
 /// A `.mtl` bigger than this is left out.
 const MTL_MAX: u64 = 8 << 20;
 /// The most glTF nodes walked (counting each time a node is reused): a
@@ -39,17 +46,19 @@ pub struct Part {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelProblem {
     Unreadable,
-    /// Over [`TRI_MAX`] triangles, or over [`FILE_MAX`] bytes.
+    /// Over [`TRI_MAX`] triangles, or over [`PART_MAX`] parts that can't
+    /// be joined.
     TooBig,
 }
 
 use ModelProblem::{TooBig, Unreadable};
 
 /// Model file `bytes`, by its extension (`obj`, `glb` or `gltf`), as its
-/// parts in file order. A file with no triangles is `Unreadable`.
+/// parts in file order. A file with no triangles, or over [`FILE_MAX`]
+/// bytes (R59), is `Unreadable`.
 pub fn parse_model(bytes: &[u8], ext: &str) -> Result<Vec<Part>, ModelProblem> {
     if bytes.len() > FILE_MAX {
-        return Err(TooBig);
+        return Err(Unreadable);
     }
     let parts = match ext.to_ascii_lowercase().as_str() {
         "obj" => obj(bytes)?,
@@ -62,7 +71,44 @@ pub fn parse_model(bytes: &[u8], ext: &str) -> Result<Vec<Part>, ModelProblem> {
     if parts.is_empty() {
         return Err(Unreadable);
     }
-    Ok(parts)
+    cap_parts(parts)
+}
+
+/// `parts`, or past [`PART_MAX`] of them, with the ones whose materials
+/// match but for the name joined into the first of them; still past it,
+/// `TooBig`.
+fn cap_parts(parts: Vec<Part>) -> Result<Vec<Part>, ModelProblem> {
+    if parts.len() <= PART_MAX {
+        return Ok(parts);
+    }
+    let mut out: Vec<Part> = Vec::new();
+    let mut by_look: HashMap<String, usize> = HashMap::new();
+    for p in parts {
+        let look = format!(
+            "{:?}",
+            Material {
+                name: String::new(),
+                ..p.material.clone()
+            }
+        );
+        match by_look.get(&look) {
+            Some(&i) => {
+                let m = &mut out[i].mesh;
+                let at = m.pos.len() as u32;
+                m.pos.extend(p.mesh.pos);
+                m.normal.extend(p.mesh.normal);
+                m.tri.extend(p.mesh.tri.iter().map(|t| t.map(|i| i + at)));
+            }
+            None => {
+                by_look.insert(look, out.len());
+                out.push(p);
+            }
+        }
+    }
+    if out.len() > PART_MAX {
+        return Err(TooBig);
+    }
+    Ok(out)
 }
 
 /// Grey and named `Part n`: a part with no material of its own.
@@ -144,11 +190,15 @@ fn mtl_colours(mtl: &str) -> Vec<(String, [f32; 3])> {
 /// OBJ `bytes` with the `Kd` colours of each `mtllib` beside it in `dir`
 /// put in as `# saf3d-kd <name> r g b` lines at the top, so the OBJ alone
 /// carries them. Only the `.mtl`'s file name is used: it's read from `dir`,
-/// nowhere else. A missing or unreadable one adds nothing.
+/// nowhere else. A missing or unreadable one adds nothing. Each is read
+/// once, at most 64 of them, and the lines stop before the whole would
+/// pass [`FILE_MAX`].
 pub fn with_mtl(bytes: &[u8], dir: &Path) -> Vec<u8> {
     let text = String::from_utf8_lossy(bytes);
+    let room = FILE_MAX.saturating_sub(bytes.len());
     let mut head = String::new();
-    for line in text.lines() {
+    let mut seen = HashSet::new();
+    'all: for line in text.lines() {
         let mut w = line.split_whitespace();
         if w.next() != Some("mtllib") {
             continue;
@@ -157,6 +207,12 @@ pub fn with_mtl(bytes: &[u8], dir: &Path) -> Vec<u8> {
             let Some(name) = Path::new(file).file_name() else {
                 continue;
             };
+            if seen.len() == MTL_FILES {
+                break 'all;
+            }
+            if !seen.insert(name.to_owned()) {
+                continue;
+            }
             let mut mtl = Vec::new();
             let read = std::fs::File::open(dir.join(name))
                 .and_then(|f| f.take(MTL_MAX).read_to_end(&mut mtl));
@@ -164,7 +220,11 @@ pub fn with_mtl(bytes: &[u8], dir: &Path) -> Vec<u8> {
                 continue;
             }
             for (n, [r, g, b]) in mtl_colours(&String::from_utf8_lossy(&mtl)) {
-                head.push_str(&format!("{KD_TAG}{n} {r} {g} {b}\n"));
+                let l = format!("{KD_TAG}{n} {r} {g} {b}\n");
+                if head.len() + l.len() > room {
+                    break 'all;
+                }
+                head.push_str(&l);
             }
         }
     }
@@ -195,7 +255,8 @@ fn obj(bytes: &[u8]) -> Result<Vec<Part>, ModelProblem> {
             if let [n @ .., r, g, b] = w.as_slice()
                 && let Ok(c) = vec3([*r, *g, *b].into_iter())
             {
-                kd.entry(n.join(" ")).or_insert(c.to_array());
+                let c = c.to_array().map(|x| x.clamp(0.0, 1.0));
+                kd.entry(n.join(" ")).or_insert(c);
             }
             continue;
         }
@@ -427,6 +488,17 @@ fn gltf_parts(bytes: &[u8]) -> Result<Vec<Part>, ModelProblem> {
             return Err(Unreadable);
         }
     }
+    let json = if bytes.starts_with(b"glTF") {
+        let len = bytes
+            .get(12..16)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+        bytes.get(20..20 + len).ok_or(Unreadable)?
+    } else {
+        bytes
+    };
+    if json.iter().filter(|b| **b == b'{').count() > JSON_OBJECTS_MAX {
+        return Err(Unreadable);
+    }
     let g = gltf::Gltf::from_slice(bytes).map_err(|_| Unreadable)?;
     // Buffers in the GLB or as data URIs; one in another file is `None`.
     let bufs: Vec<Option<Cow<[u8]>>> = g
@@ -446,15 +518,15 @@ fn gltf_parts(bytes: &[u8]) -> Result<Vec<Part>, ModelProblem> {
         .ok_or(Unreadable)?;
     let mut parts = Vec::new();
     let (mut tris, mut verts) = (0usize, 0usize);
-    let mut visits = 0usize;
-    // Depth first, in file order.
+    // Depth first, in file order. Nodes count as they're put on the
+    // stack, so a node that is its own child many times can't fill it.
     let mut stack: Vec<(gltf::Node, Mat4)> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     stack.reverse();
+    let mut visits = stack.len();
+    if visits > NODE_VISITS {
+        return Err(Unreadable);
+    }
     while let Some((node, up)) = stack.pop() {
-        visits += 1;
-        if visits > NODE_VISITS {
-            return Err(Unreadable);
-        }
         let m = up * Mat4::from_cols_array_2d(&node.transform().matrix());
         if let Some(mesh) = node.mesh() {
             for prim in mesh.primitives() {
@@ -464,10 +536,10 @@ fn gltf_parts(bytes: &[u8]) -> Result<Vec<Part>, ModelProblem> {
                 let n = parts.len() + 1;
                 let pa = prim.get(&gltf::Semantic::Positions).ok_or(Unreadable)?;
                 let ia = prim.indices();
-                tris += ia.as_ref().map_or(pa.count(), |a| a.count()) / 3;
+                tris = tris.saturating_add(ia.as_ref().map_or(pa.count(), |a| a.count()) / 3);
                 // Vertices too: each part reads (and keeps) all of its
                 // accessor's, and parts can share a big one.
-                verts += pa.count();
+                verts = verts.saturating_add(pa.count());
                 if tris > TRI_MAX || verts > VERT_MAX {
                     return Err(TooBig);
                 }
@@ -516,6 +588,10 @@ fn gltf_parts(bytes: &[u8]) -> Result<Vec<Part>, ModelProblem> {
             }
         }
         let kids: Vec<_> = node.children().collect();
+        visits = visits.saturating_add(kids.len());
+        if visits > NODE_VISITS {
+            return Err(Unreadable);
+        }
         stack.extend(kids.into_iter().rev().map(|c| (c, m)));
     }
     Ok(parts)
@@ -586,7 +662,8 @@ mod tests {
                    usemtl Red paint\nf 1 2 3\nusemtl nothing\nf 3 2 1\n";
         std::fs::write(
             dir.path().join("model.mtl"),
-            "# made by hand\nnewmtl Red paint\nKa 0 0 0\nKd 0.8 0.1 0.05\nnewmtl other\nKd 0 0 1\n",
+            "# made by hand\nnewmtl Red paint\nKa 0 0 0\nKd 0.8 0.1 0.05\nnewmtl other\nKd 0 0 1\n\
+             newmtl nothing\nKd 2 -1 0.5\n",
         )
         .unwrap();
         let kept = with_mtl(obj.as_bytes(), dir.path());
@@ -602,8 +679,8 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].material.name, "Red paint");
         assert_eq!(parts[0].material.colour, [0.8, 0.1, 0.05]);
-        // A material the .mtl doesn't have: grey.
-        assert_eq!(parts[1].material.colour, [0.7; 3]);
+        // Colours are kept to 0..1.
+        assert_eq!(parts[1].material.colour, [1.0, 0.0, 0.5]);
         assert_eq!(parts[1].material.name, "nothing");
         // A .mtl that isn't there: nothing put in; still opens, grey.
         let none = tempfile::tempdir().unwrap();
@@ -750,9 +827,132 @@ mod tests {
             parse(&gltf_json(TRI_URI, Some(3 * TRI_MAX + 3), ""), "gltf").unwrap_err(),
             TooBig
         );
-        // A file over 64 MB.
+        // A file over 64 MB can't be opened (R59).
         let huge = vec![b'\n'; FILE_MAX + 1];
-        assert_eq!(parse_model(&huge, "obj").unwrap_err(), TooBig);
+        assert_eq!(parse_model(&huge, "obj").unwrap_err(), Unreadable);
+    }
+
+    /// A node that is its own child 10,000 times: each walk step would add
+    /// 10,000 more to walk.
+    #[test]
+    fn gltf_node_fan_out_stops() {
+        let kids = vec!["0"; 10_000].join(",");
+        let fan = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"children":[{kids}]}}]}}"#
+        );
+        assert_eq!(parse(&fan, "gltf").unwrap_err(), Unreadable);
+    }
+
+    /// A GLB of `json` and `bin` chunks.
+    fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
+        let mut j = json.as_bytes().to_vec();
+        while !j.len().is_multiple_of(4) {
+            j.push(b' ');
+        }
+        let mut b = bin.to_vec();
+        while !b.len().is_multiple_of(4) {
+            b.push(0);
+        }
+        let total = 12 + 8 + j.len() + 8 + b.len();
+        let mut out = b"glTF".to_vec();
+        for n in [2, total, j.len()] {
+            out.extend_from_slice(&(n as u32).to_le_bytes());
+        }
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&j);
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        out.extend_from_slice(&b);
+        out
+    }
+
+    /// Over a million JSON objects is refused before the glTF crate reads
+    /// them (a few MB of `{}` costs it hundreds of MB); `{` bytes in a
+    /// GLB's binary chunk don't count.
+    #[test]
+    fn gltf_json_object_count_is_capped() {
+        let tri = gltf_json(TRI_URI, None, "");
+        assert_eq!(parse(&tri, "gltf").unwrap().len(), 1);
+        let extra = ",{}".repeat(1_000_000);
+        let crowded = tri.replace(
+            r#""translation":[0,2,0]}"#,
+            &format!(r#""translation":[0,2,0]}}{extra}"#),
+        );
+        assert_eq!(parse(&crowded, "gltf").unwrap_err(), Unreadable);
+        // The same triangle in a GLB whose binary chunk is full of `{`.
+        let mut bin = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect::<Vec<u8>>();
+        bin.resize(36 + 1_100_000, b'{');
+        let json = tri.replace(
+            &format!(r#""byteLength":36,"uri":"{TRI_URI}""#),
+            &format!(r#""byteLength":{}"#, bin.len()),
+        );
+        assert_eq!(parse_model(&glb(&json, &bin), "glb").unwrap().len(), 1);
+    }
+
+    /// A mirrored node turns its triangles round, so they still face the
+    /// way their normals do.
+    #[test]
+    fn mirrored_node_keeps_faces_outward() {
+        let uri = "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/";
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"scale":[-1,1,1]}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}}}}]}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},{{"bufferView":0,"byteOffset":36,"componentType":5126,"count":3,"type":"VEC3"}}],"bufferViews":[{{"buffer":0,"byteLength":72}}],"buffers":[{{"byteLength":72,"uri":"{uri}"}}]}}"#
+        );
+        let parts = parse(&json, "gltf").unwrap();
+        let m = &parts[0].mesh;
+        assert_eq!(m.pos[1], Vec3::new(-1.0, 0.0, 0.0), "mirrored");
+        for t in &m.tri {
+            let [a, b, c] = t.map(|i| m.pos[i as usize]);
+            for i in t {
+                assert!((b - a).cross(c - a).dot(m.normal[*i as usize]) > 0.0);
+            }
+        }
+    }
+
+    /// A `.mtl` named again and again is read once, and what's put in never
+    /// takes the file past the model size limit.
+    #[test]
+    fn mtl_reads_are_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("m.mtl"), "newmtl a\nKd 1 0 0\n").unwrap();
+        let obj = "mtllib m.mtl\n".repeat(100_000);
+        let kept = with_mtl(obj.as_bytes(), dir.path());
+        assert_eq!(kept.len(), obj.len() + "# saf3d-kd a 1 0 0\n".len());
+        // Ten different 1 MB .mtl files beside an OBJ 3 MB short of the limit.
+        let line = "newmtl a\nKd 1 0 0\n".repeat(1 << 20 >> 4);
+        let mut obj = String::from("mtllib");
+        for i in 0..10 {
+            std::fs::write(dir.path().join(format!("{i}.mtl")), &line).unwrap();
+            obj.push_str(&format!(" {i}.mtl"));
+        }
+        obj.push('\n');
+        let mut bytes = obj.into_bytes();
+        bytes.resize(FILE_MAX - (3 << 20), b'#');
+        let kept = with_mtl(&bytes, dir.path());
+        assert!(kept.len() <= FILE_MAX, "{}", kept.len());
+        assert!(kept.len() > bytes.len(), "the first ones still go in");
+        assert!(kept.ends_with(&bytes));
+    }
+
+    /// Past 2,000 parts, parts that look the same join; still past it,
+    /// the model is too big.
+    #[test]
+    fn parts_are_capped() {
+        let mut obj = String::from("v 0 0 0\nv 1 0 0\nv 0 1 0\n");
+        for i in 0..5000 {
+            obj.push_str(&format!("usemtl m{i}\nf 1 2 3\n"));
+        }
+        let parts = parse(&obj, "obj").unwrap();
+        assert!(parts.len() <= PART_MAX, "{}", parts.len());
+        assert_eq!(parts.iter().map(|p| p.mesh.tri.len()).sum::<usize>(), 5000);
+        // Every part its own colour: nothing to join.
+        let mut kd = String::new();
+        for i in 0..5000 {
+            kd.push_str(&format!("{KD_TAG}m{i} {} 0 0\n", i as f32 / 5000.0));
+        }
+        assert_eq!(parse(&(kd + &obj), "obj").unwrap_err(), TooBig);
     }
 
     #[test]

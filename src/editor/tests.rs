@@ -3892,6 +3892,16 @@ fn add_model_one_step_and_fits_2_units() {
     e.undo();
     assert_eq!(scene(&e).objects.len(), n, "one undo step");
 
+    // A model too big to size down to 2 units (sizes stop at 0.001) still
+    // rests on the ground.
+    let file = "v 0 0 0\nv 100000 0 0\nv 0 50000 0\nf 1 2 3\n";
+    let (asset, parts) = text_edit::keep_model("huge.obj", file.as_bytes()).unwrap();
+    e.add_model("huge.obj", asset, &parts);
+    let g = e.selected.unwrap();
+    let (lo, _) = world_bounds(scene(&e), g).unwrap();
+    assert!(lo.y.abs() < 1e-2, "rests on y = 0: {lo}");
+    assert_eq!(e.note.as_ref().unwrap().0, "Imported 1 part.");
+
     // Problems come back as the notes.
     assert_eq!(
         text_edit::keep_model("x.obj", b"junk").unwrap_err(),
@@ -3899,6 +3909,13 @@ fn add_model_one_step_and_fits_2_units() {
     );
     let mut big = String::from("v 0 0 0\nv 1 0 0\nv 0 1 0\nf");
     big.push_str(&" 1".repeat(crate::geom::model::TRI_MAX + 3));
+    // 5,000 parts that look the same join up to fit.
+    let mut many = String::from("v 0 0 0\nv 1 0 0\nv 0 1 0\n");
+    for i in 0..5000 {
+        many.push_str(&format!("usemtl m{i}\nf 1 2 3\n"));
+    }
+    let (_, parts) = text_edit::keep_model("many.obj", many.as_bytes()).unwrap();
+    assert!(parts.len() <= crate::geom::model::PART_MAX);
     assert_eq!(
         text_edit::keep_model("big.obj", big.as_bytes()).unwrap_err(),
         "That model is too big (largest is 2 million triangles)."
