@@ -136,7 +136,6 @@ pub enum Key {
     Backspace,
     Enter,
     Escape,
-    Space,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1294,6 +1293,7 @@ impl Editor {
     /// Handle `input`; `on` is the bead, pill or menu item under the
     /// pointer (None: the 3D view or empty space).
     pub fn on(&mut self, input: Input, on: Option<Target>) -> Vec<Effect> {
+        self.sync_view();
         match input {
             Input::Resize(w) => self.win = w,
             Input::Move { at } => {
@@ -1315,7 +1315,17 @@ impl Editor {
             Input::Key { key, mods, down } => self.key(key, mods, down),
             Input::Text(s) => self.typed(&s),
         }
+        self.sync_view();
         std::mem::take(&mut self.out)
+    }
+
+    /// Keep the view's look-through framing in step with the render size
+    /// (see `View::through`). Called around every input and before drawing.
+    pub fn sync_view(&mut self) {
+        self.view.through = match (&self.scene, self.look_through) {
+            (Some(s), true) => Some(s.render_size.0.max(1) as f32 / s.render_size.1.max(1) as f32),
+            _ => None,
+        };
     }
 
     fn typed(&mut self, s: &str) {
@@ -1361,9 +1371,11 @@ impl Editor {
             }
             return;
         }
-        // Mid-drag, keys wait: the drag holds on to its object.
+        // Mid-drag, keys wait: the drag holds on to its object. While the
+        // render shows, the scene is out of sight: only Esc and Ctrl+R act.
         if let Some(cmd) = shortcut(&key, mods)
             && !self.busy()
+            && (!self.render.showing || matches!(cmd, Command::Escape | Command::Render))
         {
             self.command(cmd);
         }

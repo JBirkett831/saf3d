@@ -82,12 +82,16 @@ impl Saver {
     }
 }
 
-/// Keep one job; with no finished render, make a small Draft one first.
+/// Keep one job. With no finished render the previous thumbnail stays;
+/// only a scene that has none yet gets a small Draft one.
 fn write(store: &Store, job: Job) -> std::io::Result<()> {
     if !job.id.valid() {
         return Err(std::io::Error::other("bad scene id"));
     }
     let thumb = job.thumb.or_else(|| {
+        if store.has_thumb(&job.id) {
+            return None;
+        }
         render(
             &job.scene,
             (256, 144),
@@ -128,6 +132,37 @@ mod tests {
         saver.send(job(&id, 1));
         saver.flush();
         assert_eq!(store.load(&id).unwrap().objects.len(), 1);
+        saver.finish();
+    }
+
+    #[test]
+    fn edits_keep_the_last_renders_thumb() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let id = store.create();
+        let saver = Saver::start(store.clone(), |e| panic!("save failed: {e}"));
+        // A finished render (plain red, 300 x 150) becomes the thumb.
+        let red = Frame {
+            w: 300,
+            h: 150,
+            rgba: [200, 10, 10, 255].repeat(300 * 150),
+            pass: 4,
+            passes: 4,
+            progress: 1.0,
+            done: true,
+        };
+        saver.send(Job {
+            thumb: Some(red),
+            ..job(&id, 2)
+        });
+        saver.flush();
+        let kept = store.thumb(&id).unwrap();
+        assert_eq!((kept.0, kept.1), (256, 128));
+        // Later edits with no new render leave it alone.
+        saver.send(job(&id, 1));
+        saver.flush();
+        assert_eq!(store.load(&id).unwrap().objects.len(), 1);
+        assert_eq!(store.thumb(&id), Some(kept));
         saver.finish();
     }
 

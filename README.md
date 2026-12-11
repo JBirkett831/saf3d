@@ -25,7 +25,7 @@ Tools are beads down the edge. Hover one to see its name and key:
 The Add pill has Sphere, Cube, Cylinder, Cone, Torus, Pyramid, Disc, Square,
 Ground, Water and Light. Right-click an object's bead for Duplicate, Rename,
 Hide/Show, Edit material and Delete. The scene bead's pill has Back to
-gallery, New, Render, Render size..., Save PNG..., Undo and Redo.
+gallery, New, Render, Render size…, Save PNG…, Undo and Redo.
 
 Scenes are kept for you automatically (2 seconds after your last change, and
 when you close), one drop per scene in the gallery.

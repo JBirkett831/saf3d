@@ -242,14 +242,8 @@ fn render_view_shows_progress_and_stop() {
     assert!(texts(&s).contains(&"Stop".to_string()));
     assert!(has(&s, Target::Control(Control::RenderStop)));
     assert!(!has(&s, Target::Control(Control::RenderSave)));
-    // The frame fills the oval's open middle, in its own shape.
-    // (The frame in hand is 32 x 18.)
-    let (x, y, w, h) = crate::view::render_frame_guide(WIN, 32.0 / 18.0);
-    assert!(s.items.iter().any(
-        |i| matches!(i, Item::Image { key, x: ix, y: iy, w: iw, h: ih, .. }
-        if key == "render" && (ix - (x + w / 2.0)).abs() < 1.0 && (iy - (y + h / 2.0)).abs() < 1.0
-            && (iw - w).abs() < 1.0 && (ih - h).abs() < 1.0)
-    ));
+    // The preview draws the frame itself: no picture is named for it.
+    assert!(!s.items.iter().any(|i| matches!(i, Item::Image { .. })));
     // No tools while rendering.
     assert!(!has(&s, Target::Tool(Tool::Select)));
     // Done: save and back.
@@ -723,23 +717,61 @@ fn ball_keys_follow_the_look_not_the_name() {
     assert_ne!(material_key(&a), material_key(&c));
 }
 
+/// A quick stand-in for `material_ball` that notes which thread drew.
+fn painter() -> (
+    Paint,
+    std::sync::Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>,
+) {
+    let threads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let t = threads.clone();
+    let paint: Paint = std::sync::Arc::new(move |m: &Material, side: u32| {
+        t.lock().unwrap().push(std::thread::current().id());
+        let c = (material_key(m) & 0xff) as u8;
+        [c, c, c, 255].repeat((side * side) as usize)
+    });
+    (paint, threads)
+}
+
+/// Sync until `done` holds for the pictures (a few seconds at most).
+fn sync_until(balls: &mut Balls, e: &Editor, done: impl Fn(&[Pic]) -> bool) -> Vec<Pic> {
+    let t0 = Instant::now();
+    loop {
+        let pics = balls.sync(e, Instant::now());
+        if done(&pics) {
+            return pics;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20), "balls never came");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn object_keys(e: &Editor) -> Vec<String> {
+    e.scene
+        .as_ref()
+        .unwrap()
+        .objects
+        .iter()
+        .filter(|o| matches!(o.kind, ObjectKind::Shape(_)))
+        .map(|o| ball_key(&o.material))
+        .collect()
+}
+
+fn has_all(pics: &[Pic], keys: &[String]) -> bool {
+    keys.iter().all(|k| pics.iter().any(|p| &p.key == k))
+}
+
 #[test]
 fn thumbs_are_64px_and_cached() {
     let (e, _d) = open();
     let mut balls = Balls::new(|| {});
-    let t0 = Instant::now();
-    let pics = balls.sync(&e, t0);
-    let sc = e.scene.as_ref().unwrap();
-    for o in &sc.objects {
-        if let ObjectKind::Shape(_) = o.kind {
-            let p = pics
-                .iter()
-                .find(|p| p.key == ball_key(&o.material))
-                .expect("thumb");
-            assert_eq!((p.w, p.h), (64, 64));
-            assert_eq!(p.rgba.len(), 64 * 64 * 4);
-        }
+    let keys = object_keys(&e);
+    let pics = sync_until(&mut balls, &e, |p| has_all(p, &keys));
+    for k in &keys {
+        let p = pics.iter().find(|p| &p.key == k).unwrap();
+        assert_eq!((p.w, p.h), (64, 64));
+        assert_eq!(p.rgba.len(), 64 * 64 * 4);
     }
+    let t0 = Instant::now();
     let again = balls.sync(&e, t0);
     let (a, b) = (
         &pics[0],
@@ -749,6 +781,171 @@ fn thumbs_are_64px_and_cached() {
     assert!(balls.wake_in(t0).is_none());
     // No preview unless the material pill is open.
     assert!(pics.iter().all(|p| p.key != PREVIEW_KEY));
+}
+
+#[test]
+fn balls_are_drawn_on_the_worker_only() {
+    let (mut e, _d) = open();
+    e.selected = Some(sphere(&e));
+    e.set_tool(Some(Tool::Select));
+    e.material_open = true;
+    let woke = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let w = woke.clone();
+    let (paint, threads) = painter();
+    let mut balls = Balls::with_paint(
+        move || {
+            w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+        paint,
+    );
+    // The first sync only asks: nothing is drawn here, nothing is ready.
+    let first = balls.sync(&e, Instant::now());
+    assert!(
+        first.is_empty(),
+        "{:?}",
+        first.iter().map(|p| &p.key).collect::<Vec<_>>()
+    );
+    let mut keys = object_keys(&e);
+    keys.extend(
+        crate::scene::presets::builtin_presets()
+            .iter()
+            .map(ball_key),
+    );
+    sync_until(&mut balls, &e, |p| {
+        has_all(p, &keys) && p.iter().any(|p| p.key == PREVIEW_KEY)
+    });
+    let me = std::thread::current().id();
+    let drawn = threads.lock().unwrap().clone();
+    assert!(!drawn.is_empty());
+    assert!(drawn.iter().all(|t| *t != me), "a ball was drawn in sync");
+    assert!(woke.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+}
+
+#[test]
+fn preset_balls_survive_the_pill_closing() {
+    let (mut e, _d) = open();
+    e.selected = Some(sphere(&e));
+    e.set_tool(Some(Tool::Select));
+    e.material_open = true;
+    let (paint, threads) = painter();
+    let mut balls = Balls::with_paint(|| {}, paint);
+    let presets: Vec<String> = crate::scene::presets::builtin_presets()
+        .iter()
+        .map(ball_key)
+        .collect();
+    let all: Vec<String> = presets.iter().cloned().chain(object_keys(&e)).collect();
+    sync_until(&mut balls, &e, |p| {
+        has_all(p, &all) && p.iter().any(|p| p.key == PREVIEW_KEY)
+    });
+    let n = threads.lock().unwrap().len();
+    // Shut, then open again: every preset ball is there at once, undrawn.
+    e.material_open = false;
+    let shut = balls.sync(&e, Instant::now());
+    let objects = object_keys(&e);
+    assert!(
+        shut.iter()
+            .all(|p| !presets.contains(&p.key) || objects.contains(&p.key))
+    );
+    e.material_open = true;
+    let pics = balls.sync(&e, Instant::now());
+    assert!(has_all(&pics, &presets));
+    std::thread::sleep(Duration::from_millis(50));
+    balls.sync(&e, Instant::now());
+    let thumbs_drawn = threads.lock().unwrap().len() - n;
+    // Only the preview (asked again on reopening) may have been drawn.
+    assert!(thumbs_drawn <= 1, "{thumbs_drawn} drawn again");
+}
+
+#[test]
+fn mid_drag_beads_keep_their_ball() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    e.selected = Some(id);
+    e.set_tool(Some(Tool::Select));
+    e.material_open = true;
+    let (paint, threads) = painter();
+    let mut balls = Balls::with_paint(|| {}, paint);
+    let keys = object_keys(&e);
+    // Everything drawn, the preview too: nothing is left in hand.
+    let before = sync_until(&mut balls, &e, |p| {
+        has_all(p, &keys) && p.iter().any(|p| p.key == PREVIEW_KEY)
+    });
+    let old = before
+        .iter()
+        .find(|p| p.key == ball_key(&e.scene.as_ref().unwrap().get(id).unwrap().material))
+        .unwrap()
+        .clone();
+    // Drag the Gloss number: the editor is busy and the look changes.
+    let at = (400.0, 300.0);
+    e.on(
+        Input::Down {
+            at,
+            button: Button::Primary,
+            mods: Mods::default(),
+        },
+        Some(Target::Control(Control::Gloss)),
+    );
+    assert!(e.busy());
+    e.on(Input::Move { at: (340.0, 300.0) }, None);
+    let new_key = ball_key(&e.scene.as_ref().unwrap().get(id).unwrap().material);
+    assert_ne!(new_key, old.key);
+    std::thread::sleep(Duration::from_millis(30));
+    let n = threads.lock().unwrap().len();
+    let pics = balls.sync(&e, Instant::now());
+    std::thread::sleep(Duration::from_millis(30));
+    // Its old ball shows under the new key, and no bead ball was asked.
+    let p = pics
+        .iter()
+        .find(|p| p.key == new_key)
+        .expect("still a ball");
+    assert!(std::sync::Arc::ptr_eq(&p.rgba, &old.rgba));
+    assert_eq!(p.version, old.version);
+    // (The preview waits out its debounce, so nothing at all is drawn.)
+    assert_eq!(
+        threads.lock().unwrap().len() - n,
+        0,
+        "a ball was drawn mid-drag"
+    );
+    // Let go: now the new look is drawn.
+    e.on(
+        Input::Up {
+            at: (340.0, 300.0),
+            button: Button::Primary,
+        },
+        None,
+    );
+    assert!(!e.busy());
+    let new_key = ball_key(&e.scene.as_ref().unwrap().get(id).unwrap().material);
+    sync_until(&mut balls, &e, |p| {
+        p.iter()
+            .any(|p| p.key == new_key && p.version != old.version)
+    });
+}
+
+#[test]
+fn preview_drops_the_last_objects_ball() {
+    let (mut e, _d) = open();
+    let a = sphere(&e);
+    let b = shape_id(&e, Shape::Ground);
+    e.selected = Some(a);
+    e.set_tool(Some(Tool::Select));
+    e.material_open = true;
+    let (paint, _) = painter();
+    let mut balls = Balls::with_paint(|| {}, paint);
+    let look = |e: &Editor, id| material_key(&e.scene.as_ref().unwrap().get(id).unwrap().material);
+    let pics = sync_until(&mut balls, &e, |p| p.iter().any(|p| p.key == PREVIEW_KEY));
+    let p = pics.iter().find(|p| p.key == PREVIEW_KEY).unwrap();
+    assert_eq!(p.version, look(&e, a));
+    // Another object: the old ball is gone at once, the new one follows.
+    e.selected = Some(b);
+    let pics = balls.sync(&e, Instant::now());
+    assert!(
+        pics.iter().all(|p| p.key != PREVIEW_KEY),
+        "stale preview shown"
+    );
+    let pics = sync_until(&mut balls, &e, |p| p.iter().any(|p| p.key == PREVIEW_KEY));
+    let p = pics.iter().find(|p| p.key == PREVIEW_KEY).unwrap();
+    assert_eq!(p.version, look(&e, b));
 }
 
 #[test]

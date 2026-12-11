@@ -72,8 +72,13 @@ fn ask(
     Ok(Some(uris.iter().filter_map(|u| uri_path(u)).collect()))
 }
 
-/// Blocking: where to save, suggesting `name` in `folder`.
-pub fn save_file(title: &str, name: &str, folder: Option<&Path>) -> Option<PathBuf> {
+/// Blocking: where to save, suggesting `name` in `folder`. `Ok(None)` if
+/// the person cancelled; `Err` (in plain words) if there's no picker.
+pub fn save_file(
+    title: &str,
+    name: &str,
+    folder: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
     let mut o = HashMap::new();
     o.insert("current_name", Value::from(name));
     o.insert("modal", Value::from(true));
@@ -83,10 +88,10 @@ pub fn save_file(title: &str, name: &str, folder: Option<&Path>) -> Option<PathB
         o.insert("current_folder", Value::from(bytes));
     }
     match ask("SaveFile", title, o) {
-        Ok(v) => v.and_then(|v| v.into_iter().next()),
+        Ok(v) => Ok(v.and_then(|v| v.into_iter().next())),
         Err(e) => {
             eprintln!("saf3d: no file picker: {e}");
-            None
+            Err("there's no file picker".into())
         }
     }
 }

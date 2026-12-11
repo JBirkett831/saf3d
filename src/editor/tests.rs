@@ -23,6 +23,7 @@ fn open() -> (Editor, tempfile::TempDir) {
         pitch: -15.0,
         dist: 8.0,
         fov: 50.0,
+        through: None,
     };
     (e, d)
 }
@@ -668,6 +669,7 @@ fn add_sphere_lands_on_ground_and_is_selected() {
         pitch: -30.0,
         dist: 8.0,
         fov: 50.0,
+        through: None,
     };
     let n = scene(&e).objects.len();
     click(&mut e, Target::Add(AddItem::Shape(Shape::Sphere)));
@@ -840,6 +842,15 @@ fn look_through_moves_camera() {
     press(&mut e, Control::LookThrough);
     assert!(e.look_through);
     assert!((e.view.to_camera().pos - cam0.pos).length() < 1e-3);
+    // The view frames the render guide, at the render's shape; the camera
+    // keeps its own field of view.
+    let (w, h) = scene(&e).render_size;
+    assert_eq!(e.view.through, Some(w as f32 / h as f32));
+    press(&mut e, Control::SizePreset(2));
+    let (w, h) = scene(&e).render_size;
+    assert_eq!(e.view.through, Some(w as f32 / h as f32));
+    assert_eq!(e.view.to_camera().fov, cam0.fov);
+    e.undo();
     // A right-drag orbits, and the camera goes with it.
     e.on(right_down((400.0, 300.0)), None);
     e.on(Input::Move { at: (460.0, 280.0) }, None);
@@ -871,6 +882,7 @@ fn look_through_moves_camera() {
     // Turned off, navigation leaves the camera alone.
     press(&mut e, Control::LookThrough);
     assert!(!e.look_through);
+    assert_eq!(e.view.through, None);
     let c = scene(&e).camera.clone();
     press(&mut e, Control::QuickView(Quick::Top));
     assert_eq!(scene(&e).camera, c);
@@ -1010,6 +1022,43 @@ fn escape_order() {
     // Tool.
     e.on(esc(), None);
     assert_eq!(e.tool, None);
+}
+
+#[test]
+fn edit_keys_wait_while_the_render_shows() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    e.selected = Some(id);
+    e.on(key('d', true, false), None);
+    let id = e.selected.unwrap();
+    e.on(key('r', true, false), None);
+    let g = e.render.generation;
+    assert!(e.accept_frame(g, frame(true)));
+    assert!(e.render.showing);
+    let (before, view) = (scene(&e).clone(), e.view);
+    for i in [
+        key('z', true, false),
+        key('y', true, false),
+        key('z', true, true),
+        key('d', true, false),
+        key('f', false, false),
+        plain(Key::Delete),
+        plain(Key::Backspace),
+    ] {
+        e.on(i, None);
+    }
+    assert_eq!(scene(&e), &before, "the hidden scene is untouched");
+    assert_eq!(e.view, view);
+    assert_eq!(e.selected, Some(id));
+    // Ctrl+R still renders again, Esc still leaves.
+    e.on(key('r', true, false), None);
+    assert!(e.render.running && e.render.generation > g);
+    e.on(esc(), None);
+    e.on(esc(), None);
+    assert!(!e.render.showing);
+    // Back in the editor the keys work again.
+    e.on(plain(Key::Delete), None);
+    assert!(scene(&e).get(id).is_none());
 }
 
 #[test]

@@ -13,15 +13,12 @@ use crate::{
         layout::{BEAD_R, bottom_pill, object_beads, pill_at, scene_bead, tool_beads},
         scene::{Area, Item, Scene, UI_SIZE},
     },
-    view::render_frame_guide,
 };
 
 pub(super) const ROW: f32 = 24.0;
 pub(super) const PAD: f32 = 12.0;
 /// Beads this close to the pointer fade while dragging.
 const FADE_NEAR: f32 = 60.0;
-/// The renderer's key for the render view's picture.
-pub const RENDER_KEY: &str = "render";
 
 fn icon_of(t: Tool) -> &'static str {
     match t {
@@ -445,23 +442,10 @@ fn gallery(b: &mut B, win: (f32, f32)) {
     }
 }
 
-/// The render's frame in the oval, and its pill at the bottom.
+/// The render view's pill at the bottom (the preview draws the frame
+/// itself, in `view::render_rect`).
 fn render_view(b: &mut B, win: (f32, f32)) {
     let ed = b.ed;
-    let (fw, fh) = ed.render.latest.as_ref().map_or_else(
-        || ed.scene.as_ref().map_or((16, 9), |s| s.render_size),
-        |f| (f.w, f.h),
-    );
-    let (x, y, w, h) = render_frame_guide(win, fw as f32 / fh.max(1) as f32);
-    b.s.items.push(Item::Image {
-        x: x + w / 2.0,
-        y: y + h / 2.0,
-        w,
-        h,
-        key: RENDER_KEY.into(),
-        round: false,
-        alpha: 1.0,
-    });
     let running = ed.render.running;
     let (first, second) = if running {
         (

@@ -25,7 +25,7 @@ use crate::{
         Target, Tool, render_job::RenderThread,
     },
     io::{
-        png::{encode_png, write_atomic},
+        png::{centre_square, encode_png, write_atomic},
         portal,
         saver::Saver,
         store::{Id, Store},
@@ -34,7 +34,7 @@ use crate::{
     scene::{ObjectKind, Quality, Scene, Shape, Transform, presets::builtin_presets},
     trace::Frame,
     ui::{balls::Balls, build::build, scene::hit, wheel},
-    view::{View, render_frame_guide},
+    view::{View, render_rect},
 };
 
 /// How Saf3D was started.
@@ -50,8 +50,8 @@ pub enum Start {
 pub enum Msg {
     /// A frame of render `generation`.
     Frame(u64, Frame),
-    /// Where the Save picker said to put the PNG (None: cancelled).
-    SaveTo(Option<PathBuf>),
+    /// How saving the PNG went (None: the picker was cancelled).
+    Saved(Option<Result<(), String>>),
     SaveFailed(String),
     /// A material ball is ready: draw again.
     Wake,
@@ -181,7 +181,6 @@ fn key_of(k: &WKey) -> Option<Key> {
         WKey::Named(NamedKey::Backspace) => Some(Key::Backspace),
         WKey::Named(NamedKey::Enter) => Some(Key::Enter),
         WKey::Named(NamedKey::Escape) => Some(Key::Escape),
-        WKey::Named(NamedKey::Space) => Some(Key::Space),
         WKey::Character(s) => s.chars().next().map(|c| Key::Char(c.to_ascii_lowercase())),
         _ => None,
     }
@@ -193,16 +192,21 @@ fn deliver(ed: &mut Editor, m: Msg) {
         Msg::Frame(generation, f) => {
             ed.accept_frame(generation, f);
         }
-        Msg::SaveTo(Some(path)) => {
-            let Some(f) = &ed.render.latest else { return };
-            match write_atomic(&path, &encode_png(f.w, f.h, &f.rgba)) {
-                Ok(()) => ed.say("Saved"),
-                Err(e) => ed.say(format!("Couldn't save: {e}")),
-            }
-        }
+        Msg::Saved(Some(Ok(()))) => ed.say("Saved"),
+        Msg::Saved(Some(Err(e))) => ed.say(format!("Couldn't save the PNG: {e}.")),
         Msg::SaveFailed(e) => ed.say(format!("Couldn't keep the scene: {e}")),
-        Msg::SaveTo(None) | Msg::Wake => {}
+        Msg::Saved(None) | Msg::Wake => {}
     }
+}
+
+/// On the picker's thread: write `frame` (taken when Save PNG… was
+/// clicked) where the picker said. None if the picker was cancelled.
+fn save_png(picked: Result<Option<PathBuf>, String>, frame: &Frame) -> Option<Result<(), String>> {
+    let path = match picked {
+        Ok(p) => p?,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(write_atomic(&path, &encode_png(frame.w, frame.h, &frame.rgba)).map_err(|e| e.to_string()))
 }
 
 impl App {
@@ -254,10 +258,18 @@ impl App {
                     }
                 }
                 Effect::PickSave { name } => {
+                    // The picture as it is now, at the click.
+                    let Some(frame) = self.ed.render.latest.clone() else {
+                        deliver(
+                            &mut self.ed,
+                            Msg::Saved(Some(Err("there's no render".into()))),
+                        );
+                        continue;
+                    };
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
-                        let got = portal::save_file("Save PNG", &name, None);
-                        let _ = proxy.send_event(Msg::SaveTo(got));
+                        let picked = portal::save_file("Save PNG", &name, None);
+                        let _ = proxy.send_event(Msg::Saved(save_png(picked, &frame)));
                     });
                 }
                 Effect::StartRender(generation, scene) => {
@@ -289,6 +301,7 @@ impl App {
         if self.ed.win != win {
             self.ed.on(Input::Resize(win), None);
         }
+        self.ed.sync_view();
         let (Some(gpu), Some(renderer), Some(preview)) =
             (&self.gpu, &mut self.renderer, &mut self.preview)
         else {
@@ -306,10 +319,8 @@ impl App {
                 .then_some(ed.render.latest.as_ref())
                 .flatten()
                 .map(|f| (ed.render.frames, f));
-            let guide = (ed.look_through && render.is_none()).then(|| {
-                let (w, h) = scene.render_size;
-                render_frame_guide(win, w as f32 / h.max(1) as f32)
-            });
+            let guide =
+                (ed.look_through && render.is_none()).then(|| render_rect(win, scene.render_size));
             preview.draw(
                 &renderer.gl,
                 scene,
@@ -339,7 +350,9 @@ impl App {
                 if self.thumbs.insert(key.clone())
                     && let Some((w, h, px)) = self.ed.store.thumb(&r.id)
                 {
-                    renderer.put_image(&key, 0, w, h, &px);
+                    // The bead is round: its middle square, not squashed.
+                    let (side, px) = centre_square(w, h, &px);
+                    renderer.put_image(&key, 0, side, side, &px);
                 }
                 keep.insert(key);
             }
@@ -465,9 +478,6 @@ impl ApplicationHandler<Msg> for App {
 
     fn new_events(&mut self, el: &ActiveEventLoop, cause: StartCause) {
         if let StartCause::ResumeTimeReached { .. } = cause {
-            if let Some(job) = self.ed.due_save(false) {
-                self.saver.send(job);
-            }
             let showing = self
                 .ed
                 .note
@@ -482,6 +492,11 @@ impl ApplicationHandler<Msg> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // Every pass, not only on the timer: steady pointer motion keeps
+        // the timer from ever running out. Cheap when nothing is due.
+        if let Some(job) = self.ed.due_save(false) {
+            self.saver.send(job);
+        }
         let mut next = Instant::now() + TICK;
         if let Some(t) = self.wake_at {
             next = next.min(t);
@@ -832,11 +847,11 @@ mod tests {
             (NamedKey::Backspace, Key::Backspace),
             (NamedKey::Enter, Key::Enter),
             (NamedKey::Escape, Key::Escape),
-            (NamedKey::Space, Key::Space),
         ] {
             assert_eq!(key_of(&WKey::Named(n)), Some(k));
         }
         assert_eq!(key_of(&WKey::Named(NamedKey::F5)), None);
+        assert_eq!(key_of(&WKey::Named(NamedKey::Space)), None);
     }
 
     #[test]
@@ -871,19 +886,48 @@ mod tests {
             }),
             "{fx:?}"
         );
-        // The picker's answer: the last frame's PNG, written whole.
+        // The picker's answer: the frame's PNG, written whole.
         let out = d.path().join("out");
         std::fs::create_dir(&out).unwrap();
         let path = out.join("Beach.png");
-        deliver(&mut e, Msg::SaveTo(Some(path.clone())));
+        let f = e.render.latest.clone().unwrap();
+        deliver(&mut e, Msg::Saved(save_png(Ok(Some(path.clone())), &f)));
+        assert_eq!(e.note.as_ref().unwrap().0, "Saved");
         let (w, h, px) = decode_png(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!((w, h, px), (4, 2, frame(true).rgba));
         let names: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().collect();
         assert_eq!(names.len(), 1, "no temp file left");
         // Cancelled: nothing written, nothing said.
         e.note = None;
-        deliver(&mut e, Msg::SaveTo(None));
+        deliver(&mut e, Msg::Saved(save_png(Ok(None), &f)));
         assert!(e.note.is_none());
+    }
+
+    #[test]
+    fn save_png_failures_are_said() {
+        let (mut e, d) = ed();
+        let f = frame(true);
+        // No picker at all.
+        deliver(
+            &mut e,
+            Msg::Saved(save_png(Err("there's no file picker".into()), &f)),
+        );
+        assert_eq!(
+            e.note.as_ref().unwrap().0,
+            "Couldn't save the PNG: there's no file picker."
+        );
+        // A folder that isn't there.
+        e.note = None;
+        let path = d.path().join("gone").join("x.png");
+        deliver(&mut e, Msg::Saved(save_png(Ok(Some(path.clone())), &f)));
+        assert!(
+            e.note
+                .as_ref()
+                .unwrap()
+                .0
+                .starts_with("Couldn't save the PNG: ")
+        );
+        assert!(!path.exists());
     }
 
     #[test]

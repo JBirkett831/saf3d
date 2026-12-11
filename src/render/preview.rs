@@ -14,7 +14,7 @@ use crate::mesh::mesh_for;
 use crate::scene::{Material, ObjectKind, Pattern, Scene, Shape};
 use crate::trace::Frame;
 use crate::trace::sky::SkyShade;
-use crate::view::{View, render_frame_guide};
+use crate::view::{View, render_rect};
 
 /// Put in front of every shader source.
 const HEADER: &str = "#version 300 es\nprecision highp float;\n";
@@ -418,9 +418,8 @@ impl Preview {
         }
 
         let shade = SkyShade::new(&scene.sky);
-        let cam = view.to_camera();
-        let eye = cam.pos;
-        let (right, up, fwd) = cam.ray_basis(win.0 / win.1);
+        let eye = view.to_camera().pos;
+        let (right, up, fwd) = view.basis(win);
         let vp = view.view_proj(win);
 
         // Sky.
@@ -500,7 +499,7 @@ impl Preview {
         self.mesh.vec3(gl, "ambient", shade.ambient());
         self.lamps(gl, scene);
         // World units per logical px at unit depth.
-        let per_px = 2.0 * (view.fov.to_radians() / 2.0).tan() / win.1;
+        let per_px = 2.0 * view.half_tan(win) / win.1;
         // SAFETY: context current.
         unsafe {
             gl.clear_depth_f32(1.0);
@@ -871,7 +870,7 @@ impl Preview {
             }
         }
         let Some(t) = &self.frame else { return };
-        let (x, y, w, h) = render_frame_guide(win, f.w as f32 / f.h as f32);
+        let (x, y, w, h) = render_rect(win, (f.w, f.h));
         let mut v = Vec::new();
         rect(x - 1.0, y - 1.0, w + 2.0, h + 2.0, &mut v);
         self.marks(gl, &v, GREY, 1.0);

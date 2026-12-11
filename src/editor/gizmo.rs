@@ -254,6 +254,7 @@ mod tests {
             pitch: 25.0,
             dist: 10.0,
             fov: 50.0,
+            through: None,
         }
     }
 

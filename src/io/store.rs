@@ -246,6 +246,12 @@ impl Store {
     }
 
     /// A small preview of `id`: width, height, sRGB RGBA bytes.
+    /// `id` has a thumbnail kept already.
+    pub fn has_thumb(&self, id: &Id) -> bool {
+        self.complete(id)
+            .is_some_and(|d| d.join("thumb.png").is_file())
+    }
+
     pub fn thumb(&self, id: &Id) -> Option<(u32, u32, Vec<u8>)> {
         decode_png(&std::fs::read(self.complete(id)?.join("thumb.png")).ok()?)
     }

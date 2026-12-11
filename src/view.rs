@@ -28,6 +28,10 @@ pub struct View {
     pub dist: f32,
     /// Vertical field of view, degrees.
     pub fov: f32,
+    /// While looking through the camera: the render's aspect (w/h). The
+    /// camera's `fov` then spans the render guide's height, not the
+    /// window's, so the guide shows exactly what renders.
+    pub through: Option<f32>,
 }
 
 const MIN_DIST: f32 = 0.05;
@@ -42,6 +46,7 @@ impl View {
             pitch: c.pitch.clamp(-89.0, 89.0),
             dist,
             fov: c.fov,
+            through: None,
         }
     }
 
@@ -54,8 +59,21 @@ impl View {
         }
     }
 
-    fn cam(&self) -> Camera {
-        self.to_camera()
+    /// tan of half the vertical angle the window spans.
+    pub fn half_tan(&self, win: (f32, f32)) -> f32 {
+        let t = (self.fov.to_radians() / 2.0).tan();
+        match self.through {
+            Some(aspect) => t * win.1 / render_frame_guide(win, aspect).3.max(1.0),
+            None => t,
+        }
+    }
+
+    /// (right, up, forward) for rays across the window: a pixel at
+    /// (u, v) in -1..1 looks along `fwd + right·u + up·v`.
+    pub fn basis(&self, win: (f32, f32)) -> (Vec3, Vec3, Vec3) {
+        let (right, up, fwd) = self.to_camera().ray_basis(1.0);
+        let k = self.half_tan(win) / (self.fov.to_radians() / 2.0).tan();
+        (right * k * (win.0 / win.1), up * k, fwd)
     }
 
     fn pos(&self) -> Vec3 {
@@ -79,9 +97,8 @@ impl View {
 
     /// Drag the scene by `d_screen` pixels: what was under the pointer stays under it.
     pub fn pan(&mut self, d_screen: (f32, f32), win: (f32, f32)) {
-        let (right, up, _) = self.cam().ray_basis(win.0 / win.1);
-        let t = (self.fov.to_radians() / 2.0).tan();
-        let per_px = 2.0 * self.dist * t / win.1;
+        let (right, up, _) = self.basis(win);
+        let per_px = 2.0 * self.dist * self.half_tan(win) / win.1;
         self.target += (-right.normalize() * d_screen.0 + up.normalize() * d_screen.1) * per_px;
     }
 
@@ -104,12 +121,13 @@ impl View {
     pub fn view_proj(&self, win: (f32, f32)) -> Mat4 {
         let near = (self.dist * 0.01).max(0.01);
         let far = self.dist * 100.0 + 1000.0;
-        Mat4::perspective_rh_gl(self.fov.to_radians(), win.0 / win.1, near, far)
+        let fovy = 2.0 * self.half_tan(win).atan();
+        Mat4::perspective_rh_gl(fovy, win.0 / win.1, near, far)
             * Mat4::look_to_rh(self.pos(), self.cam_fwd(), Vec3::Y)
     }
 
     pub fn ray_at(&self, at: (f32, f32), win: (f32, f32)) -> Ray {
-        let (right, up, fwd) = self.cam().ray_basis(win.0 / win.1);
+        let (right, up, fwd) = self.basis(win);
         let u = 2.0 * at.0 / win.0 - 1.0;
         let v = 1.0 - 2.0 * at.1 / win.1;
         Ray {
@@ -120,7 +138,7 @@ impl View {
 
     /// Pixel position of a world point; `None` when it is behind the camera.
     pub fn to_screen(&self, p: Vec3, win: (f32, f32)) -> Option<(f32, f32)> {
-        let (right, up, fwd) = self.cam().ray_basis(win.0 / win.1);
+        let (right, up, fwd) = self.basis(win);
         let c = p - self.pos();
         let z = c.dot(fwd);
         if z <= 1e-6 {
@@ -135,7 +153,7 @@ impl View {
     /// (the circle inside it: the narrower way wins), looking at `centre`.
     pub fn frame(&mut self, centre: Vec3, radius: f32, win: (f32, f32)) {
         let aspect = (win.0 / win.1.max(1.0)).max(1e-3);
-        let t = (self.fov.to_radians() / 2.0).tan() * FRAME * MIDDLE * aspect.min(1.0);
+        let t = self.half_tan(win) * FRAME * MIDDLE * aspect.min(1.0);
         let half = t.atan();
         self.target = centre;
         self.dist = (radius.max(1e-3) / half.sin()).clamp(MIN_DIST, MAX_DIST);
@@ -164,6 +182,11 @@ pub fn render_frame_guide(win: (f32, f32), aspect: f32) -> (f32, f32, f32, f32) 
     ((win.0 - w) / 2.0, (win.1 - h) / 2.0, w, h)
 }
 
+/// Where a `size` (w, h) render shows in the window: the guide for its shape.
+pub fn render_rect(win: (f32, f32), size: (u32, u32)) -> (f32, f32, f32, f32) {
+    render_frame_guide(win, size.0.max(1) as f32 / size.1.max(1) as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +200,7 @@ mod tests {
             pitch: 20.0,
             dist: 9.0,
             fov: 50.0,
+            through: None,
         }
     }
 
@@ -208,6 +232,47 @@ mod tests {
             assert!(((1.0 - y) * 0.5 * WIN.1 - at.1).abs() < 1e-1);
         }
         assert!(v.to_screen(v.pos() - v.cam_fwd(), WIN).is_none());
+    }
+
+    #[test]
+    fn looking_through_the_guide_is_the_render() {
+        for win in [WIN, (800.0, 800.0), (500.0, 900.0)] {
+            for (rw, rh) in [(1920u32, 1080u32), (1080, 1080), (600, 900)] {
+                let aspect = rw as f32 / rh as f32;
+                let cam = Camera {
+                    pos: Vec3::new(4.0, 2.0, 9.0),
+                    yaw: -35.0,
+                    pitch: 12.0,
+                    fov: 45.0,
+                };
+                let mut v = View::from_camera(&cam);
+                v.through = Some(aspect);
+                assert_eq!(v.to_camera().fov, cam.fov, "the real fov is kept");
+                let (x, y, w, h) = render_rect(win, (rw, rh));
+                // The render camera's corner rays, as the tracer makes them.
+                let (right, up, fwd) = cam.ray_basis(aspect);
+                for (u, vv, corner) in [
+                    (-1.0, 1.0, (x, y)),
+                    (1.0, 1.0, (x + w, y)),
+                    (-1.0, -1.0, (x, y + h)),
+                    (1.0, -1.0, (x + w, y + h)),
+                ] {
+                    let p = cam.pos + (fwd + right * u + up * vv) * 5.0;
+                    let s = v.to_screen(p, win).unwrap();
+                    assert!(
+                        (s.0 - corner.0).abs() < 1.0 && (s.1 - corner.1).abs() < 1.0,
+                        "{win:?} {rw}x{rh}: {s:?} vs {corner:?}"
+                    );
+                    // Drawing and picking agree with it.
+                    let c = v.view_proj(win) * p.extend(1.0);
+                    let (gx, gy) = (c.x / c.w, c.y / c.w);
+                    assert!(((gx + 1.0) * 0.5 * win.0 - corner.0).abs() < 1.0);
+                    assert!(((1.0 - gy) * 0.5 * win.1 - corner.1).abs() < 1.0);
+                    let r = v.ray_at(corner, win);
+                    assert!(r.d.angle_between((p - cam.pos).normalize()) < 1e-3);
+                }
+            }
+        }
     }
 
     #[test]
@@ -253,8 +318,8 @@ mod tests {
             // Points all around the sphere land inside the open middle's oval,
             // and the sphere nearly fills it the narrower way.
             let (right, up) = (
-                v.cam().ray_basis(1.0).0.normalize(),
-                v.cam().ray_basis(1.0).1.normalize(),
+                v.to_camera().ray_basis(1.0).0.normalize(),
+                v.to_camera().ray_basis(1.0).1.normalize(),
             );
             let mut widest = 0.0f32;
             for i in 0..64 {

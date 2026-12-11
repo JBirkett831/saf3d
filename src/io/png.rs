@@ -60,6 +60,19 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     r
 }
 
+/// The middle square of a `w` x `h` RGBA picture (for round beads, which
+/// would squash a wide one): (side, RGBA bytes).
+pub fn centre_square(w: u32, h: u32, rgba: &[u8]) -> (u32, Vec<u8>) {
+    let side = w.min(h);
+    let (x0, y0) = ((w - side) / 2, (h - side) / 2);
+    let mut out = Vec::with_capacity((side * side * 4) as usize);
+    for y in y0..y0 + side {
+        let i = ((y * w + x0) * 4) as usize;
+        out.extend_from_slice(&rgba[i..i + (side * 4) as usize]);
+    }
+    (side, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +85,20 @@ mod tests {
         let (w, h, back) = decode_png(&bytes).unwrap();
         assert_eq!((w, h), (5, 3));
         assert_eq!(back, px);
+    }
+
+    #[test]
+    fn centre_square_keeps_the_middle() {
+        // 4 x 2, each pixel its x in red.
+        let px: Vec<u8> = (0..2)
+            .flat_map(|_| (0..4u8).flat_map(|x| [x, 0, 0, 255]))
+            .collect();
+        let (side, sq) = centre_square(4, 2, &px);
+        assert_eq!(side, 2);
+        assert_eq!(sq.chunks(4).map(|p| p[0]).collect::<Vec<_>>(), [1, 2, 1, 2]);
+        // Tall: the middle rows.
+        let px: Vec<u8> = (0..4u8).flat_map(|y| [y, 0, 0, 255]).collect();
+        let (side, sq) = centre_square(1, 4, &px);
+        assert_eq!((side, sq[0]), (1, 1));
     }
 }
