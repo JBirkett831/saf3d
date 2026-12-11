@@ -1840,3 +1840,25 @@ fn sideways_scroll_leaves_the_font_list() {
     );
     assert_eq!(e.font_search.as_ref().unwrap().first, first);
 }
+
+#[test]
+fn live_terrain_none_without_stroke() {
+    let (mut e, _d) = open();
+    assert!(e.live_terrain().is_none());
+    // A terrain in the scene, even selected, isn't live until stroked.
+    let s = e.scene.as_mut().unwrap();
+    let id = s.add(
+        ObjectKind::Terrain(crate::scene::TerrainSpec::new("none.png".into(), 128)),
+        crate::scene::Transform::default(),
+        crate::scene::Material::default(),
+    );
+    e.selected = Some(id);
+    assert!(e.live_terrain().is_none());
+    // A stroke under way gives its object and grid.
+    e.stroke = Some(TerrainStroke {
+        id,
+        heights: crate::terrain::Heights::flat(4, 0.5),
+    });
+    let (lid, h) = e.live_terrain().unwrap();
+    assert_eq!((lid, h.res), (id, 4));
+}

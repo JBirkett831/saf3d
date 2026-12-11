@@ -20,16 +20,54 @@ uniform vec3 centre;
 // A picture's change in uv per object-space x and y (zero for the rest), so
 // its outline keeps the picture in place as it grows.
 uniform vec2 uv_per_unit;
+// 1: a terrain. `pos` is then its fixed slab over x, z in [-1, 1]: y is 1
+// where the height from `heights` applies and 0 on the base, and a zero
+// `nrm` marks the top, whose normal comes from the heights too.
+uniform highp int terrain;
+uniform sampler2D heights;  // R32F, one texel per grid point
 
 out vec3 v_world;
 out vec3 v_normal;
 out vec2 v_uv;
 // How far the outline reaches, in uv (zero when not an outline).
 out vec2 v_reach;
+// 1 on a terrain's top (0 on its skirt and bottom, and everything else).
+out float v_top;
+// A terrain's object-space height.
+out float v_height;
+
+float height_at(ivec2 c) {
+    return texelFetch(heights, c, 0).r;
+}
 
 void main() {
-    vec4 w = model * vec4(pos, 1.0);
-    vec3 n = normal_mat * nrm;
+    vec3 p = pos;
+    vec3 on = nrm;
+    v_top = 0.0;
+    v_height = 0.0;
+    if (terrain == 1) {
+        int last = textureSize(heights, 0).x - 1;
+        ivec2 c = clamp(ivec2(floor((pos.xz + 1.0) * 0.5 * float(last) + 0.5)),
+                        ivec2(0), ivec2(last));
+        p.y = pos.y * max(height_at(c), 0.0);
+        v_height = p.y;
+        if (nrm == vec3(0.0)) {
+            // Heights::normal's central differences (one-sided at the
+            // edge), in object space; normal_mat then gives the world
+            // normal at the object's size (R36).
+            ivec2 a = max(c - 1, ivec2(0));
+            ivec2 b = min(c + 1, ivec2(last));
+            float cell = 2.0 / float(last);
+            float dhx = (height_at(ivec2(b.x, c.y)) - height_at(ivec2(a.x, c.y)))
+                / (float(b.x - a.x) * cell);
+            float dhz = (height_at(ivec2(c.x, b.y)) - height_at(ivec2(c.x, a.y)))
+                / (float(b.y - a.y) * cell);
+            on = vec3(-dhx, 1.0, -dhz);
+            v_top = 1.0;
+        }
+    }
+    vec4 w = model * vec4(p, 1.0);
+    vec3 n = normal_mat * on;
     v_normal = n;
     v_uv = uv;
     v_reach = vec2(0.0);

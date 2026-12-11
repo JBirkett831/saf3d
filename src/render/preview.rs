@@ -10,9 +10,11 @@ use glam::{Mat3, Mat4, Vec2, Vec3};
 use glow::HasContext;
 
 use crate::editor::gizmo::Handle;
+use crate::geom::terrain_mesh::terrain_mesh;
 use crate::geom::{Geom, Picture, geom_key, geom_of};
 use crate::mesh::{Mesh, mesh_for};
-use crate::scene::{Material, ObjectKind, Pattern, Scene, Shape};
+use crate::scene::{Material, ObjectKind, Pattern, Scene, Shape, TerrainLook};
+use crate::terrain::{self, Heights};
 use crate::trace::Frame;
 use crate::trace::sky::SkyShade;
 use crate::view::{View, render_rect};
@@ -26,7 +28,7 @@ const SKY_FRAG: &str = include_str!("shaders/sky.frag");
 const LINE_FRAG: &str = include_str!("shaders/line.frag");
 
 /// Uniforms every program has (from preview.vert).
-const VERT_UNIFORMS: [&str; 8] = [
+const VERT_UNIFORMS: [&str; 10] = [
     "mvp",
     "model",
     "normal_mat",
@@ -35,6 +37,8 @@ const VERT_UNIFORMS: [&str; 8] = [
     "flat_outline",
     "centre",
     "uv_per_unit",
+    "terrain",
+    "heights",
 ];
 /// From sky.frag's shared part.
 const SKY_SHARED: [&str; 6] = [
@@ -46,7 +50,7 @@ const SKY_SHARED: [&str; 6] = [
     "haze_colour",
 ];
 const SKY_ONLY: [&str; 4] = ["viewport", "cam_right", "cam_up", "cam_fwd"];
-const MESH_ONLY: [&str; 16] = [
+const MESH_ONLY: [&str; 23] = [
     "kind",
     "albedo",
     "gloss",
@@ -63,6 +67,13 @@ const MESH_ONLY: [&str; 16] = [
     "grid_far",
     "textured",
     "tex",
+    "flats",
+    "cliffs",
+    "peaks",
+    "band_gloss",
+    "band_shine",
+    "cliff_slope",
+    "snow_line",
 ];
 const LINE_ONLY: [&str; 4] = ["colour", "textured", "rect", "tex"];
 
@@ -121,7 +132,8 @@ fn sources() -> [(&'static str, String, String, Vec<&'static str>); 3] {
 
 /// Which uploaded mesh an object draws with: one per shape variant, the
 /// torus one per thickness (to 0.001), one flat square for Square, Ground
-/// and Water, and texts, logos and pictures by their geometry's key.
+/// and Water, texts, logos and pictures by their geometry's key, and
+/// terrains one fixed grid per resolution (their heights are a texture).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MeshKey {
     Sphere,
@@ -133,13 +145,15 @@ enum MeshKey {
     Disc,
     Square,
     Geom(u64),
+    TerrainGrid(u32),
 }
 
-/// `None` for lights (and a kind that can't be keyed).
+/// `None` for lights, terrains (drawn by `grid_key`) and a kind that
+/// can't be keyed.
 fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
     let s = match kind {
         ObjectKind::Shape(s) => s,
-        ObjectKind::Light(_) => return None,
+        ObjectKind::Light(_) | ObjectKind::Terrain(_) => return None,
         k => return geom_key(k).map(MeshKey::Geom),
     };
     Some(match s {
@@ -152,6 +166,27 @@ fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
         Shape::Disc => MeshKey::Disc,
         Shape::Square | Shape::Ground | Shape::Water => MeshKey::Square,
     })
+}
+
+/// The grid mesh a terrain with heights `h` draws with.
+fn grid_key(h: &Heights) -> MeshKey {
+    MeshKey::TerrainGrid(h.res.max(2))
+}
+
+/// A terrain's fixed slab for any heights of side `res`: the slab of a
+/// grid at height 1, so y is 1 where the height applies (top and skirt
+/// top) and 0 on the base. The top's normals are zero: the vertex shader
+/// takes its height and normal from the heights texture.
+fn grid_mesh(res: u32) -> Mesh {
+    let res = res.max(2);
+    let mut m = terrain_mesh(&Heights::flat(res, 1.0));
+    m.normal[..res as usize * res as usize].fill(Vec3::ZERO);
+    m
+}
+
+/// Whether `h` has its res × res heights, at least 2 a side.
+fn heights_fit(h: &Heights) -> bool {
+    h.res >= 2 && h.h.len() == h.res as usize * h.res as usize
 }
 
 /// A picture's quad: `half` its half-size, facing +z, with the tracer's
@@ -346,6 +381,15 @@ struct GpuMesh {
     seen: u64,
 }
 
+/// A terrain's heights on the GPU: R32F, `res` a side, sampled texel for
+/// texel.
+struct HeightTex {
+    tex: glow::Texture,
+    res: u32,
+    /// The last frame that drew it.
+    seen: u64,
+}
+
 /// The render frame on the GPU, with its frame count and size.
 struct FrameTex {
     key: u64,
@@ -359,8 +403,14 @@ pub struct Preview {
     mesh: Prog,
     line: Prog,
     meshes: HashMap<MeshKey, GpuMesh>,
+    /// Kept terrain heights, by the terrain's geometry key.
+    heights: HashMap<u64, HeightTex>,
+    /// The heights of a stroke under way, uploaded every frame.
+    live: Option<HeightTex>,
     /// 3D frames drawn, to free meshes that go unused.
     frames: u64,
+    /// Meshes, and (by `MeshKey::Geom` of the terrain's geometry key)
+    /// terrain heights, that couldn't be made.
     failed: Failed,
     /// Screen-space marks, rebuilt each draw: positions only.
     flat_vao: glow::VertexArray,
@@ -394,11 +444,20 @@ struct Item<'a> {
     key: MeshKey,
     model: Mat4,
     m: &'a Material,
+    /// A terrain's heights texture and look (which replaces `m`).
+    terrain: Option<(glow::Texture, &'a TerrainLook)>,
     plane: bool,
     flat: bool,
     selected: bool,
     /// Distance from the eye, for sorting see-through ones.
     dist: f32,
+}
+
+impl Item<'_> {
+    /// Drawn blended, after the solid ones. Terrains are always solid.
+    fn glassy(&self) -> bool {
+        self.terrain.is_none() && see_through(self.m)
+    }
 }
 
 impl Preview {
@@ -425,6 +484,12 @@ impl Preview {
             p.mat3(gl, "normal_mat", &Mat3::IDENTITY);
             p.f32(gl, "outline", 0.0);
         }
+        // Terrain heights sit on texture unit 1, pictures and the render
+        // on 0.
+        for p in [&sky, &mesh, &line] {
+            p.use_it(gl);
+            p.i32(gl, "heights", 1);
+        }
         // (Uniforms go to the program in use.)
         line.i32(gl, "tex", 0);
         mesh.use_it(gl);
@@ -436,6 +501,8 @@ impl Preview {
             mesh,
             line,
             meshes: HashMap::new(),
+            heights: HashMap::new(),
+            live: None,
             frames: 0,
             failed: Failed::default(),
             flat_vao,
@@ -448,7 +515,8 @@ impl Preview {
     /// `gizmo` comes from `gizmo::handles`; `hovered` is drawn thicker.
     /// `guide` is the render frame guide while looking through the camera.
     /// With `render` (its `RenderState::frames` count and the frame), the
-    /// finished (or in-progress) render shows instead.
+    /// finished (or in-progress) render shows instead. `live` is the
+    /// terrain being stroked and its heights so far (`Editor::live_terrain`).
     /// Leaves depth testing and culling off for the UI pass.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
@@ -463,6 +531,7 @@ impl Preview {
         hovered: Option<Handle>,
         guide: Option<(f32, f32, f32, f32)>,
         render: Option<(u64, &Frame)>,
+        live: Option<(u64, &Heights)>,
     ) {
         let win = (win.0.max(1.0), win.1.max(1.0));
         // SAFETY: context current.
@@ -521,14 +590,27 @@ impl Preview {
             } else {
                 o.at.matrix()
             };
-            // Lights, and logos and pictures whose asset is missing, have none.
-            let Some(key) = self.ensure(gl, &o.kind) else {
-                continue;
+            // Lights, and logos, pictures and terrains whose asset is
+            // missing, have none.
+            let (key, terrain) = match &o.kind {
+                ObjectKind::Terrain(t) => {
+                    let Some((key, tex)) = self.ensure_terrain(gl, o.id, &o.kind, live) else {
+                        continue;
+                    };
+                    (key, Some((tex, &t.look)))
+                }
+                kind => {
+                    let Some(key) = self.ensure(gl, kind) else {
+                        continue;
+                    };
+                    (key, None)
+                }
             };
             items.push(Item {
                 key,
                 model,
                 m: &o.material,
+                terrain,
                 plane,
                 flat: matches!(
                     o.kind,
@@ -560,10 +642,21 @@ impl Preview {
             }
             keep
         });
+        self.heights.retain(|_, t| {
+            let keep = now - t.seen < KEEP_FRAMES;
+            if !keep {
+                // SAFETY: the texture belongs to this context.
+                unsafe { gl.delete_texture(t.tex) };
+            }
+            keep
+        });
+        if let Some(t) = self.live.take_if(|t| now - t.seen >= KEEP_FRAMES) {
+            // SAFETY: the texture belongs to this context.
+            unsafe { gl.delete_texture(t.tex) };
+        }
         self.failed.sweep(now);
 
-        let (mut glassy, solid): (Vec<_>, Vec<_>) =
-            items.into_iter().partition(|i| see_through(i.m));
+        let (mut glassy, solid): (Vec<_>, Vec<_>) = items.into_iter().partition(Item::glassy);
         glassy.sort_by(|a, b| b.dist.total_cmp(&a.dist));
 
         self.mesh.use_it(gl);
@@ -603,6 +696,7 @@ impl Preview {
             let model = Mat4::from_translation(Vec3::new(eye.x, 0.0, eye.z))
                 * Mat4::from_scale(Vec3::new(grid_far, 1.0, grid_far));
             self.mesh.i32(gl, "kind", 2);
+            self.mesh.i32(gl, "terrain", 0);
             self.mesh.f32(gl, "grid_far", grid_far);
             self.mesh.mat4(gl, "model", &model);
             self.mesh.mat3(gl, "normal_mat", &Mat3::IDENTITY);
@@ -714,6 +808,25 @@ impl Preview {
     /// or unreadable asset or a failed upload (tried again after a while).
     fn ensure(&mut self, gl: &glow::Context, kind: &ObjectKind) -> Option<MeshKey> {
         let key = mesh_key(kind)?;
+        self.ensure_with(key, || {
+            Some(match geom_of(kind)? {
+                Geom::Prim(s) => upload(gl, &mesh_for(&s), None),
+                Geom::Mesh(g) => upload(gl, &g.mesh, None),
+                Geom::Picture(g) => upload(gl, &picture_quad(g.half), Some(&g.pic)).map(|mut m| {
+                    m.uv_per_unit = [0.5 / g.half.x, -0.5 / g.half.y];
+                    m
+                }),
+            })
+        })
+    }
+
+    /// `key`'s mesh, made by `make` (`None`: nothing to make) if it isn't
+    /// uploaded yet and hasn't failed lately, and marked used this frame.
+    fn ensure_with(
+        &mut self,
+        key: MeshKey,
+        make: impl FnOnce() -> Option<anyhow::Result<GpuMesh>>,
+    ) -> Option<MeshKey> {
         let now = self.frames;
         if let Some(m) = self.meshes.get_mut(&key) {
             m.seen = now;
@@ -722,17 +835,9 @@ impl Preview {
         if self.failed.waiting(key, now) {
             return None;
         }
-        let Some(geom) = geom_of(kind) else {
+        let Some(up) = make() else {
             self.failed.add(key, now);
             return None;
-        };
-        let up = match geom {
-            Geom::Prim(s) => upload(gl, &mesh_for(&s), None),
-            Geom::Mesh(g) => upload(gl, &g.mesh, None),
-            Geom::Picture(g) => upload(gl, &picture_quad(g.half), Some(&g.pic)).map(|mut m| {
-                m.uv_per_unit = [0.5 / g.half.x, -0.5 / g.half.y];
-                m
-            }),
         };
         match up {
             Ok(mut m) => {
@@ -744,6 +849,91 @@ impl Preview {
                 eprintln!("saf3d: preview mesh: {err:#}");
                 self.failed.add(key, now);
                 None
+            }
+        }
+    }
+
+    /// A terrain's grid mesh and heights texture, marked used this frame:
+    /// the stroke's heights (uploaded afresh) when `live` is this object's,
+    /// else its kept heights (uploaded once). `None` when the heights are
+    /// missing or unreadable, or an upload failed.
+    fn ensure_terrain(
+        &mut self,
+        gl: &glow::Context,
+        id: u64,
+        kind: &ObjectKind,
+        live: Option<(u64, &Heights)>,
+    ) -> Option<(MeshKey, glow::Texture)> {
+        let now = self.frames;
+        let (tex, grid) = match live {
+            Some((lid, h)) if lid == id => {
+                // The last stroke's texture when it's the same size.
+                let reuse = match self.live.take() {
+                    Some(t) if t.res == h.res => Some(t.tex),
+                    Some(t) => {
+                        // SAFETY: the texture belongs to this context.
+                        unsafe { gl.delete_texture(t.tex) };
+                        None
+                    }
+                    None => None,
+                };
+                let t = put_heights(gl, reuse, h)?;
+                self.live = Some(HeightTex {
+                    tex: t,
+                    res: h.res,
+                    seen: now,
+                });
+                (t, grid_key(h))
+            }
+            _ => {
+                let ObjectKind::Terrain(spec) = kind else {
+                    return None;
+                };
+                let key = geom_key(kind)?;
+                let memo = MeshKey::Geom(key);
+                if let Some(t) = self.heights.get_mut(&key) {
+                    t.seen = now;
+                    (t.tex, MeshKey::TerrainGrid(t.res))
+                } else if self.failed.waiting(memo, now) {
+                    return None;
+                } else {
+                    let up = terrain::load(&spec.heights)
+                        .and_then(|h| Some((put_heights(gl, None, &h)?, h)));
+                    let Some((t, h)) = up else {
+                        self.failed.add(memo, now);
+                        return None;
+                    };
+                    self.heights.insert(
+                        key,
+                        HeightTex {
+                            tex: t,
+                            res: h.res,
+                            seen: now,
+                        },
+                    );
+                    (t, grid_key(&h))
+                }
+            }
+        };
+        let MeshKey::TerrainGrid(res) = grid else {
+            return None;
+        };
+        let grid = self.ensure_with(grid, || Some(upload(gl, &grid_mesh(res), None)))?;
+        Some((grid, tex))
+    }
+
+    /// A terrain's heights texture (unit 1) for the next body or outline,
+    /// or none.
+    fn terrain(&self, gl: &glow::Context, it: &Item) {
+        let p = &self.mesh;
+        p.i32(gl, "terrain", i32::from(it.terrain.is_some()));
+        if let Some((tex, _)) = it.terrain {
+            // SAFETY: context current; the texture belongs to it. Unit 0 is
+            // left active for everything else.
+            unsafe {
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.active_texture(glow::TEXTURE0);
             }
         }
     }
@@ -828,14 +1018,31 @@ impl Preview {
             "normal_mat",
             &Mat3::from_mat4(it.model).inverse().transpose(),
         );
-        p.vec3(gl, "albedo", albedo(m));
-        p.f32(gl, "gloss", m.gloss.clamp(0.0, 1.0));
-        p.f32(gl, "shine", m.shine);
-        p.f32(gl, "mirror", m.mirror.clamp(0.0, 1.0));
-        p.f32(gl, "clear", m.clear.clamp(0.0, 1.0));
-        p.f32(gl, "metal", if m.metal { 1.0 } else { 0.0 });
+        if let Some((_, look)) = it.terrain {
+            // The bands' colour, gloss and shine; a terrain is drawn
+            // opaque and without mirror (the stand-in for the tracer).
+            let bands = [&look.flats, &look.cliffs, &look.peaks];
+            p.vec3(gl, "flats", albedo(bands[0]));
+            p.vec3(gl, "cliffs", albedo(bands[1]));
+            p.vec3(gl, "peaks", albedo(bands[2]));
+            p.vec3(gl, "band_gloss", bands.map(|b| b.gloss.clamp(0.0, 1.0)));
+            p.vec3(gl, "band_shine", bands.map(|b| b.shine));
+            p.f32(gl, "cliff_slope", look.cliff_slope);
+            p.f32(gl, "snow_line", look.snow_line);
+            p.f32(gl, "mirror", 0.0);
+            p.f32(gl, "clear", 0.0);
+            p.f32(gl, "metal", 0.0);
+        } else {
+            p.vec3(gl, "albedo", albedo(m));
+            p.f32(gl, "gloss", m.gloss.clamp(0.0, 1.0));
+            p.f32(gl, "shine", m.shine);
+            p.f32(gl, "mirror", m.mirror.clamp(0.0, 1.0));
+            p.f32(gl, "clear", m.clear.clamp(0.0, 1.0));
+            p.f32(gl, "metal", if m.metal { 1.0 } else { 0.0 });
+        }
         p.f32(gl, "fade_r", if it.plane { reach } else { 0.0 });
         self.texture(gl, gm);
+        self.terrain(gl, it);
         Self::front_face(gl, &it.model);
         // SAFETY: context current.
         unsafe {
@@ -871,6 +1078,7 @@ impl Preview {
             &Mat3::from_mat4(it.model).inverse().transpose(),
         );
         self.texture(gl, gm);
+        self.terrain(gl, it);
         Self::front_face(gl, &it.model);
         // SAFETY: context current.
         unsafe {
@@ -886,7 +1094,7 @@ impl Preview {
         p.f32(gl, "outline", 0.0);
         // SAFETY: context current. See-through shapes draw blended.
         unsafe {
-            if see_through(it.m) {
+            if it.glassy() {
                 gl.enable(glow::BLEND);
             }
         }
@@ -1081,6 +1289,85 @@ fn upload(gl: &glow::Context, m: &Mesh, pic: Option<&Picture>) -> anyhow::Result
     }
 }
 
+/// Uploads `h` (which must `heights_fit`) as R32F: into `tex` when given
+/// (already `h.res` a side), else into a new texture. The texture, or
+/// `None` when `h` doesn't fit or no texture could be made.
+fn put_heights(
+    gl: &glow::Context,
+    tex: Option<glow::Texture>,
+    h: &Heights,
+) -> Option<glow::Texture> {
+    if !heights_fit(h) {
+        if let Some(t) = tex {
+            // SAFETY: the texture belongs to this context.
+            unsafe { gl.delete_texture(t) };
+        }
+        eprintln!("saf3d: preview: terrain heights don't match their size");
+        return None;
+    }
+    // SAFETY: an f32 slice viewed as its bytes (u8 has no alignment or
+    // validity needs); the view lives no longer than `h`.
+    let bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(h.h.as_ptr().cast::<u8>(), std::mem::size_of_val(&h.h[..]))
+    };
+    let res = h.res as i32;
+    // SAFETY: context current; the texture belongs to it, and `bytes` is
+    // res × res floats (`heights_fit`). Rows are whole floats, so any
+    // unpack alignment fits.
+    unsafe {
+        let (tex, fresh) = match tex {
+            Some(t) => (t, false),
+            None => match gl.create_texture() {
+                Ok(t) => (t, true),
+                Err(e) => {
+                    eprintln!("saf3d: preview: terrain texture: {e}");
+                    return None;
+                }
+            },
+        };
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        let px = glow::PixelUnpackData::Slice(Some(bytes));
+        if fresh {
+            // Float textures aren't filterable in GLES 3; the shader reads
+            // texel for texel anyway.
+            for (k, v) in [
+                (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+                (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            ] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+            }
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::R32F as i32,
+                res,
+                res,
+                0,
+                glow::RED,
+                glow::FLOAT,
+                px,
+            );
+        } else {
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                res,
+                res,
+                glow::RED,
+                glow::FLOAT,
+                px,
+            );
+        }
+        gl.active_texture(glow::TEXTURE0);
+        Some(tex)
+    }
+}
+
 /// Whether `p`'s pixels are its width × height, and it has some.
 fn picture_fits(p: &Picture) -> bool {
     p.w > 0 && p.h > 0 && p.rgba.len() == p.w as usize * p.h as usize * 4
@@ -1140,6 +1427,7 @@ mod tests {
     use super::*;
     use crate::geom::{Picture, PictureGeom};
     use crate::scene::{PointLight, TextSpec};
+    use crate::terrain::Heights;
 
     #[test]
     fn preview_shaders_compile_source_has_main() {
@@ -1158,6 +1446,30 @@ mod tests {
                     })
                 });
                 assert!(declared, "{name}: uniform {u} not declared");
+            }
+        }
+        // A uniform in both stages is declared alike (GLSL ES defaults int
+        // to highp in vertex shaders and mediump in fragment ones, and a
+        // mismatch fails to link).
+        let decl = |src: &str| -> Vec<(String, String)> {
+            src.lines()
+                .filter(|l| l.starts_with("uniform "))
+                .map(|l| {
+                    let l = l.split("//").next().unwrap().trim().trim_end_matches(';');
+                    let name = l.rsplit(' ').next().unwrap();
+                    (name.split('[').next().unwrap().to_string(), l.to_string())
+                })
+                .collect()
+        };
+        for frag in [PREVIEW_FRAG, SKY_FRAG, LINE_FRAG] {
+            for (name, v) in decl(PREVIEW_VERT) {
+                for (_, f) in decl(frag).into_iter().filter(|(n, _)| *n == name) {
+                    assert_eq!(v, f, "uniform {name} declared differently");
+                    assert!(
+                        !v.starts_with("uniform int") && !v.starts_with("uniform ivec"),
+                        "uniform {name}: an int in both stages needs a precision"
+                    );
+                }
             }
         }
         // The sky's own main is only built into the sky pass.
@@ -1195,6 +1507,74 @@ mod tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn terrain_grid_keyed_by_res() {
+        // One grid per resolution, whatever the heights.
+        let (a, b, c) = (
+            Heights::flat(64, 0.2),
+            Heights::flat(64, 0.7),
+            Heights::flat(128, 0.2),
+        );
+        assert_eq!(grid_key(&a), MeshKey::TerrainGrid(64));
+        assert_eq!(grid_key(&a), grid_key(&b));
+        assert_ne!(grid_key(&a), grid_key(&c));
+        // Terrains are off the generic geometry path.
+        let t = ObjectKind::Terrain(crate::scene::TerrainSpec::new("x.png".into(), 64));
+        assert_eq!(mesh_key(&t), None);
+        // The grid is the slab's shape: the top (zero normals) rises to
+        // the height, the skirt's top too, and the rest stays on the base.
+        let res = 8;
+        let g = grid_mesh(res);
+        let top = (res * res) as usize;
+        let slab = crate::geom::terrain_mesh::terrain_mesh(&Heights::flat(res, 1.0));
+        assert_eq!((g.pos.len(), g.tri.len()), (slab.pos.len(), slab.tri.len()));
+        assert!(g.normal[..top].iter().all(|n| *n == Vec3::ZERO));
+        assert!(g.pos[..top].iter().all(|p| p.y == 1.0));
+        assert!(
+            g.normal[top..]
+                .iter()
+                .all(|n| (n.length() - 1.0).abs() < 1e-6)
+        );
+        assert!(g.pos.iter().all(|p| p.y == 0.0 || p.y == 1.0));
+        assert!(g.pos.iter().any(|p| p.y == 0.0));
+        let n = g.pos.len() as u32;
+        assert!(g.tri.iter().flatten().all(|&i| i < n));
+    }
+
+    #[test]
+    fn terrain_band_uniforms_in_shader() {
+        let band = [
+            "flats",
+            "cliffs",
+            "peaks",
+            "band_gloss",
+            "band_shine",
+            "cliff_slope",
+            "snow_line",
+        ];
+        for u in band {
+            assert!(MESH_ONLY.contains(&u), "{u} not looked up");
+            assert!(
+                PREVIEW_FRAG
+                    .lines()
+                    .any(|l| l.starts_with("uniform ") && l.contains(&format!(" {u};"))),
+                "{u} not declared"
+            );
+        }
+        for u in ["terrain", "heights"] {
+            assert!(VERT_UNIFORMS.contains(&u), "{u} not looked up");
+        }
+        // The tracer's band_weights, mix order flats, cliffs, peaks.
+        for part in [
+            "smoothstep(cliff_slope - 5.0, cliff_slope + 5.0, slope)",
+            "smoothstep(snow_line - 0.05, snow_line + 0.05, v_height) * (1.0 - wc)",
+            "mix(mix(flats, cliffs, wc), peaks, wp)",
+        ] {
+            assert!(PREVIEW_FRAG.contains(part), "frag lacks {part}");
+        }
+        assert!(PREVIEW_VERT.contains("texelFetch(heights"));
     }
 
     #[test]

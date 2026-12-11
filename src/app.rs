@@ -23,7 +23,7 @@ use winit::{
 use crate::{
     editor::{
         AddItem, Button, Control, Editor, Effect, Input, Key, Mods, ObjectAction, OpenFor,
-        SceneAction, Target, Tool,
+        SceneAction, Target, TerrainStroke, Tool,
         render_job::RenderThread,
         text_edit::{CANT_OPEN, CANT_OPEN_SVG, FILE_MAX, keep_picture},
     },
@@ -36,7 +36,10 @@ use crate::{
         store::{Id, Store},
     },
     render::{Renderer, gpu::Gpu, preview::Preview},
-    scene::{ObjectKind, PictureSpec, Quality, Scene, Shape, Transform, presets::builtin_presets},
+    scene::{
+        ObjectKind, PictureSpec, Quality, Scene, Shape, Style, TerrainSpec, Transform,
+        presets::builtin_presets,
+    },
     trace::Frame,
     ui::{balls::Balls, build::build, scene::hit, wheel},
     view::{View, render_rect},
@@ -523,6 +526,7 @@ impl App {
                 ed.hot_handle(),
                 guide,
                 render,
+                ed.live_terrain(),
             );
             // Gallery pictures go from the renderer while a scene is open.
             self.thumbs.clear();
@@ -815,6 +819,12 @@ enum Step {
     Delete,
     /// `export:PATH`: export the scene there, as if picked.
     Export(PathBuf),
+    /// `terrain:RES`: a new Mountains terrain of this resolution, 20 × 4 ×
+    /// 20 at the origin, selected.
+    Terrain(u32),
+    /// `stroke`: the selected terrain's heights as a stroke under way, so
+    /// the preview uploads them every frame.
+    Stroke,
 }
 
 /// A `;`-separated demo script.
@@ -863,6 +873,8 @@ fn parse_demo(script: &str) -> Result<Vec<Step>, String> {
             "wait" => Step::Wait(num()?),
             "gallery" => Step::Gallery,
             "delete" => Step::Delete,
+            "terrain" => Step::Terrain(num()? as u32),
+            "stroke" => Step::Stroke,
             "text" => Step::Text(arg.to_string()),
             "font" => Step::Font(arg.to_string()),
             "logo" | "picture" | "export" if arg.is_empty() => {
@@ -1015,6 +1027,31 @@ fn apply(ed: &mut Editor, step: &Step) -> Result<Vec<Effect>, String> {
             },
             None,
         ),
+        Step::Terrain(res) => {
+            let h = crate::terrain::generate::generate(Style::Mountains, *res, 0.5, 1);
+            let asset = crate::terrain::keep(&h).map_err(|e| format!("terrain: {e}"))?;
+            let s = ed.scene.as_mut().ok_or("terrain: no scene")?;
+            let at = Transform {
+                size: Vec3::new(20.0, 4.0, 20.0),
+                ..Transform::default()
+            };
+            let kind = ObjectKind::Terrain(TerrainSpec::new(asset, h.res));
+            ed.selected = Some(s.add(kind, at, Default::default()));
+            Vec::new()
+        }
+        Step::Stroke => {
+            let id = ed.selected.ok_or("stroke: nothing selected")?;
+            let kind = ed.scene.as_ref().and_then(|s| s.get(id)).map(|o| &o.kind);
+            let Some(ObjectKind::Terrain(t)) = kind else {
+                return Err("stroke: not a terrain".into());
+            };
+            let h = crate::terrain::load(&t.heights).ok_or("stroke: heights missing")?;
+            ed.stroke = Some(TerrainStroke {
+                id,
+                heights: (*h).clone(),
+            });
+            Vec::new()
+        }
         Step::WaitRender | Step::Orbit(_) | Step::Wait(_) => Vec::new(),
     })
 }
@@ -1256,6 +1293,11 @@ mod tests {
         assert!(parse_demo("preset:Bryce").is_err());
         assert!(parse_demo("add:teapot").is_err());
         assert!(parse_demo("many:x").is_err());
+        assert_eq!(
+            parse_demo("terrain:512;stroke").unwrap(),
+            vec![Step::Terrain(512), Step::Stroke]
+        );
+        assert!(parse_demo("terrain:big").is_err());
     }
 
     #[test]
@@ -1309,6 +1351,20 @@ mod tests {
         e.undo();
         e.undo();
         assert_eq!(e.scene.as_ref().unwrap().objects.len(), n);
+    }
+
+    #[test]
+    fn demo_terrain_then_stroke_goes_live() {
+        crate::io::assets::test_dir();
+        let (mut e, _d) = ed();
+        assert!(apply(&mut e, &Step::Stroke).is_err(), "nothing selected");
+        apply(&mut e, &Step::Terrain(128)).unwrap();
+        let id = e.selected.unwrap();
+        let o = e.scene.as_ref().unwrap().get(id).unwrap();
+        assert!(matches!(&o.kind, ObjectKind::Terrain(t) if t.res == 128));
+        assert!(e.live_terrain().is_none());
+        apply(&mut e, &Step::Stroke).unwrap();
+        assert_eq!(e.live_terrain().map(|(i, h)| (i, h.res)), Some((id, 128)));
     }
 
     #[test]

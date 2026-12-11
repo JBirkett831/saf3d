@@ -607,6 +607,17 @@ pub struct Editor {
     out: Vec<Effect>,
     /// This drop holds the open kept scene.
     claim: Option<Claim>,
+    /// A brush stroke under way on a terrain.
+    pub stroke: Option<TerrainStroke>,
+}
+
+/// A brush stroke under way: the terrain's id and its heights as stroked so
+/// far, which the preview draws live (uploaded every frame) until the
+/// stroke is kept.
+#[derive(Clone, Debug)]
+pub struct TerrainStroke {
+    pub id: u64,
+    pub heights: crate::terrain::Heights,
 }
 
 /// What a run of scroll events is changing (one undo step for the run).
@@ -701,7 +712,14 @@ impl Editor {
             thumb: None,
             out: Vec::new(),
             claim: None,
+            stroke: None,
         }
+    }
+
+    /// The terrain being stroked and its grid so far, while a stroke is
+    /// under way.
+    pub fn live_terrain(&self) -> Option<(u64, &crate::terrain::Heights)> {
+        self.stroke.as_ref().map(|s| (s.id, &s.heights))
     }
 
     // ---- Scenes in and out ----------------------------------------------

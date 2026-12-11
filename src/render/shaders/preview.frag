@@ -1,10 +1,12 @@
-// Meshes (kind 0), the selection outline (kind 1) and the ground grid
+// Meshes (kind 0; terrains too), the selection outline (kind 1) and the ground grid
 // (kind 2). sky.frag's functions and uniforms come before this. Straight
 // alpha out; sRGB.
 in vec3 v_world;
 in vec3 v_normal;
 in vec2 v_uv;
 in vec2 v_reach;
+in float v_top;
+in float v_height;
 out vec4 frag;
 
 uniform int kind;
@@ -27,6 +29,16 @@ uniform float grid_far;
 // of `albedo`, and it is cut out where alpha is under a half, as traced.
 uniform int textured;
 uniform sampler2D tex;
+// 1: a terrain, coloured by its look's bands (linear albedos; gloss and
+// shine per band as flats, cliffs, peaks) in place of `albedo`.
+uniform highp int terrain;
+uniform vec3 flats;
+uniform vec3 cliffs;
+uniform vec3 peaks;
+uniform vec3 band_gloss;
+uniform vec3 band_shine;
+uniform float cliff_slope;  // degrees
+uniform float snow_line;    // height 0..1
 
 // #111: the outline and the grid.
 const vec3 INK = vec3(17.0 / 255.0);
@@ -87,12 +99,24 @@ void main() {
     if (!gl_FrontFacing) {
         n = -n;
     }
+    float gloss_amt = gloss;
+    float shine_amt = shine;
+    if (terrain == 1) {
+        // The tracer's band_weights: slope from the world normal; the skirt
+        // and bottom are cliffs.
+        float slope = degrees(acos(clamp(n.y, -1.0, 1.0)));
+        float wc = v_top > 0.5 ? smoothstep(cliff_slope - 5.0, cliff_slope + 5.0, slope) : 1.0;
+        float wp = smoothstep(snow_line - 0.05, snow_line + 0.05, v_height) * (1.0 - wc);
+        base = mix(mix(flats, cliffs, wc), peaks, wp);
+        gloss_amt = mix(mix(band_gloss.x, band_gloss.y, wc), band_gloss.z, wp);
+        shine_amt = mix(mix(band_shine.x, band_shine.y, wc), band_shine.z, wp);
+    }
     float kd = (1.0 - mirror) * (1.0 - clear);
     float t_amt = clear * (1.0 - mirror);
     // Mirror and see-through read as glossier.
     float shiny = max(mirror, clear);
-    float g = max(gloss, 0.8 * shiny);
-    float sh = mix(max(shine, 1.0), max(shine, 96.0), shiny);
+    float g = max(gloss_amt, 0.8 * shiny);
+    float sh = mix(max(shine_amt, 1.0), max(shine_amt, 96.0), shiny);
 
     vec3 diffuse = ambient;
     vec3 spec = vec3(0.0);
