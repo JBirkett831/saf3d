@@ -25,10 +25,13 @@ use crate::{
         AddItem, Button, Control, Editor, Effect, ErodeKind, Input, Key, MaterialFor, Mods,
         ObjectAction, OpenFor, SceneAction, Target, Tool,
         render_job::RenderThread,
+        scene_tools::{MAX_COPIES, Replicate},
         terrain_edit::{CANT_OPEN_HEIGHTMAP, ERODING, MISSING_TERRAIN},
-        text_edit::{CANT_OPEN, CANT_OPEN_MODEL, CANT_OPEN_SVG, FILE_MAX, keep_picture},
+        text_edit::{
+            CANT_OPEN, CANT_OPEN_MODEL, CANT_OPEN_SVG, FILE_MAX, keep_model, keep_picture,
+        },
     },
-    geom::geom_of,
+    geom::{geom_of, model},
     io::{
         export::{export, format_for},
         png::{centre_square, encode_png, write_atomic},
@@ -38,8 +41,8 @@ use crate::{
     },
     render::{Renderer, gpu::Gpu, preview::Preview},
     scene::{
-        Brush, ObjectKind, PictureSpec, Quality, Scene, Shape, Style, TerrainSpec, Transform,
-        presets::builtin_presets,
+        Brush, Material, ObjectKind, Pattern, PictureSpec, Quality, Scene, Shape, Style,
+        TerrainSpec, Transform, presets::builtin_presets,
     },
     terrain::{self, erode},
     trace::Frame,
@@ -95,6 +98,13 @@ pub enum Picked {
     /// A heightmap for scene `scene`'s terrain `id`, already decoded,
     /// resampled to its resolution and kept as `asset`.
     Heightmap { scene: Id, id: u64, asset: String },
+    /// A model file's name, already parsed and kept as `asset`, with each
+    /// part's name and material.
+    Model {
+        name: String,
+        asset: String,
+        parts: Vec<(String, Material)>,
+    },
 }
 
 /// The Open picker's filters: `(name, globs)`.
@@ -105,6 +115,7 @@ const PICTURE_FILTERS: [(&str, &str); 1] = [(
 )];
 const HEIGHTMAP_FILTERS: [(&str, &str); 1] =
     [("Images (*.png, *.jpg, *.jpeg)", "*.png *.jpg *.jpeg")];
+const MODEL_FILTERS: [(&str, &str); 1] = [("Models (*.obj, *.glb, *.gltf)", "*.obj *.glb *.gltf")];
 /// The export picker's filters; `.glb` (the suggested name) first.
 const EXPORT_FILTERS: [(&str, &str); 2] =
     [("glTF binary (*.glb)", "*.glb"), ("OBJ (*.obj)", "*.obj")];
@@ -281,6 +292,10 @@ fn add_picked(ed: &mut Editor, picked: Picked) -> Result<(), String> {
             ed.add_heightmap(&scene, id, asset);
             Ok(())
         }
+        Picked::Model { name, asset, parts } => {
+            ed.add_model(&name, asset, &parts);
+            Ok(())
+        }
     }
 }
 
@@ -346,8 +361,7 @@ fn prepare(
     Some(match kind {
         OpenFor::Logo => Ok(Picked::Logo { name, svg: bytes }),
         OpenFor::Heightmap => unreachable!("a heightmap goes to `prepare_heightmap`"),
-        // shortcut: the model picker comes with stage 4a task 8.
-        OpenFor::Model => unreachable!("no model picker yet"),
+        OpenFor::Model => unreachable!("a model goes to `prepare_model`"),
         OpenFor::Picture => keep_picture(&bytes).map(|(asset, aspect)| {
             let spec = PictureSpec {
                 asset: asset.clone(),
@@ -361,6 +375,29 @@ fn prepare(
             }
         }),
     })
+}
+
+/// On the picker's thread: the picked model file read (at most
+/// [`model::FILE_MAX`]), an OBJ's colours taken from the `.mtl` beside it,
+/// parsed, kept and its parts cached; or the model note. None if the
+/// picker was cancelled.
+fn prepare_model(picked: Result<Option<PathBuf>, String>) -> Option<Result<Picked, String>> {
+    let dir = match &picked {
+        Ok(Some(p)) => p.parent().map(Path::to_path_buf),
+        _ => None,
+    };
+    let (name, bytes) = match read_picked(picked, OpenFor::Model, model::FILE_MAX)? {
+        Ok(f) => f,
+        Err(note) => return Some(Err(note)),
+    };
+    let obj = Path::new(&name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("obj"));
+    let bytes = match dir {
+        Some(dir) if obj => model::with_mtl(&bytes, &dir),
+        _ => bytes,
+    };
+    Some(keep_model(&name, &bytes).map(|(asset, parts)| Picked::Model { name, asset, parts }))
 }
 
 /// `path`'s bytes, refused if it's bigger than `max`.
@@ -572,8 +609,13 @@ impl App {
                         let _ = proxy.send_event(Msg::Opened(file));
                     });
                 }
-                // shortcut: the model picker comes with stage 4a task 8.
-                Effect::PickOpen(OpenFor::Model) => {}
+                Effect::PickOpen(OpenFor::Model) => {
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let picked = portal::open_file("Add a model", &MODEL_FILTERS);
+                        let _ = proxy.send_event(Msg::Opened(prepare_model(picked)));
+                    });
+                }
                 Effect::PickOpen(kind) => {
                     let proxy = self.proxy.clone();
                     std::thread::spawn(move || {
@@ -957,7 +999,57 @@ enum Step {
     /// `band:peaks` (or flats, cliffs): that Look row of the selected
     /// terrain.
     Band(MaterialFor),
+    /// `group`: Ctrl+G on the selection.
+    Group,
+    /// `replicate:N`: Make copies of the selection, N copies with the
+    /// Replicate pill's default step.
+    Replicate(u32),
+    /// `randomize` (or `randomize:SEED`, else seed 1): Scatter the
+    /// selection with the Randomize pill's default amounts.
+    Randomize(u32),
+    /// `shift-select:N`: Shift+click the Nth object (from 0).
+    ShiftSelect(usize),
+    /// `gel:checker` (or any pattern, or none): that Gel chip on the
+    /// selected light. (`light:spot`, `light:square` and `light:area` are
+    /// [`Step::Add`].)
+    Gel(Pattern),
+    /// `effects:all` or `effects:none`: every effect on, or off.
+    Effects(bool),
+    /// `time:H`: the sky's Time of day, hours 0–24.
+    Time(f32),
+    /// `sky:glow` (Sun glow 1), `sky:moon`, `sky:stars` or `sky:rainbow`:
+    /// turn that on.
+    Sky(SkyBit),
+    /// `face:AZ` or `face:AZ,PITCH`: the camera turns where it stands to
+    /// look toward sky azimuth AZ (degrees; 90 is east), at PITCH degrees
+    /// up if given; the view goes with it.
+    Face(f32, Option<f32>),
+    /// `model:PATH`: a model from this file, as if picked.
+    Model(PathBuf),
 }
+
+/// A sky feature a `sky:` step turns on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SkyBit {
+    Glow,
+    Moon,
+    Stars,
+    Rainbow,
+}
+
+/// The patterns a `gel:` step names.
+const GELS: [Pattern; 10] = [
+    Pattern::None,
+    Pattern::Checker,
+    Pattern::Marble,
+    Pattern::Wood,
+    Pattern::Stone,
+    Pattern::Noise,
+    Pattern::Clouds,
+    Pattern::Rust,
+    Pattern::Stripes,
+    Pattern::Rings,
+];
 
 /// A `;`-separated demo script.
 fn parse_demo(script: &str) -> Result<Vec<Step>, String> {
@@ -1023,8 +1115,61 @@ fn parse_demo(script: &str) -> Result<Vec<Step>, String> {
             }),
             "text" => Step::Text(arg.to_string()),
             "font" => Step::Font(arg.to_string()),
-            "logo" | "picture" | "export" if arg.is_empty() => {
+            "logo" | "picture" | "export" | "model" if arg.is_empty() => {
                 return Err(format!("{name} needs a file"));
+            }
+            "model" => Step::Model(PathBuf::from(arg)),
+            "group" => Step::Group,
+            "replicate" => match num()? {
+                n @ 1.. if n <= MAX_COPIES as u64 => Step::Replicate(n as u32),
+                _ => return Err(format!("replicate needs 1 to {MAX_COPIES} copies")),
+            },
+            "randomize" if arg.is_empty() => Step::Randomize(1),
+            "randomize" => Step::Randomize(num()? as u32),
+            "shift-select" => Step::ShiftSelect(num()? as usize),
+            "light" => Step::Add(match arg {
+                "spot" => AddItem::SpotLight,
+                "square" => AddItem::SquareLight,
+                "area" => AddItem::AreaLight,
+                _ => return Err(format!("light needs spot, square or area, not {arg:?}")),
+            }),
+            "gel" => Step::Gel(
+                GELS.into_iter()
+                    .find(|p| format!("{p:?}").eq_ignore_ascii_case(arg))
+                    .ok_or(format!("no gel {arg:?}"))?,
+            ),
+            "effects" => Step::Effects(match arg {
+                "all" => true,
+                "none" => false,
+                _ => return Err(format!("effects needs all or none, not {arg:?}")),
+            }),
+            "time" => match arg.parse::<f32>() {
+                Ok(h) if (0.0..=24.0).contains(&h) => Step::Time(h),
+                _ => return Err(format!("time needs hours 0 to 24, not {arg:?}")),
+            },
+            "sky" => Step::Sky(match arg {
+                "glow" => SkyBit::Glow,
+                "moon" => SkyBit::Moon,
+                "stars" => SkyBit::Stars,
+                "rainbow" => SkyBit::Rainbow,
+                _ => {
+                    return Err(format!(
+                        "sky needs glow, moon, stars or rainbow, not {arg:?}"
+                    ));
+                }
+            }),
+            "face" => {
+                let bad = || format!("face needs AZ or AZ,PITCH, not {arg:?}");
+                let v: Vec<f32> = arg
+                    .split(',')
+                    .map(|n| n.trim().parse())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| bad())?;
+                match v[..] {
+                    [az] => Step::Face(az, None),
+                    [az, pitch] => Step::Face(az, Some(pitch)),
+                    _ => return Err(bad()),
+                }
             }
             "export" => Step::Export(PathBuf::from(arg)),
             "logo" => Step::Logo(PathBuf::from(arg)),
@@ -1238,6 +1383,98 @@ fn apply(ed: &mut Editor, step: &Step) -> Result<Vec<Effect>, String> {
             click(ed, Target::Control(c))
         }
         Step::Band(which) => click(ed, Target::Control(Control::Look(*which))),
+        Step::Group => ed.on(
+            Input::Key {
+                key: Key::Char('g'),
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+                down: true,
+            },
+            None,
+        ),
+        Step::Replicate(n) => {
+            ed.replicate = Replicate {
+                copies: *n,
+                ..Replicate::default()
+            };
+            click(ed, Target::Control(Control::MakeCopies))
+        }
+        Step::Randomize(seed) => {
+            ed.scatter.seed = *seed;
+            click(ed, Target::Control(Control::Scatter))
+        }
+        Step::ShiftSelect(n) => {
+            let id = ed
+                .scene
+                .as_ref()
+                .and_then(|s| s.objects.get(*n))
+                .ok_or(format!("no object {n}"))?
+                .id;
+            let (at, t) = (ed.pointer, Some(Target::Object(id)));
+            let shift = Mods {
+                shift: true,
+                ..Mods::default()
+            };
+            let mut fx = ed.on(
+                Input::Down {
+                    at,
+                    button: Button::Primary,
+                    mods: shift,
+                },
+                t,
+            );
+            fx.extend(ed.on(
+                Input::Up {
+                    at,
+                    button: Button::Primary,
+                },
+                None,
+            ));
+            fx
+        }
+        Step::Gel(p) => click(ed, Target::Control(Control::Gel(*p))),
+        Step::Effects(on) => {
+            let fx = &mut ed.scene.as_mut().ok_or("effects: no scene")?.effects;
+            fx.soft_shadows = *on;
+            fx.blurred_reflections = *on;
+            fx.depth_blur = *on;
+            fx.sky_light = *on;
+            Vec::new()
+        }
+        Step::Time(h) => {
+            ed.set_number(Control::TimeOfDay, *h);
+            Vec::new()
+        }
+        Step::Sky(bit) => {
+            let sky = &mut ed.scene.as_mut().ok_or("sky: no scene")?.sky;
+            match bit {
+                SkyBit::Glow => sky.glow = 1.0,
+                SkyBit::Moon => sky.moon = true,
+                SkyBit::Stars => sky.stars = true,
+                SkyBit::Rainbow => sky.rainbow = true,
+            }
+            Vec::new()
+        }
+        Step::Face(az, pitch) => {
+            let cam = &mut ed.scene.as_mut().ok_or("face: no scene")?.camera;
+            // Camera yaw 0 looks along −z, sky azimuth 0 is +z.
+            cam.yaw = (180.0 - az).rem_euclid(360.0);
+            if let Some(p) = pitch {
+                cam.pitch = p.clamp(-89.0, 89.0);
+            }
+            ed.view = View::from_camera(cam);
+            Vec::new()
+        }
+        Step::Model(path) => {
+            match prepare_model(Ok(Some(path.clone()))) {
+                Some(Ok(picked)) => add_picked(ed, picked)?,
+                Some(Err(note)) => return Err(note),
+                None => {}
+            }
+            Vec::new()
+        }
         Step::WaitRender | Step::Orbit(_) | Step::Wait(_) => Vec::new(),
     })
 }
@@ -1963,5 +2200,207 @@ mod tests {
                 assert!(a.at.pos.distance(b.at.pos) > 1.0);
             }
         }
+    }
+
+    #[test]
+    fn demo_stage4a_steps_parse() {
+        assert_eq!(
+            parse_demo(
+                "group; replicate:4; randomize; randomize:7; shift-select:3; light:spot; \
+                 light:square; light:area; gel:checker; effects:all; effects:none; time:17.5; \
+                 sky:glow; sky:moon; sky:stars; sky:rainbow; face:90; face:270,15; \
+                 model:/m/Boat.glb"
+            )
+            .unwrap(),
+            vec![
+                Step::Group,
+                Step::Replicate(4),
+                Step::Randomize(1),
+                Step::Randomize(7),
+                Step::ShiftSelect(3),
+                Step::Add(AddItem::SpotLight),
+                Step::Add(AddItem::SquareLight),
+                Step::Add(AddItem::AreaLight),
+                Step::Gel(Pattern::Checker),
+                Step::Effects(true),
+                Step::Effects(false),
+                Step::Time(17.5),
+                Step::Sky(SkyBit::Glow),
+                Step::Sky(SkyBit::Moon),
+                Step::Sky(SkyBit::Stars),
+                Step::Sky(SkyBit::Rainbow),
+                Step::Face(90.0, None),
+                Step::Face(270.0, Some(15.0)),
+                Step::Model(PathBuf::from("/m/Boat.glb")),
+            ]
+        );
+        for bad in [
+            "replicate:0",
+            "replicate:101",
+            "replicate:x",
+            "light:point",
+            "light:",
+            "gel:plaid",
+            "effects:some",
+            "time:25",
+            "time:dusk",
+            "sky:sun",
+            "face:x",
+            "face:1,2,3",
+            "model:",
+            "shift-select:x",
+        ] {
+            assert!(parse_demo(bad).is_err(), "{bad} parsed");
+        }
+    }
+
+    #[test]
+    fn demo_stage4a_steps_drive_the_editor() {
+        crate::io::assets::test_dir();
+        let (mut e, d) = ed();
+        // The new scene: ground, then the chrome sphere.
+        apply(&mut e, &Step::Select(1)).unwrap();
+        let sphere = e.selected.unwrap();
+        apply(&mut e, &Step::Replicate(3)).unwrap();
+        let s = e.scene.as_ref().unwrap();
+        assert_eq!(s.objects.len(), 5);
+        let step = crate::editor::scene_tools::Replicate::default().step.pos;
+        let last = s.objects[4].at.pos - s.get(sphere).unwrap().at.pos;
+        assert!((last - step * 3.0).length() < 1e-4, "{last}");
+        for n in 2..5 {
+            apply(&mut e, &Step::ShiftSelect(n)).unwrap();
+        }
+        assert_eq!(e.selection().len(), 4);
+        let before: Vec<Vec3> = (1..5)
+            .map(|i| e.scene.as_ref().unwrap().objects[i].at.pos)
+            .collect();
+        apply(&mut e, &Step::Randomize(3)).unwrap();
+        let s = e.scene.as_ref().unwrap();
+        assert!((1..5).all(|i| s.objects[i].at.pos != before[i - 1]));
+        apply(&mut e, &Step::Group).unwrap();
+        let s = e.scene.as_ref().unwrap();
+        let g = e.selected.unwrap();
+        assert_eq!(s.get(g).unwrap().kind, ObjectKind::Group);
+        assert_eq!(s.objects.iter().filter(|o| o.parent == Some(g)).count(), 4);
+        // Shift-select toggles back out.
+        apply(&mut e, &Step::ShiftSelect(0)).unwrap();
+        apply(&mut e, &Step::ShiftSelect(0)).unwrap();
+        assert_eq!(e.selection(), vec![g]);
+
+        // Lights, and a gel on the selected one.
+        apply(&mut e, &Step::Add(AddItem::SpotLight)).unwrap();
+        apply(&mut e, &Step::Gel(Pattern::Checker)).unwrap();
+        let sel = |e: &Editor| {
+            let s = e.scene.as_ref().unwrap();
+            s.get(e.selected.unwrap()).unwrap().kind.clone()
+        };
+        let lamp = match sel(&e) {
+            ObjectKind::Light(l) => l,
+            k => panic!("{k:?}"),
+        };
+        assert_eq!(lamp.shape, crate::scene::LampShape::SPOT);
+        assert_eq!(lamp.gel.unwrap().pattern, Pattern::Checker);
+        apply(&mut e, &Step::Add(AddItem::AreaLight)).unwrap();
+        assert!(matches!(
+            sel(&e),
+            ObjectKind::Light(l) if l.shape == crate::scene::LampShape::AREA
+        ));
+
+        // Effects, time of day and the sky's switches.
+        apply(&mut e, &Step::Effects(true)).unwrap();
+        let fx = &e.scene.as_ref().unwrap().effects;
+        assert!(fx.soft_shadows && fx.blurred_reflections && fx.depth_blur && fx.sky_light);
+        apply(&mut e, &Step::Effects(false)).unwrap();
+        assert_eq!(
+            e.scene.as_ref().unwrap().effects,
+            crate::scene::Effects::default()
+        );
+        apply(&mut e, &Step::Time(18.0)).unwrap();
+        let sky = &e.scene.as_ref().unwrap().sky;
+        assert_eq!(sky.time, Some(18.0));
+        assert!(sky.sun_elevation.abs() < 1e-3);
+        for b in [SkyBit::Glow, SkyBit::Moon, SkyBit::Stars, SkyBit::Rainbow] {
+            apply(&mut e, &Step::Sky(b)).unwrap();
+        }
+        let sky = &e.scene.as_ref().unwrap().sky;
+        assert!(sky.glow > 0.0 && sky.moon && sky.stars && sky.rainbow);
+
+        // Face: the camera turns in place toward that sky azimuth.
+        let pos = e.scene.as_ref().unwrap().camera.pos;
+        apply(&mut e, &Step::Face(90.0, Some(10.0))).unwrap();
+        let cam = &e.scene.as_ref().unwrap().camera;
+        assert_eq!(cam.pos, pos);
+        let f = cam.forward();
+        assert!(f.x > 0.95 && f.z.abs() < 1e-4 && f.y > 0.0, "{f}");
+        assert_eq!(e.view.yaw, cam.yaw);
+
+        // A model, as if picked: its .mtl beside it is read.
+        let obj = d.path().join("Red tri.obj");
+        std::fs::write(
+            &obj,
+            "mtllib tri.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Red\nf 1 2 3\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("tri.mtl"), "newmtl Red\nKd 1 0 0\n").unwrap();
+        let n = e.scene.as_ref().unwrap().objects.len();
+        apply(&mut e, &Step::Model(obj)).unwrap();
+        let s = e.scene.as_ref().unwrap();
+        assert_eq!(s.objects.len(), n + 2);
+        assert_eq!(s.objects[n].kind, ObjectKind::Group);
+        assert_eq!(s.objects[n].name, "Red tri");
+        assert_eq!(s.objects[n + 1].material.colour, [1.0, 0.0, 0.0]);
+        assert_eq!(e.note.as_ref().unwrap().0, "Imported 1 part.");
+        let gone = d.path().join("gone.glb");
+        assert_eq!(
+            apply(&mut e, &Step::Model(gone)),
+            Err("Saf3D can't open that model.".into())
+        );
+    }
+
+    #[test]
+    fn model_picker_reads_beside_and_caps_at_64_mb() {
+        crate::io::assets::test_dir();
+        let (mut e, d) = ed();
+        let obj = d.path().join("Tri.OBJ");
+        std::fs::write(
+            &obj,
+            "mtllib t.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Blue\nf 1 2 3\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("t.mtl"), "newmtl Blue\nKd 0 0 1\n").unwrap();
+        let ready = prepare_model(Ok(Some(obj)));
+        let Some(Ok(Picked::Model { name, parts, .. })) = &ready else {
+            panic!("{ready:?}")
+        };
+        assert_eq!(name, "Tri.OBJ");
+        assert_eq!(parts[0].1.colour, [0.0, 0.0, 1.0]);
+        let n = e.scene.as_ref().unwrap().objects.len();
+        deliver(&mut e, Msg::Opened(ready));
+        assert_eq!(e.scene.as_ref().unwrap().objects.len(), n + 2);
+        // Over 64 MB: the "can't open" note (R59), not read whole.
+        let big = d.path().join("big.glb");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(crate::geom::model::FILE_MAX as u64 + 1).unwrap();
+        assert_eq!(
+            prepare_model(Ok(Some(big))),
+            Some(Err("Saf3D can't open that model.".into()))
+        );
+        // Not a model: the same note. Cancelled: nothing. No picker: said.
+        let junk = d.path().join("junk.gltf");
+        std::fs::write(&junk, b"nope").unwrap();
+        assert_eq!(
+            prepare_model(Ok(Some(junk))),
+            Some(Err("Saf3D can't open that model.".into()))
+        );
+        assert_eq!(prepare_model(Ok(None)), None);
+        assert_eq!(
+            prepare_model(Err("there's no file picker".into())),
+            Some(Err("Couldn't add the model: there's no file picker.".into()))
+        );
+        assert_eq!(
+            MODEL_FILTERS,
+            [("Models (*.obj, *.glb, *.gltf)", "*.obj *.glb *.gltf")]
+        );
+        assert_eq!(crate::geom::model::FILE_MAX, 64 << 20);
     }
 }
