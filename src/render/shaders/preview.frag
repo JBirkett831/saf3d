@@ -175,9 +175,11 @@ void main() {
                 float t = float(i) * 0.7853982;
                 a = max(a, texture(tex, v_uv + v_reach * vec2(cos(t), sin(t))).a);
             }
+#ifdef CUTOUT
             if (a < 0.5) {
                 discard;
             }
+#endif
         }
         frag = vec4(INK, 1.0);
         return;
@@ -196,9 +198,11 @@ void main() {
     }
     if (textured == 1) {
         vec4 t = texture(tex, v_uv);
+#ifdef CUTOUT
         if (t.a < 0.5) {
             discard;
         }
+#endif
         base = to_linear(t.rgb / t.a);
     }
 

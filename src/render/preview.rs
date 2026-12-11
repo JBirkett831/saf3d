@@ -169,7 +169,7 @@ const HALO: f32 = 2.0;
 const DOT_R: f32 = 5.0;
 
 /// (name, vertex source, fragment source, uniforms looked up) per program.
-fn sources() -> [(&'static str, String, String, Vec<&'static str>); 3] {
+fn sources() -> [(&'static str, String, String, Vec<&'static str>); 4] {
     let vert = format!("{HEADER}{PREVIEW_VERT}");
     let with = |extra: &[&'static str], shared: bool| {
         let mut u = VERT_UNIFORMS.to_vec();
@@ -190,6 +190,13 @@ fn sources() -> [(&'static str, String, String, Vec<&'static str>); 3] {
             "mesh",
             vert.clone(),
             format!("{HEADER}{SKY_FRAG}{PREVIEW_FRAG}"),
+            with(&MESH_ONLY, true),
+        ),
+        // Pictures: the same, cut out by their alpha.
+        (
+            "mesh_cut",
+            vert.clone(),
+            format!("{HEADER}#define CUTOUT\n{SKY_FRAG}{PREVIEW_FRAG}"),
             with(&MESH_ONLY, true),
         ),
         (
@@ -509,7 +516,14 @@ struct FrameTex {
 
 pub struct Preview {
     sky: Prog,
+    /// The mesh program in use, and its twin: one built with pictures'
+    /// cut-outs (`discard`), one without. Apple's GPUs skip hidden pixels
+    /// only for shaders that can't discard, so all but pictures draw with
+    /// the one without (50 trees at scale 2: 16 ms a frame to 9).
     mesh: Prog,
+    twin: Prog,
+    /// Whether `mesh` is the one with cut-outs.
+    cutting: bool,
     line: Prog,
     meshes: HashMap<MeshKey, GpuMesh>,
     /// Kept terrain heights, by the terrain's geometry key.
@@ -639,9 +653,10 @@ impl Item<'_> {
 
 impl Preview {
     pub fn new(gl: &glow::Context) -> anyhow::Result<Preview> {
-        let [sky, mesh, line] = sources();
+        let [sky, mesh, cut, line] = sources();
         let sky = Prog::build(gl, sky.0, &sky.1, &sky.2, sky.3)?;
         let mesh = Prog::build(gl, mesh.0, &mesh.1, &mesh.2, mesh.3)?;
+        let twin = Prog::build(gl, cut.0, &cut.1, &cut.2, cut.3)?;
         let line = Prog::build(gl, line.0, &line.1, &line.2, line.3)?;
         // SAFETY: context current; objects made here are used only with it.
         let (flat_vao, flat_vbo) = unsafe {
@@ -663,22 +678,26 @@ impl Preview {
         }
         // Terrain heights sit on texture unit 1, pictures and the render
         // on 0.
-        for p in [&sky, &mesh, &line] {
+        for p in [&sky, &mesh, &twin, &line] {
             p.use_it(gl);
             p.i32(gl, "heights", 1);
         }
         // (Uniforms go to the program in use.)
         line.i32(gl, "tex", 0);
-        mesh.use_it(gl);
-        mesh.i32(gl, "tex", 0);
-        // Material picture textures on unit 2.
-        mesh.i32(gl, "body_tex", 2);
-        mesh.i32(gl, "mapping", -1);
+        for p in [&mesh, &twin] {
+            p.use_it(gl);
+            p.i32(gl, "tex", 0);
+            // Material picture textures on unit 2.
+            p.i32(gl, "body_tex", 2);
+            p.i32(gl, "mapping", -1);
+        }
         sky.use_it(gl);
         sky.mat4(gl, "mvp", &Mat4::IDENTITY);
         Ok(Preview {
             sky,
             mesh,
+            twin,
+            cutting: false,
             line,
             meshes: HashMap::new(),
             heights: HashMap::new(),
@@ -915,14 +934,19 @@ impl Preview {
         self.failed.sweep(now);
         self.tex_failed.retain(|_, at| now - *at < KEEP_FRAMES);
 
-        let (mut glassy, solid): (Vec<_>, Vec<_>) = items.into_iter().partition(Item::glassy);
+        let (mut glassy, mut solid): (Vec<_>, Vec<_>) = items.into_iter().partition(Item::glassy);
         glassy.sort_by(|a, b| b.dist.total_cmp(&a.dist));
+        // Pictures last, so the program changes once.
+        solid.sort_by_key(|it| self.cuts_out(it));
 
-        self.mesh.use_it(gl);
-        Self::sky_uniforms(gl, &self.mesh, scene, &shade, eye);
-        self.mesh.mat4(gl, "mvp", &vp);
-        self.mesh.vec3(gl, "ambient", shade.ambient());
-        self.lamps(gl, scene, &lay);
+        // Both mesh programs get the frame's uniforms.
+        for cut in [true, false] {
+            self.cut_outs(gl, cut);
+            Self::sky_uniforms(gl, &self.mesh, scene, &shade, eye);
+            self.mesh.mat4(gl, "mvp", &vp);
+            self.mesh.vec3(gl, "ambient", shade.ambient());
+            self.lamps(gl, scene, &lay);
+        }
         // World units per logical px at unit depth.
         let per_px = 2.0 * view.half_tan(win) / win.1;
         // SAFETY: context current.
@@ -935,6 +959,7 @@ impl Preview {
             gl.disable(glow::BLEND);
         }
         for it in &solid {
+            self.cut_outs(gl, self.cuts_out(it));
             self.shape(gl, it, reach, per_px);
         }
 
@@ -967,6 +992,7 @@ impl Preview {
 
         // See-through shapes, far to near, over everything solid.
         for it in &glassy {
+            self.cut_outs(gl, self.cuts_out(it));
             if it.selected {
                 // The body's depth first (no colour), so the dark outline
                 // hull survives only at the rim and doesn't show through
@@ -1294,6 +1320,21 @@ impl Preview {
                 gl.uniform_3_f32_slice(p.u("lamp_cone"), &u.cone);
             }
         }
+    }
+
+    /// Whether `it` is a picture, cut out by its alpha.
+    fn cuts_out(&self, it: &Item) -> bool {
+        self.meshes.get(&it.key).is_some_and(|g| g.tex.is_some())
+    }
+
+    /// Put the mesh program with cut-outs (`on`), or the one without, in
+    /// use as `mesh`.
+    fn cut_outs(&mut self, gl: &glow::Context, on: bool) {
+        if self.cutting != on {
+            std::mem::swap(&mut self.mesh, &mut self.twin);
+            self.cutting = on;
+        }
+        self.mesh.use_it(gl);
     }
 
     /// A solid shape: its outline first when selected, then the body.
@@ -2185,6 +2226,38 @@ mod tests {
         assert!(SKY_FRAG.contains("#ifdef SKY_MAIN"));
         // Pictures are cut out by their alpha.
         assert!(PREVIEW_FRAG.contains("discard"));
+    }
+
+    #[test]
+    fn only_the_cut_out_mesh_program_can_discard() {
+        // Apple's GPUs skip hidden pixels only for shaders that can't
+        // discard: everything but pictures draws with the program without.
+        let [_, mesh, cut, _] = sources();
+        assert_eq!((mesh.0, cut.0), ("mesh", "mesh_cut"));
+        let live = |src: &str| -> String {
+            // The source the compiler keeps: CUTOUT blocks only if defined.
+            let on = src.contains("#define CUTOUT");
+            let mut keep = vec![true];
+            let mut out = String::new();
+            for l in src.lines() {
+                match l.trim() {
+                    "#ifdef CUTOUT" => keep.push(on && keep[keep.len() - 1]),
+                    "#endif" if keep.len() > 1 => {
+                        keep.pop();
+                    }
+                    _ if *keep.last().unwrap() => {
+                        out.push_str(l);
+                        out.push('\n');
+                    }
+                    _ => {}
+                }
+            }
+            out
+        };
+        assert!(!live(&mesh.2).contains("discard"));
+        assert_eq!(live(&cut.2).matches("discard").count(), 2);
+        assert_eq!(mesh.3, cut.3);
+        assert_eq!(mesh.1, cut.1);
     }
 
     #[test]
