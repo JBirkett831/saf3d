@@ -102,57 +102,61 @@ mod tests {
         s
     }
 
-    fn frame(done: bool) -> Frame {
-        Frame {
-            w: 1,
-            h: 1,
-            rgba: vec![0; 4],
-            pass: 1,
-            passes: 4,
-            done,
-        }
+    fn big() -> Scene {
+        let mut s = new_scene();
+        s.render_size = (640, 360);
+        s.quality = Quality::Best;
+        s
     }
 
     #[test]
     fn stale_render_frames_ignored() {
         let (tx, rx) = mpsc::channel();
-        let t1 = RenderThread::start(1, tiny(), {
-            let tx = tx.clone();
-            move |g, f| {
-                let _ = tx.send((g, f));
-            }
+        let tx1 = tx.clone();
+        let t1 = RenderThread::start(1, big(), move |g, f| {
+            let _ = tx1.send((g, f));
         });
-        let mut state = RenderState::default();
-        t1.stop();
-        t1.join();
+        // A real gen-1 frame, held back until gen 2 has been accepted.
+        let late = rx.recv().unwrap();
+        assert_eq!(late.0, 1);
         let t2 = RenderThread::start(2, tiny(), move |g, f| {
             let _ = tx.send((g, f));
         });
-        let (g, f) = loop {
+        let mut state = RenderState::default();
+        loop {
             let (g, f) = rx.recv().unwrap();
             if g == 2 {
-                break (g, f);
+                assert!(state.accept(g, f));
+                break;
             }
-        };
-        assert!(state.accept(g, f));
-        assert!(!state.accept(1, frame(false)), "late id-1 frame refused");
+        }
+        assert!(!state.accept(late.0, late.1), "late gen-1 frame refused");
+        t1.stop();
+        t1.join();
+        // Anything else gen 1 sent before it stopped is refused too.
+        while let Ok((g, f)) = rx.try_recv() {
+            if g == 1 {
+                assert!(!state.accept(g, f));
+            }
+        }
         assert_eq!(state.generation, 2);
         t2.join();
     }
 
     #[test]
     fn stop_ends_thread() {
-        let mut s = new_scene();
-        s.render_size = (1920, 1080);
-        s.quality = Quality::Best;
-        let t = RenderThread::start(1, s, |_, _| {});
+        let (tx, rx) = mpsc::channel();
+        let t = RenderThread::start(1, big(), move |g, f| {
+            let _ = tx.send((g, f));
+        });
+        let first = rx.recv().unwrap();
+        assert!(!first.1.done, "render must still be running");
         t.stop();
-        let t0 = std::time::Instant::now();
-        while !t.is_finished() {
-            assert!(t0.elapsed().as_secs() < 10, "thread did not stop");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        t.join();
+        t.join(); // returns only when the render loop noticed the flag
+        assert!(
+            rx.try_iter().all(|(_, f)| !f.done),
+            "no done frame after stop"
+        );
     }
 
     #[test]
