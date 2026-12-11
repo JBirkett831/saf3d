@@ -7,6 +7,8 @@ pub mod colour;
 pub mod gizmo;
 pub mod numbers;
 pub mod render_job;
+pub mod scene_tools;
+mod selection;
 pub mod terrain_edit;
 pub mod text_edit;
 
@@ -32,6 +34,7 @@ use crate::{
 };
 use glam::{Mat4, Vec3};
 use render_job::RenderState;
+pub use scene_tools::{Edge, SceneTool};
 use terrain_edit::TerrainStroke;
 pub use terrain_edit::{ErodeKind, MaterialFor};
 use text_edit::Typing;
@@ -362,6 +365,14 @@ fn safe_file_name(name: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectAction {
     Duplicate,
+    /// Shows with two or more selected.
+    Group,
+    /// Shows on a group.
+    Ungroup,
+    /// Opens the Replicate pill.
+    Replicate,
+    /// Opens the Randomize pill.
+    Randomize,
     Rename,
     Hide,
     EditMaterial,
@@ -370,8 +381,12 @@ pub enum ObjectAction {
 }
 
 impl ObjectAction {
-    pub const MENU: [ObjectAction; 6] = [
+    pub const MENU: [ObjectAction; 10] = [
         ObjectAction::Duplicate,
+        ObjectAction::Group,
+        ObjectAction::Ungroup,
+        ObjectAction::Replicate,
+        ObjectAction::Randomize,
         ObjectAction::Rename,
         ObjectAction::Hide,
         ObjectAction::EditMaterial,
@@ -380,11 +395,16 @@ impl ObjectAction {
     ];
 
     /// The menu for an object of `kind`: lights have no material and don't
-    /// export, nor do the endless planes.
-    pub fn menu(kind: &ObjectKind) -> Vec<ObjectAction> {
+    /// export, nor do the endless planes. `many`: it is one of two or more
+    /// selected (Group shows).
+    pub fn menu(kind: &ObjectKind, many: bool) -> Vec<ObjectAction> {
+        let group = *kind == ObjectKind::Group;
         ObjectAction::MENU
             .into_iter()
             .filter(|a| match a {
+                ObjectAction::Group => many,
+                ObjectAction::Ungroup => group,
+                ObjectAction::Replicate | ObjectAction::Randomize => kind.is_body() || group,
                 ObjectAction::EditMaterial => kind.is_body(),
                 ObjectAction::Export => exports(kind),
                 _ => true,
@@ -396,6 +416,10 @@ impl ObjectAction {
     pub fn label(self, visible: bool) -> &'static str {
         match self {
             ObjectAction::Duplicate => "Duplicate",
+            ObjectAction::Group => "Group",
+            ObjectAction::Ungroup => "Ungroup",
+            ObjectAction::Replicate => "Replicate…",
+            ObjectAction::Randomize => "Randomize…",
             ObjectAction::Rename => "Rename",
             ObjectAction::Hide if visible => "Hide",
             ObjectAction::Hide => "Show",
@@ -573,6 +597,21 @@ pub enum Control {
     ImportHeightmap,
     /// A Look row: opens the material pill for that band.
     Look(MaterialFor),
+    // The Replicate pill: numbers (an axis each for the triples), then
+    // its button.
+    Copies,
+    RepMove(usize),
+    RepTurn(usize),
+    RepSize(usize),
+    MakeCopies,
+    // The Randomize pill.
+    ScatterMove,
+    ScatterTurn,
+    ScatterSize,
+    ScatterSeed,
+    Scatter,
+    /// An Align chip: line the selection up along an axis (0 x, 1 y, 2 z).
+    AlignTo(usize, Edge),
 }
 
 /// What a click landed on (topmost first in the UI scene).
@@ -614,6 +653,8 @@ pub enum Command {
     Render,
     Frame,
     Escape,
+    Group,
+    Ungroup,
 }
 
 /// The command a key press means, if any.
@@ -625,6 +666,8 @@ pub fn shortcut(key: &Key, m: Mods) -> Option<Command> {
         (Key::Char('y'), true, false) => C::Redo,
         (Key::Char('d'), true, _) => C::Duplicate,
         (Key::Char('r'), true, _) => C::Render,
+        (Key::Char('g'), true, false) => C::Group,
+        (Key::Char('g'), true, true) => C::Ungroup,
         (Key::Delete | Key::Backspace, false, _) => C::Delete,
         (Key::Escape, _, _) => C::Escape,
         (Key::Char('f'), false, _) => C::Frame,
@@ -653,7 +696,16 @@ pub fn dome_angles(c: (f32, f32), r: f32, at: (f32, f32)) -> (f32, f32) {
 pub struct Editor {
     pub scene: Option<Scene>,
     pub id: Option<Id>,
+    /// The primary selection (its pill and gizmo show).
     pub selected: Option<u64>,
+    /// The rest of the selection (Shift+click), beside `selected`.
+    pub also: Vec<u64>,
+    /// The Replicate or Randomize pill is showing.
+    pub scene_tool: Option<SceneTool>,
+    /// The Replicate pill's settings.
+    pub replicate: scene_tools::Replicate,
+    /// The Randomize pill's settings.
+    pub scatter: scene_tools::Scatter,
     /// None: no tool (after Escape); the view only orbits.
     pub tool: Option<Tool>,
     /// The chosen tool's pill is showing.
@@ -777,6 +829,10 @@ impl Editor {
             scene: None,
             id: None,
             selected: None,
+            also: Vec::new(),
+            scene_tool: None,
+            replicate: Default::default(),
+            scatter: Default::default(),
             tool: Some(Tool::Select),
             tool_open: true,
             material_open: false,
@@ -829,7 +885,7 @@ impl Editor {
         self.scene = Some(scene);
         self.id = Some(id);
         self.claim = claim;
-        self.selected = None;
+        self.select(None);
         self.look_through = false;
         self.undo.clear();
         self.redo.clear();
@@ -867,7 +923,7 @@ impl Editor {
         self.scene = None;
         self.id = None;
         self.claim = None;
-        self.selected = None;
+        self.select(None);
         self.look_through = false;
         self.undo.clear();
         self.redo.clear();
@@ -891,6 +947,7 @@ impl Editor {
         self.typing = None;
         self.typing_of = None;
         self.font_search = None;
+        self.scene_tool = None;
     }
 
     pub fn say(&mut self, text: impl Into<String>) {
@@ -1010,14 +1067,10 @@ impl Editor {
         let Some(other) = from.pop() else { return };
         to.push(std::mem::replace(scene, other));
         self.run = None;
-        if let Some(id) = self.selected
-            && scene.get(id).is_none()
-        {
-            self.selected = None;
-        }
         if self.look_through {
             self.view = View::from_camera(&scene.camera);
         }
+        self.prune_selection();
         self.dirty();
     }
 
@@ -1085,6 +1138,7 @@ impl Editor {
         self.picker = None;
         self.menu = None;
         self.material_open = false;
+        self.scene_tool = None;
     }
 
     fn selected_object(&self) -> Option<&crate::scene::Object> {
@@ -1270,29 +1324,53 @@ impl Editor {
             }
             new = Some(id);
         });
-        self.selected = new;
+        self.select(new);
     }
 
+    /// A menu action on `id`. Duplicate, Hide, Delete, Group, Replicate…
+    /// and Randomize… take the whole selection if `id` is in it.
     fn object_action(&mut self, id: u64, a: ObjectAction) {
         self.menu = None;
         let Some(o) = self.scene.as_ref().and_then(|s| s.get(id)) else {
             return;
         };
+        let ids = self.acting_on(id);
         match a {
             ObjectAction::Duplicate => {
-                let mut new = None;
-                self.edit(|s| new = s.duplicate(id));
-                self.selected = new.or(self.selected);
+                let mut new = Vec::new();
+                self.edit(|s| new.extend(ids.iter().filter_map(|i| s.duplicate(*i))));
+                if !new.is_empty() {
+                    self.select_all(&new);
+                }
+            }
+            ObjectAction::Group => self.group_selection(),
+            ObjectAction::Ungroup => self.ungroup_all(&ids),
+            ObjectAction::Replicate | ObjectAction::Randomize => {
+                if !self.is_selected(id) {
+                    self.select(Some(id));
+                }
+                self.picker = None;
+                self.sizes_open = false;
+                self.scene_tool = Some(if a == ObjectAction::Replicate {
+                    SceneTool::Replicate
+                } else {
+                    SceneTool::Randomize
+                });
             }
             ObjectAction::Rename => self.renaming = Some((RenameOf::Object(id), o.name.clone())),
-            ObjectAction::Hide => self.edit(|s| {
-                if let Some(o) = s.get_mut(id) {
-                    o.visible = !o.visible;
-                }
-            }),
+            ObjectAction::Hide => {
+                let show = !o.visible;
+                self.edit(|s| {
+                    for i in &ids {
+                        if let Some(o) = s.get_mut(*i) {
+                            o.visible = show;
+                        }
+                    }
+                });
+            }
             ObjectAction::EditMaterial => {
                 let shape = o.kind.is_body();
-                self.selected = Some(id);
+                self.lead(id);
                 if !matches!(self.tool, Some(Tool::Select | Tool::Turn | Tool::Size)) {
                     self.set_tool(Some(Tool::Select));
                 }
@@ -1311,10 +1389,12 @@ impl Editor {
                 }
             }
             ObjectAction::Delete => {
-                self.edit(|s| s.remove(id));
-                if self.selected == Some(id) {
-                    self.selected = None;
-                }
+                self.edit(|s| {
+                    for i in &ids {
+                        s.remove(*i);
+                    }
+                });
+                self.prune_selection();
             }
         }
     }
@@ -1669,6 +1749,9 @@ impl Editor {
             | Control::TerrainRes(_)
             | Control::ImportHeightmap
             | Control::Look(_) => self.terrain_control(c),
+            Control::MakeCopies | Control::Scatter | Control::AlignTo(..) => {
+                self.scene_tool_control(c)
+            }
             _ => {}
         }
     }
@@ -1807,6 +1890,8 @@ impl Editor {
             Command::Render => self.start_render(),
             Command::Frame => self.frame_selection(),
             Command::Escape => self.escape(),
+            Command::Group => self.group_selection(),
+            Command::Ungroup => self.ungroup_all(&self.roots()),
         }
     }
 
@@ -1814,10 +1899,12 @@ impl Editor {
     /// render view, else puts the tool down.
     fn escape(&mut self) {
         let material = self.material_open && self.tool_open;
-        if self.menu.is_some() || self.picker.is_some() || self.sizes_open || material {
+        let pill = self.sizes_open || self.scene_tool.is_some();
+        if self.menu.is_some() || self.picker.is_some() || pill || material {
             self.menu = None;
             self.picker = None;
             self.sizes_open = false;
+            self.scene_tool = None;
             self.material_open = false;
         } else if self.render.running {
             self.stop_render();
@@ -1921,13 +2008,15 @@ impl Editor {
             return;
         }
         if let Some(t) = on {
-            return self.press_target(t, at, button);
+            return self.press_target(t, at, button, mods);
         }
         // On the view: first it closes what's open.
-        if self.menu.is_some() || self.picker.is_some() || self.sizes_open || fonts_open {
+        let pill = self.sizes_open || self.scene_tool.is_some();
+        if self.menu.is_some() || self.picker.is_some() || pill || fonts_open {
             self.menu = None;
             self.picker = None;
             self.sizes_open = false;
+            self.scene_tool = None;
             return;
         }
         if self.render.showing {
@@ -1955,20 +2044,33 @@ impl Editor {
             (Button::Primary, _) => {}
             _ => return,
         }
-        // Gizmo handles come before picking.
-        if let (Some(mode), Some(o)) = (self.gizmo_mode(), self.selected_object())
+        // Gizmo handles come before picking (not for Shift+click).
+        if !mods.shift
+            && let (Some(mode), Some(o)) = (self.gizmo_mode(), self.selected_object())
             && let Some(handle) =
                 gizmo::hit(mode, &o.at, &self.frame_of(o.id), &self.view, self.win, at)
         {
             self.gesture = self.object_drag(o.id, mode, handle, at);
+            // Its body is the thing itself: a plain click on it.
+            if handle == gizmo::Handle::Body {
+                self.also.clear();
+            }
             return;
         }
         // A click takes the whole group; Alt+click the thing itself.
         let hit = self.pick(at);
-        self.selected = match (hit, &self.scene) {
+        let hit = match (hit, &self.scene) {
             (Some(id), Some(s)) if !mods.alt => Some(s.top_level(id)),
             _ => hit,
         };
+        // Shift+click adds it to the selection, or takes it out.
+        if mods.shift {
+            if let Some(id) = hit {
+                self.toggle(id);
+            }
+            return;
+        }
+        self.select(hit);
         if self.tool == Some(Tool::Select)
             && let Some(o) = self.selected_object()
             && !matches!(o.kind, ObjectKind::Shape(s) if is_plane(s))
@@ -2002,7 +2104,7 @@ impl Editor {
         self.look_through.then(|| self.scene.clone()).flatten()
     }
 
-    fn press_target(&mut self, t: Target, at: (f32, f32), button: Button) {
+    fn press_target(&mut self, t: Target, at: (f32, f32), button: Button, mods: Mods) {
         let before = self.scene.clone();
         match t {
             Target::Tool(tool) => {
@@ -2023,7 +2125,11 @@ impl Editor {
                     self.menu = if self.menu == Some(t) { None } else { Some(t) };
                 } else {
                     self.menu = None;
-                    self.selected = Some(id);
+                    if mods.shift {
+                        self.toggle(id);
+                    } else {
+                        self.select(Some(id));
+                    }
                 }
             }
             Target::ObjectMenu(id, a) => self.object_action(id, a),

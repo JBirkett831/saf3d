@@ -297,7 +297,7 @@ impl Scene {
 
     /// `id`, then its parent, and so on up to the top. A missing parent or
     /// a cycle ends the chain there.
-    fn ancestry(&self, id: u64) -> Vec<u64> {
+    pub fn ancestry(&self, id: u64) -> Vec<u64> {
         let mut chain = vec![id];
         while let Some(p) = self.parent_of(*chain.last().expect("not empty")) {
             if chain.contains(&p) {

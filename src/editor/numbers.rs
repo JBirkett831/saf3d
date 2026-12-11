@@ -3,6 +3,7 @@
 
 use super::{
     Control, Editor, MAX_RENDER, MIN_RENDER, Side, TOO_BIG,
+    scene_tools::MAX_COPIES,
     terrain_edit::band_mut,
     text_edit::{solid, solid_mut},
 };
@@ -65,6 +66,13 @@ pub fn spec(c: Control) -> Option<Num> {
         Seed => num(1.0, 0.0, 9999.0),
         ErosionAmount => num(0.05, 0.05, 1.0),
         CliffSlope => num(1.0, 5.0, 85.0),
+        Copies => num(1.0, 1.0, MAX_COPIES as f32),
+        RepMove(_) => num(0.1, -1000.0, 1000.0),
+        RepTurn(_) => num(1.0, -360.0, 360.0),
+        RepSize(_) => num(0.01, 0.01, 10.0),
+        ScatterMove => num(0.1, 0.0, 100.0),
+        ScatterTurn | ScatterSize => num(0.01, 0.0, 1.0),
+        ScatterSeed => num(1.0, 0.0, 9999.0),
         _ => return None,
     })
 }
@@ -134,6 +142,8 @@ impl Editor {
             ErosionAmount => ter()?.erosion,
             CliffSlope => ter()?.look.cliff_slope,
             SnowLine => ter()?.look.snow_line,
+            Copies | RepMove(_) | RepTurn(_) | RepSize(_) | ScatterMove | ScatterTurn
+            | ScatterSize | ScatterSeed => self.setting(c)?,
             _ => return None,
         };
         Some(v * n.scale)
@@ -151,6 +161,9 @@ impl Editor {
         } else {
             v.clamp(n.lo, n.hi)
         } / n.scale;
+        if self.put_setting(c, v) {
+            return;
+        }
         let (sel, band) = (self.selected, self.material_for);
         let Some(s) = &mut self.scene else { return };
         match c {
@@ -263,7 +276,8 @@ impl Editor {
             return;
         };
         self.put(c, now + steps * n.step);
-        if self.number(c) != Some(now) {
+        // A scene tool's setting isn't the scene's.
+        if self.number(c) != Some(now) && self.setting(c).is_none() {
             self.dirty();
         }
     }

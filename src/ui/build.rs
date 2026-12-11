@@ -562,8 +562,9 @@ fn editing(b: &mut B, win: (f32, f32)) {
     let tops: Vec<usize> = (0..scene.objects.len())
         .filter(|i| lay.top[*i] == scene.objects[*i].id)
         .collect();
-    let marked = ed.selected.map(|id| lay.top_of(id));
-    let selected = marked.and_then(|id| tops.iter().position(|i| scene.objects[*i].id == id));
+    let marked: Vec<u64> = ed.selection().iter().map(|id| lay.top_of(*id)).collect();
+    let primary = ed.selected.map(|id| lay.top_of(id));
+    let selected = primary.and_then(|id| tops.iter().position(|i| scene.objects[*i].id == id));
     let mut slots = object_beads(win, tops.len(), selected);
     for (i, _) in &mut slots.beads {
         *i = tops[*i];
@@ -575,7 +576,7 @@ fn editing(b: &mut B, win: (f32, f32)) {
             x: p.0,
             y: p.1,
             r: BEAD_R,
-            selected: Some(o.id) == marked,
+            selected: marked.contains(&o.id),
             alpha: a,
         });
         match &o.kind {
@@ -680,7 +681,8 @@ fn editing(b: &mut B, win: (f32, f32)) {
         Some(Target::Object(id)) => {
             if let Some((i, p)) = slots.beads.iter().find(|(i, _)| scene.objects[*i].id == id) {
                 let o = &scene.objects[*i];
-                let rows = ObjectAction::menu(&o.kind)
+                let many = ed.is_selected(id) && ed.roots().len() >= 2;
+                let rows = ObjectAction::menu(&o.kind, many)
                     .into_iter()
                     .map(|a| {
                         (
@@ -713,9 +715,20 @@ fn editing(b: &mut B, win: (f32, f32)) {
         b.label(c.0, c.1, format!("{name}|"), 0.07);
     }
 
-    // The render size pill, then the chosen tool's pill.
+    // The render size pill, a scene tool's pill (beside the selection's
+    // bead), then the chosen tool's pill.
     if ed.menu.is_none() && ed.sizes_open {
         b.sizes_pill(top);
+    } else if ed.menu.is_none()
+        && !ed.hides_pills()
+        && let Some(t) = ed.scene_tool
+    {
+        let bead = slots
+            .beads
+            .iter()
+            .find(|(i, _)| Some(scene.objects[*i].id) == primary);
+        let place = bead.map_or(Place::Below(top), |(_, p)| Place::Beside(*p));
+        b.scene_tool_pill(t, place);
     } else if ed.menu.is_none()
         && ed.tool_open
         && !ed.hides_pills()

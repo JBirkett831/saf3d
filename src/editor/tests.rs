@@ -166,6 +166,8 @@ fn shortcut_table() {
         (k('r'), m(true, false), Command::Render),
         (k('f'), m(false, false), Command::Frame),
         (Key::Escape, m(false, false), Command::Escape),
+        (k('g'), m(true, false), Command::Group),
+        (k('g'), m(true, true), Command::Ungroup),
     ];
     for (key, mods, want) in cases {
         assert_eq!(shortcut(&key, mods), Some(want), "{key:?} {mods:?}");
@@ -237,6 +239,10 @@ fn copy_in_order() {
         menu,
         [
             "Duplicate",
+            "Group",
+            "Ungroup",
+            "Replicate…",
+            "Randomize…",
             "Rename",
             "Hide",
             "Edit material",
@@ -1656,17 +1662,19 @@ fn export_effects() {
 fn object_menus_by_kind() {
     let (e, _d) = open();
     let s = scene(&e);
-    let labels = |id| -> Vec<&str> {
-        let o = s.get(id).unwrap();
-        ObjectAction::menu(&o.kind)
+    let labels = |kind: &ObjectKind, many| -> Vec<&str> {
+        ObjectAction::menu(kind, many)
             .into_iter()
             .map(|a| a.label(true))
             .collect()
     };
+    let sphere = &s.get(sphere(&e)).unwrap().kind;
     assert_eq!(
-        labels(sphere(&e)),
+        labels(sphere, false),
         [
             "Duplicate",
+            "Replicate…",
+            "Randomize…",
             "Rename",
             "Hide",
             "Edit material",
@@ -1675,15 +1683,39 @@ fn object_menus_by_kind() {
         ]
     );
     assert_eq!(
-        labels(ground(&e)),
-        ["Duplicate", "Rename", "Hide", "Edit material", "Delete"]
+        labels(&s.get(ground(&e)).unwrap().kind, false),
+        [
+            "Duplicate",
+            "Replicate…",
+            "Randomize…",
+            "Rename",
+            "Hide",
+            "Edit material",
+            "Delete"
+        ]
     );
     let light = ObjectKind::Light(crate::scene::Lamp::point([1.0; 3], 1.0, 5.0));
-    let l: Vec<_> = ObjectAction::menu(&light)
-        .into_iter()
-        .map(|a| a.label(true))
-        .collect();
-    assert_eq!(l, ["Duplicate", "Rename", "Hide", "Delete"]);
+    assert_eq!(
+        labels(&light, false),
+        ["Duplicate", "Rename", "Hide", "Delete"]
+    );
+    // Two or more selected: Group. A group: Ungroup, and no material.
+    assert_eq!(
+        labels(&light, true),
+        ["Duplicate", "Group", "Rename", "Hide", "Delete"]
+    );
+    assert_eq!(
+        labels(&ObjectKind::Group, false),
+        [
+            "Duplicate",
+            "Ungroup",
+            "Replicate…",
+            "Randomize…",
+            "Rename",
+            "Hide",
+            "Delete"
+        ]
+    );
 }
 
 #[test]
@@ -2845,4 +2877,532 @@ fn gizmo_drags_a_child_in_its_parents_frame() {
     let p = obj(&e, c).at.pos;
     assert!((p - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-3, "{p}");
     assert_eq!(obj(&e, g).at.pos, Vec3::new(0.0, 1.0, 0.0));
+}
+
+// ---- Multi-select and the scene tools (stage 4a) ------------------------------
+
+use crate::scene::Transform;
+use scene_tools::{Edge, SceneTool, decompose};
+
+fn shift() -> Mods {
+    Mods {
+        shift: true,
+        ..Mods::default()
+    }
+}
+
+/// Shift+click on target `t`.
+fn shift_click(e: &mut Editor, t: Target) {
+    e.on(
+        Input::Down {
+            at: (0.0, 0.0),
+            button: Button::Primary,
+            mods: shift(),
+        },
+        Some(t),
+    );
+    up(e, (0.0, 0.0));
+}
+
+fn put_shape(e: &mut Editor, s: Shape, at: Transform) -> u64 {
+    e.scene.as_mut().unwrap().add(
+        ObjectKind::Shape(s),
+        at,
+        crate::scene::presets::preset("Plastic").unwrap(),
+    )
+}
+
+fn at(pos: Vec3, turn: Vec3, size: Vec3) -> Transform {
+    Transform { pos, turn, size }
+}
+
+fn near_m(a: glam::Mat4, b: glam::Mat4) -> bool {
+    a.abs_diff_eq(b, 1e-4)
+}
+
+/// The new scene's sphere and two cubes, all three selected (sphere first).
+fn three(e: &mut Editor) -> [u64; 3] {
+    let a = sphere(e);
+    let b = put_shape(
+        e,
+        Shape::Cube,
+        at(Vec3::new(3.0, 1.0, 0.0), Vec3::ZERO, Vec3::splat(0.5)),
+    );
+    let c = put_shape(
+        e,
+        Shape::Cube,
+        at(Vec3::new(-2.0, 2.0, 1.0), Vec3::ZERO, Vec3::ONE),
+    );
+    e.selected = Some(a);
+    e.also = vec![b, c];
+    [a, b, c]
+}
+
+#[test]
+fn shift_click_toggles_the_selection() {
+    let (mut e, _d) = open();
+    let a = sphere(&e);
+    let g = ground(&e);
+    click(&mut e, Target::Object(a));
+    shift_click(&mut e, Target::Object(g));
+    assert_eq!((e.selected, e.also.clone()), (Some(a), vec![g]));
+    assert_eq!(e.selection(), vec![a, g]);
+    // Again: out.
+    shift_click(&mut e, Target::Object(g));
+    assert_eq!((e.selected, e.also.clone()), (Some(a), vec![]));
+    // The primary out: the next one leads.
+    shift_click(&mut e, Target::Object(g));
+    shift_click(&mut e, Target::Object(a));
+    assert_eq!((e.selected, e.also.clone()), (Some(g), vec![]));
+    // A plain click clears the rest.
+    shift_click(&mut e, Target::Object(a));
+    click(&mut e, Target::Object(a));
+    assert_eq!((e.selected, e.also.clone()), (Some(a), vec![]));
+    // In the view: Shift+click on the sphere adds it, its group's top.
+    e.set_tool(Some(Tool::Select));
+    e.selected = Some(g);
+    let p = scr(&e, Vec3::new(0.0, 1.0, 0.0));
+    e.on(
+        Input::Down {
+            at: p,
+            button: Button::Primary,
+            mods: shift(),
+        },
+        None,
+    );
+    up(&mut e, p);
+    assert_eq!(e.selection(), vec![g, a]);
+    assert!(!e.busy(), "no drag starts");
+    assert_eq!(obj(&e, a).at.pos, Vec3::new(0.0, 1.0, 0.0));
+    // A plain click in the view (here on the primary's body) selects
+    // just that.
+    e.lead(a);
+    assert_eq!(e.selection(), vec![a, g]);
+    let body = (p.0 - 10.0, p.1 - 10.0);
+    e.on(down(body), None);
+    up(&mut e, body);
+    assert_eq!(e.selection(), vec![a]);
+    // Off its gizmo, the same.
+    e.select(Some(g));
+    shift_click(&mut e, Target::Object(a));
+    e.lead(a);
+    let off = (p.0 + 25.0, p.1 + 25.0);
+    e.on(down(off), None);
+    up(&mut e, off);
+    assert_eq!(e.selection(), vec![a]);
+    // A plain click on the sky selects nothing.
+    shift_click(&mut e, Target::Object(g));
+    e.on(down((400.0, 30.0)), None);
+    up(&mut e, (400.0, 30.0));
+    assert!(e.selection().is_empty());
+    // Undo past an object drops it from the selection.
+    let n = put_shape(&mut e, Shape::Cube, Transform::default());
+    e.edit(|_| {});
+    e.selected = Some(a);
+    e.also = vec![n];
+    e.edit(|s| s.remove(n));
+    e.prune_selection();
+    assert_eq!(e.selection(), vec![a]);
+}
+
+#[test]
+fn selection_actions_one_step() {
+    type Act = Box<dyn Fn(&mut Editor)>;
+    let acts: Vec<(&str, Act)> = vec![
+        ("delete", Box::new(|e| drop(e.on(plain(Key::Delete), None)))),
+        (
+            "duplicate",
+            Box::new(|e| drop(e.on(key('d', true, false), None))),
+        ),
+        (
+            "hide",
+            Box::new(|e| {
+                let id = e.selected.unwrap();
+                click(e, Target::ObjectMenu(id, ObjectAction::Hide));
+            }),
+        ),
+        (
+            "group",
+            Box::new(|e| drop(e.on(key('g', true, false), None))),
+        ),
+        (
+            "replicate",
+            Box::new(|e| {
+                e.scene_tool = Some(SceneTool::Replicate);
+                press(e, Control::MakeCopies);
+            }),
+        ),
+        (
+            "randomize",
+            Box::new(|e| {
+                e.scene_tool = Some(SceneTool::Randomize);
+                press(e, Control::Scatter);
+            }),
+        ),
+        (
+            "align",
+            Box::new(|e| drop(press(e, Control::AlignTo(0, Edge::Min)))),
+        ),
+    ];
+    for (name, act) in acts {
+        let (mut e, _d) = open();
+        let ids = three(&mut e);
+        let before = scene(&e).clone();
+        let steps = e.undo.len();
+        act(&mut e);
+        assert_eq!(e.undo.len(), steps + 1, "{name}: one step");
+        assert_ne!(scene(&e), &before, "{name} changed the scene");
+        let s = scene(&e);
+        match name {
+            "delete" => {
+                assert!(ids.iter().all(|i| s.get(*i).is_none()));
+                assert!(e.selection().is_empty());
+            }
+            "duplicate" => {
+                assert_eq!(s.objects.len(), before.objects.len() + 3);
+                let sel = e.selection();
+                assert_eq!(sel.len(), 3, "the copies are selected");
+                assert!(sel.iter().all(|i| !ids.contains(i)));
+            }
+            "hide" => assert!(ids.iter().all(|i| !s.get(*i).unwrap().visible)),
+            "group" => {
+                let g = e.selected.unwrap();
+                assert_eq!(s.get(g).unwrap().kind, ObjectKind::Group);
+                assert!(ids.iter().all(|i| s.get(*i).unwrap().parent == Some(g)));
+            }
+            "replicate" => assert_eq!(s.objects.len(), before.objects.len() + 9),
+            "randomize" => {
+                assert!(
+                    ids.iter()
+                        .all(|i| s.get(*i).unwrap().at != before.get(*i).unwrap().at)
+                )
+            }
+            _ => {}
+        }
+        e.undo();
+        assert_eq!(scene(&e), &before, "{name}: undone in one");
+    }
+}
+
+#[test]
+fn decompose_round_trips() {
+    for t in [
+        Transform::default(),
+        at(
+            Vec3::new(1.0, -2.0, 3.0),
+            Vec3::new(10.0, 20.0, 30.0),
+            Vec3::new(1.0, 2.0, 0.5),
+        ),
+        at(Vec3::ZERO, Vec3::new(-70.0, 135.0, 5.0), Vec3::splat(3.0)),
+        at(
+            Vec3::X,
+            Vec3::new(0.0, 0.0, 90.0),
+            Vec3::new(-1.0, 1.0, 1.0),
+        ),
+    ] {
+        let back = decompose(t.matrix());
+        assert!(near_m(back.matrix(), t.matrix()), "{t:?} -> {back:?}");
+    }
+}
+
+#[test]
+fn group_keeps_world_placement() {
+    let (mut e, _d) = open();
+    let s = e.scene.as_mut().unwrap();
+    s.objects.truncate(1);
+    // A turned, sized cube at the top.
+    let a = s.add(
+        ObjectKind::Shape(Shape::Cube),
+        at(
+            Vec3::new(2.0, 1.0, 0.0),
+            Vec3::new(10.0, 20.0, 30.0),
+            Vec3::new(1.0, 2.0, 1.0),
+        ),
+        Material::default(),
+    );
+    // A sphere inside a turned, sized group.
+    let old = s.add(
+        ObjectKind::Group,
+        at(
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 45.0, 0.0),
+            Vec3::splat(2.0),
+        ),
+        Material::default(),
+    );
+    let b = s.add(
+        ObjectKind::Shape(Shape::Sphere),
+        at(
+            Vec3::new(-2.0, 0.0, 0.0),
+            Vec3::new(5.0, 10.0, 15.0),
+            Vec3::new(1.0, 0.5, 2.0),
+        ),
+        Material::default(),
+    );
+    s.get_mut(b).unwrap().parent = Some(old);
+    let first = s.objects.iter().position(|o| o.id == a).unwrap();
+    let w = [s.world_matrix(a), s.world_matrix(b)];
+    let union = |s: &Scene| {
+        let (p, q) = (world_bounds(s, a).unwrap(), world_bounds(s, b).unwrap());
+        (p.0.min(q.0), p.1.max(q.1))
+    };
+    let (lo, hi) = union(s);
+    e.selected = Some(b);
+    e.also = vec![a];
+    let steps = e.undo.len();
+    e.group_selection();
+    assert_eq!(e.undo.len(), steps + 1);
+    let s = scene(&e);
+    let g = e.selected.expect("the group is selected");
+    assert!(e.also.is_empty());
+    assert_eq!(s.objects[first].id, g, "where the first selected was");
+    let go = s.get(g).unwrap();
+    assert_eq!(go.name, "Group");
+    assert_eq!(go.parent, None);
+    assert!((go.at.pos - (lo + hi) / 2.0).length() < 1e-5);
+    assert_eq!((go.at.turn, go.at.size), (Vec3::ZERO, Vec3::ONE));
+    for (id, w) in [a, b].into_iter().zip(w) {
+        assert_eq!(s.get(id).unwrap().parent, Some(g));
+        assert!(near_m(s.world_matrix(id), w), "{id} moved");
+    }
+    // A top-level thing keeps its own turn and size exactly.
+    assert_eq!(s.get(a).unwrap().at.turn, Vec3::new(10.0, 20.0, 30.0));
+    assert_eq!(s.get(a).unwrap().at.size, Vec3::new(1.0, 2.0, 1.0));
+    assert_eq!(s.children(old), Vec::<u64>::new(), "it left its old group");
+    // One thing alone doesn't group.
+    let n = scene(&e).objects.len();
+    e.also.clear();
+    e.group_selection();
+    assert_eq!(scene(&e).objects.len(), n);
+}
+
+#[test]
+fn ungroup_bakes_transform() {
+    let (mut e, _d) = open();
+    let (g, c) = grouped(&mut e);
+    let s = e.scene.as_mut().unwrap();
+    let d = s.add(
+        ObjectKind::Shape(Shape::Cube),
+        at(
+            Vec3::new(0.0, 1.0, 1.0),
+            Vec3::new(0.0, 0.0, 30.0),
+            Vec3::splat(0.5),
+        ),
+        Material::default(),
+    );
+    s.get_mut(d).unwrap().parent = Some(g);
+    // The group sits in another, moved one.
+    let outer = s.add(
+        ObjectKind::Group,
+        at(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::ONE),
+        Material::default(),
+    );
+    s.get_mut(g).unwrap().parent = Some(outer);
+    let w = [s.world_matrix(c), s.world_matrix(d)];
+    let steps = e.undo.len();
+    e.ungroup(g);
+    assert_eq!(e.undo.len(), steps + 1);
+    let s = scene(&e);
+    assert!(s.get(g).is_none(), "the group is gone");
+    for (id, w) in [c, d].into_iter().zip(w) {
+        assert_eq!(s.get(id).unwrap().parent, Some(outer), "into its parent");
+        assert!(near_m(s.world_matrix(id), w), "{id} moved");
+    }
+    assert_eq!(e.selection(), vec![c, d]);
+    // A plain move bakes exactly.
+    e.ungroup(outer);
+    let s = scene(&e);
+    assert_eq!(s.get(c).unwrap().parent, None);
+    assert!(near_m(s.world_matrix(c), w[0]));
+    // Not a group: nothing.
+    let n = e.undo.len();
+    e.ungroup(c);
+    assert_eq!(e.undo.len(), n);
+}
+
+#[test]
+fn replicate_steps() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    let start = at(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 10.0, 0.0),
+        Vec3::new(1.0, 2.0, 1.0),
+    );
+    e.scene.as_mut().unwrap().get_mut(id).unwrap().at = start.clone();
+    let n = scene(&e).objects.len();
+    let step = at(
+        Vec3::new(1.0, 0.0, 2.0),
+        Vec3::new(0.0, 30.0, 0.0),
+        Vec3::new(1.5, 1.0, 0.5),
+    );
+    let steps = e.undo.len();
+    e.replicate(id, 3, step.clone());
+    assert_eq!(e.undo.len(), steps + 1);
+    let s = scene(&e);
+    assert_eq!(s.objects.len(), n + 3);
+    for k in 1..=3 {
+        let o = &s.objects[n + k - 1];
+        let kf = k as f32;
+        assert!((o.at.pos - (start.pos + kf * step.pos)).length() < 1e-5);
+        assert!((o.at.turn - (start.turn + kf * step.turn)).length() < 1e-4);
+        let size = start.size * Vec3::new(1.5f32.powi(k as i32), 1.0, 0.5f32.powi(k as i32));
+        assert!((o.at.size - size).length() < 1e-5, "{} {size}", o.at.size);
+        assert_eq!(o.material, obj(&e, id).material);
+    }
+    // A group replicates whole.
+    let (g, c) = grouped(&mut e);
+    e.replicate(g, 2, step);
+    let s = scene(&e);
+    let groups: Vec<_> = s
+        .objects
+        .iter()
+        .filter(|o| o.kind == ObjectKind::Group)
+        .collect();
+    assert_eq!(groups.len(), 3);
+    for o in &groups[1..] {
+        let kids = s.children(o.id);
+        assert_eq!(kids.len(), 1, "a deep copy");
+        assert_eq!(s.get(kids[0]).unwrap().at, obj(&e, c).at);
+    }
+    // The pill's settings, on the whole selection.
+    e.select(Some(c));
+    e.replicate.copies = 2;
+    let n = scene(&e).objects.len();
+    press(&mut e, Control::MakeCopies);
+    assert_eq!(scene(&e).objects.len(), n + 2);
+    assert_eq!(
+        scene(&e).objects.last().unwrap().parent,
+        Some(g),
+        "a child's copies stay in its group"
+    );
+}
+
+#[test]
+fn align_left_and_center_y() {
+    let (mut e, _d) = open();
+    let [a, b, c] = three(&mut e);
+    // A group in the selection aligns by its union.
+    let s = e.scene.as_mut().unwrap();
+    let g = s.add(
+        ObjectKind::Group,
+        at(Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO, Vec3::splat(2.0)),
+        Material::default(),
+    );
+    let k = s.add(
+        ObjectKind::Shape(Shape::Cube),
+        at(Vec3::new(3.0, 2.0, 0.0), Vec3::ZERO, Vec3::splat(0.5)),
+        Material::default(),
+    );
+    s.get_mut(k).unwrap().parent = Some(g);
+    e.also.push(g);
+    let bounds = |e: &Editor, id| world_bounds(scene(e), id).unwrap();
+    let a0 = bounds(&e, a);
+    e.align(0, Edge::Min);
+    for id in [b, c, g] {
+        assert!((bounds(&e, id).0.x - a0.0.x).abs() < 1e-4, "{id} left");
+    }
+    let mid = |p: (Vec3, Vec3)| (p.0 + p.1) / 2.0;
+    e.align(1, Edge::Center);
+    for id in [b, c, g] {
+        assert!(
+            (mid(bounds(&e, id)).y - mid(a0).y).abs() < 1e-4,
+            "{id} middle"
+        );
+        assert!(
+            (bounds(&e, id).0.x - a0.0.x).abs() < 1e-4,
+            "{id} still left"
+        );
+    }
+    assert_eq!(bounds(&e, a), a0, "the primary stays");
+    e.align(2, Edge::Max);
+    assert!((bounds(&e, b).1.z - a0.1.z).abs() < 1e-4, "front");
+}
+
+#[test]
+fn randomize_seeded() {
+    let (mut e, _d) = open();
+    let ids = three(&mut e);
+    let before = scene(&e).clone();
+    let amounts = [2.0, 0.5, 0.4];
+    e.randomize(amounts, 7);
+    let once = scene(&e).clone();
+    e.undo();
+    e.randomize(amounts, 7);
+    assert_eq!(scene(&e), &once, "same seed, same scatter");
+    e.undo();
+    e.randomize(amounts, 8);
+    assert_ne!(scene(&e), &once, "another seed, another scatter");
+    for id in ids {
+        let (was, now) = (&before.get(id).unwrap().at, &once.get(id).unwrap().at);
+        assert!((now.pos - was.pos).abs().max_element() <= 2.0 + 1e-5);
+        assert!((now.turn - was.turn).abs().max_element() <= 90.0 + 1e-4);
+        let k = now.size / was.size;
+        assert!(
+            k.min_element() >= 0.8 - 1e-5 && k.max_element() <= 1.2 + 1e-5,
+            "{k}"
+        );
+        assert!(now.pos != was.pos && now.turn != was.turn && now.size != was.size);
+    }
+    // Nothing to scatter: no step.
+    e.undo();
+    let n = e.undo.len();
+    e.randomize([0.0; 3], 7);
+    assert_eq!(e.undo.len(), n);
+    // The pill's settings.
+    e.scatter.amounts = amounts;
+    e.scatter.seed = 7;
+    press(&mut e, Control::Scatter);
+    assert_eq!(scene(&e), &once);
+    type_in(&mut e, Control::ScatterSeed, "12");
+    assert_eq!(e.scatter.seed, 12);
+    assert_eq!(scene(&e), &once, "a setting isn't a scene change");
+}
+
+#[test]
+fn ctrl_g_groups() {
+    let (mut e, _d) = open();
+    let a = sphere(&e);
+    let b = put_shape(&mut e, Shape::Cube, Transform::default());
+    click(&mut e, Target::Object(a));
+    shift_click(&mut e, Target::Object(b));
+    e.on(key('g', true, false), None);
+    let g = e.selected.unwrap();
+    assert_eq!(obj(&e, g).kind, ObjectKind::Group);
+    assert_eq!(scene(&e).children(g), vec![a, b]);
+    e.on(key('g', true, true), None);
+    assert!(scene(&e).get(g).is_none());
+    assert_eq!(obj(&e, a).parent, None);
+    assert_eq!(e.selection(), vec![a, b]);
+    // From the menu too.
+    click(&mut e, Target::ObjectMenu(a, ObjectAction::Group));
+    let g = e.selected.unwrap();
+    assert_eq!(scene(&e).children(g), vec![a, b]);
+    click(&mut e, Target::ObjectMenu(g, ObjectAction::Ungroup));
+    assert!(scene(&e).get(g).is_none());
+}
+
+#[test]
+fn replicate_and_randomize_pills_open_and_close() {
+    let (mut e, _d) = open();
+    let a = sphere(&e);
+    let g = ground(&e);
+    e.select(Some(g));
+    // From the menu of something not selected: it alone.
+    click(&mut e, Target::ObjectMenu(a, ObjectAction::Replicate));
+    assert_eq!(e.scene_tool, Some(SceneTool::Replicate));
+    assert_eq!(e.selection(), vec![a]);
+    type_in(&mut e, Control::Copies, "4");
+    assert_eq!(e.replicate.copies, 4);
+    type_in(&mut e, Control::RepMove(1), "0.5");
+    assert_eq!(e.replicate.step.pos.y, 0.5);
+    e.on(esc(), None);
+    assert_eq!(e.scene_tool, None, "Esc closes it");
+    assert_eq!(e.tool, Some(Tool::Select), "before the tool");
+    click(&mut e, Target::ObjectMenu(a, ObjectAction::Randomize));
+    assert_eq!(e.scene_tool, Some(SceneTool::Randomize));
+    // A press on the view closes it.
+    e.on(down((5.0, 5.0)), None);
+    up(&mut e, (5.0, 5.0));
+    assert_eq!(e.scene_tool, None);
 }

@@ -490,7 +490,7 @@ impl Editor {
             return false;
         };
         if self.selected != Some(id) {
-            self.selected = Some(id);
+            self.select(Some(id));
             return false;
         }
         if !self.begin_stroke(id) {

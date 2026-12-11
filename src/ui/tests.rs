@@ -163,6 +163,8 @@ fn object_menu_order() {
         texts(&s),
         [
             "Duplicate",
+            "Replicate…",
+            "Randomize…",
             "Rename",
             "Hide",
             "Edit material",
@@ -170,17 +172,25 @@ fn object_menu_order() {
             "Delete"
         ]
     );
-    for a in ObjectAction::MENU {
+    for a in ObjectAction::menu(&ObjectKind::Shape(Shape::Sphere), false) {
         assert!(has(&s, Target::ObjectMenu(id, a)), "{a:?}");
     }
     e.scene.as_mut().unwrap().get_mut(id).unwrap().visible = false;
-    assert_eq!(texts(&build(&e, WIN))[2], "Show");
+    assert_eq!(texts(&build(&e, WIN))[4], "Show");
     // Ground: no Export…; a light: neither Edit material nor Export….
     let g = shape_id(&e, Shape::Ground);
     e.menu = Some(Target::Object(g));
     assert_eq!(
         texts(&build(&e, WIN)),
-        ["Duplicate", "Rename", "Hide", "Edit material", "Delete"]
+        [
+            "Duplicate",
+            "Replicate…",
+            "Randomize…",
+            "Rename",
+            "Hide",
+            "Edit material",
+            "Delete"
+        ]
     );
     let l = e.scene.as_mut().unwrap().add(
         ObjectKind::Light(crate::scene::Lamp::point([1.0; 3], 5.0, 20.0)),
@@ -438,6 +448,26 @@ fn every_bead_and_pill_is_inside_the_oval() {
         states.push(Box::new(move |e| e.menu = Some(Target::Object(id))));
         states.push(Box::new(move |e| {
             e.renaming = Some((RenameOf::Object(id), "Ball".into()))
+        }));
+        // Many selected (the Align row) on the tallest pill, the group
+        // menu, and the Replicate and Randomize pills.
+        states.push(Box::new(move |e| {
+            e.renaming = None;
+            e.menu = None;
+            e.set_tool(Some(Tool::Select));
+            e.selected = Some(text);
+            e.also = vec![id, torus, light];
+        }));
+        states.push(Box::new(move |e| e.menu = Some(Target::Object(id))));
+        states.push(Box::new(|e| {
+            e.menu = None;
+            e.scene_tool = Some(SceneTool::Replicate);
+        }));
+        states.push(Box::new(|e| e.scene_tool = Some(SceneTool::Randomize)));
+        states.push(Box::new(|e| {
+            e.selected = None;
+            e.also.clear();
+            e.scene_tool = Some(SceneTool::Replicate);
         }));
         for (n, st) in states.iter().enumerate() {
             st(&mut e);
@@ -1547,4 +1577,153 @@ fn group_timing() {
         std::hint::black_box(build(&e, WIN));
     }
     println!("bead build: {:?} / frame", t.elapsed() / n);
+}
+
+// ---- Multi-select and the scene tools (stage 4a) --------------------------------
+
+#[test]
+fn group_menu_items() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    let g = shape_id(&e, Shape::Ground);
+    // Two selected, and the menu is on one of them: Group.
+    e.selected = Some(id);
+    e.also = vec![g];
+    e.menu = Some(Target::Object(id));
+    let s = build(&e, WIN);
+    in_order(&s, &["Duplicate", "Group", "Replicate…", "Randomize…"]);
+    assert!(has(&s, Target::ObjectMenu(id, ObjectAction::Group)));
+    assert!(!texts(&s).iter().any(|t| t == "Ungroup"));
+    // On something outside the selection: no Group.
+    let l = e.scene.as_mut().unwrap().add(
+        ObjectKind::Light(crate::scene::Lamp::point([1.0; 3], 5.0, 20.0)),
+        Default::default(),
+        Material::default(),
+    );
+    e.menu = Some(Target::Object(l));
+    assert_eq!(
+        texts(&build(&e, WIN)),
+        ["Duplicate", "Rename", "Hide", "Delete"]
+    );
+    // A group: Ungroup, Replicate… and Randomize…, no material.
+    let grp =
+        e.scene
+            .as_mut()
+            .unwrap()
+            .add(ObjectKind::Group, Default::default(), Material::default());
+    e.selected = None;
+    e.also.clear();
+    e.menu = Some(Target::Object(grp));
+    assert_eq!(
+        texts(&build(&e, WIN)),
+        [
+            "Duplicate",
+            "Ungroup",
+            "Replicate…",
+            "Randomize…",
+            "Rename",
+            "Hide",
+            "Delete"
+        ]
+    );
+}
+
+#[test]
+fn align_row_with_two_or_more() {
+    let (mut e, _d) = open();
+    let id = sphere(&e);
+    e.set_tool(Some(Tool::Select));
+    e.selected = Some(id);
+    let s = build(&e, WIN);
+    assert!(!texts(&s).iter().any(|t| t == "Align"));
+    e.also = vec![shape_id(&e, Shape::Ground)];
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Sphere", "Position", "Align", "Left", "Center X", "Right", "Bottom", "Center Y",
+            "Top", "Back", "Center Z", "Front",
+        ],
+    );
+    use crate::editor::scene_tools::Edge;
+    for axis in 0..3 {
+        for edge in [Edge::Min, Edge::Center, Edge::Max] {
+            assert!(has(&s, Target::Control(Control::AlignTo(axis, edge))));
+        }
+    }
+    // Both beads are marked.
+    let marked = s
+        .items
+        .iter()
+        .filter(|i| matches!(i, Item::Bead { selected: true, .. }))
+        .count();
+    assert_eq!(marked, 2);
+}
+
+#[test]
+fn replicate_pill_copy() {
+    let (mut e, _d) = open();
+    e.selected = Some(sphere(&e));
+    e.scene_tool = Some(SceneTool::Replicate);
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Copies",
+            "Move",
+            "X ",
+            "Y ",
+            "Z ",
+            "Turn",
+            "X ",
+            "Y ",
+            "Z ",
+            "Size",
+            "X ",
+            "Y ",
+            "Z ",
+            "Make copies",
+        ],
+    );
+    assert!(texts(&s).iter().any(|t| t == "Copies  3"));
+    for c in [
+        Control::Copies,
+        Control::RepMove(0),
+        Control::RepMove(2),
+        Control::RepTurn(1),
+        Control::RepSize(0),
+        Control::RepSize(2),
+        Control::MakeCopies,
+    ] {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
+    // It replaces the tool's pill.
+    assert!(!has(&s, Target::Control(Control::PosX)));
+}
+
+#[test]
+fn randomize_pill_copy() {
+    let (mut e, _d) = open();
+    e.selected = Some(sphere(&e));
+    e.scene_tool = Some(SceneTool::Randomize);
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Move amount",
+            "Turn amount",
+            "Size amount",
+            "Seed",
+            "Scatter",
+        ],
+    );
+    for c in [
+        Control::ScatterMove,
+        Control::ScatterTurn,
+        Control::ScatterSize,
+        Control::ScatterSeed,
+        Control::Scatter,
+    ] {
+        assert!(has(&s, Target::Control(c)), "{c:?}");
+    }
 }

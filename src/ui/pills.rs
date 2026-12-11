@@ -3,8 +3,8 @@
 
 use crate::{
     editor::{
-        AddItem, ColourFor, Control, Editor, FONT_ROWS, MaterialFor, ObjectAction, RENDER_SIZES,
-        Side, Target, Tool, colour,
+        AddItem, ColourFor, Control, Edge, Editor, FONT_ROWS, MaterialFor, ObjectAction,
+        RENDER_SIZES, SceneTool, Side, Target, Tool, colour,
         terrain_edit::{RESOLUTIONS, band},
         text_edit::{font_name, solid},
     },
@@ -47,6 +47,19 @@ const ALIGNS: [(Align, &str); 3] = [
     (Align::Left, "Left"),
     (Align::Center, "Center"),
     (Align::Right, "Right"),
+];
+
+/// The Align row's chips: (axis, edge, name).
+const ALIGN_TO: [(usize, Edge, &str); 9] = [
+    (0, Edge::Min, "Left"),
+    (0, Edge::Center, "Center X"),
+    (0, Edge::Max, "Right"),
+    (1, Edge::Min, "Bottom"),
+    (1, Edge::Center, "Center Y"),
+    (1, Edge::Max, "Top"),
+    (2, Edge::Min, "Back"),
+    (2, Edge::Center, "Center Z"),
+    (2, Edge::Max, "Front"),
 ];
 
 /// Characters of a text shown in its row.
@@ -258,6 +271,21 @@ impl B<'_> {
                 "",
             ));
         }
+        // Two or more selected: line them up with this one.
+        let many = ed.selection().len() >= 2;
+        if many {
+            rows.push(Row::ChipLines(
+                "Align",
+                ALIGN_TO
+                    .iter()
+                    .map(|(axis, edge, name)| {
+                        let t = Target::Control(Control::AlignTo(*axis, *edge));
+                        (name.to_string(), t, false)
+                    })
+                    .collect(),
+                CHIPS_PER_LINE,
+            ));
+        }
         match &o.kind {
             ObjectKind::Light(_) => {
                 rows.push(num(ed, Control::LightStrength, "Strength", ""));
@@ -276,7 +304,7 @@ impl B<'_> {
                 ));
             }
         }
-        let w = if solid(&o.kind).is_some() {
+        let w = if solid(&o.kind).is_some() || many {
             300.0
         } else {
             270.0
@@ -380,6 +408,37 @@ impl B<'_> {
             (Control::SnowLine, "Snow line", ""),
         ]));
         self.stack(Place::Beside(at), 300.0, rows);
+    }
+
+    /// The Replicate or Randomize pill: its settings, then its button,
+    /// for the whole selection.
+    pub(super) fn scene_tool_pill(&mut self, t: SceneTool, place: Place) {
+        let ed = self.ed;
+        let rows = match t {
+            SceneTool::Replicate => {
+                let axes = |c: fn(usize) -> Control| [c(0), c(1), c(2)];
+                vec![
+                    num(ed, Control::Copies, "Copies", ""),
+                    Row::Triple("Move", axes(Control::RepMove), ""),
+                    Row::Triple("Turn", axes(Control::RepTurn), "°"),
+                    Row::Triple("Size", axes(Control::RepSize), "×"),
+                    button("Make copies", Control::MakeCopies),
+                ]
+            }
+            SceneTool::Randomize => vec![
+                num(ed, Control::ScatterMove, "Move amount", ""),
+                num(ed, Control::ScatterTurn, "Turn amount", ""),
+                num(ed, Control::ScatterSize, "Size amount", ""),
+                num(ed, Control::ScatterSeed, "Seed", ""),
+                button("Scatter", Control::Scatter),
+            ],
+        };
+        let w = if t == SceneTool::Replicate {
+            300.0
+        } else {
+            220.0
+        };
+        self.stack(place, w, rows);
     }
 
     fn camera_pill(&mut self, at: (f32, f32)) {
