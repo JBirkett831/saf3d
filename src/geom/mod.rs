@@ -150,14 +150,16 @@ fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
     f(guard.get_or_insert_with(Cache::default))
 }
 
-/// The geometry of `kind`: `None` for lights, and for a logo, picture or
+/// The geometry of `kind`: `None` for lights, groups and (until models
+/// load) models, and for a logo, picture or
 /// terrain whose asset is missing or can't be read. Texts, logos, pictures
 /// and terrains are built once and cached by `geom_key`; the cache keeps
 /// the most recently used, up to 128 of them and 8M triangles.
 pub fn geom_of(kind: &ObjectKind) -> Option<Geom> {
     match kind {
         ObjectKind::Shape(s) => return Some(Geom::Prim(*s)),
-        ObjectKind::Light(_) => return None,
+        // shortcut: models get geometry with the model loader (stage 4a task 7).
+        ObjectKind::Light(_) | ObjectKind::Group | ObjectKind::Model(_) => return None,
         _ => {}
     }
     let key = geom_key(kind)?;
@@ -216,7 +218,9 @@ fn build(kind: &ObjectKind, key: u64) -> Option<Geom> {
             let heights = crate::terrain::load(&t.heights)?;
             mesh(terrain_mesh::terrain_mesh(&heights))
         }
-        ObjectKind::Shape(_) | ObjectKind::Light(_) => return None,
+        ObjectKind::Shape(_) | ObjectKind::Light(_) | ObjectKind::Group | ObjectKind::Model(_) => {
+            return None;
+        }
     })
 }
 
@@ -227,6 +231,7 @@ pub fn missing_assets(scene: &Scene) -> bool {
         ObjectKind::Logo(l) => assets::path(&l.asset).is_none(),
         ObjectKind::Picture(p) => assets::path(&p.asset).is_none(),
         ObjectKind::Terrain(t) => assets::path(&t.heights).is_none(),
+        ObjectKind::Model(m) => assets::path(&m.asset).is_none(),
         _ => false,
     })
 }

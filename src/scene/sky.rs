@@ -19,6 +19,28 @@ pub struct Sky {
     pub cloud_scale: f32,
     pub cloud_colour: Rgb,
     pub ambient: f32,
+    /// Hours 0..24 that placed the sun; `None`: the sun is set by azimuth
+    /// and elevation alone.
+    #[serde(default)]
+    pub time: Option<f32>,
+    /// Sun halo 0..1.
+    #[serde(default)]
+    pub glow: f32,
+    #[serde(default)]
+    pub moon: bool,
+    /// 0 new .. 1 full.
+    #[serde(default)]
+    pub moon_phase: f32,
+    #[serde(default)]
+    pub stars: bool,
+    /// 0..1.
+    #[serde(default)]
+    pub star_density: f32,
+    #[serde(default)]
+    pub rainbow: bool,
+    /// 0..1.
+    #[serde(default)]
+    pub rainbow_strength: f32,
 }
 
 impl Default for Sky {
@@ -40,6 +62,25 @@ impl Default for Sky {
             cloud_scale: 1.0,
             cloud_colour: [1.0; 3],
             ambient: 0.25,
+            time: None,
+            glow: 0.0,
+            moon: false,
+            moon_phase: 0.0,
+            stars: false,
+            star_density: 0.0,
+            rainbow: false,
+            rainbow_strength: 0.0,
         }
+    }
+}
+
+impl Sky {
+    /// Places the sun for hour `t` (0..24): up in the east at 6, highest
+    /// (60°) at 12, down in the west at 18, below the horizon at night.
+    pub fn set_time(&mut self, t: f32) {
+        let t = t.clamp(0.0, 24.0);
+        self.time = Some(t);
+        self.sun_elevation = 60.0 * (std::f32::consts::PI * (t - 6.0) / 12.0).sin();
+        self.sun_azimuth = (15.0 * t).rem_euclid(360.0);
     }
 }

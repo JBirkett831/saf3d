@@ -1,4 +1,4 @@
-//! Pictures and SVGs a scene uses, kept in one folder beside the scenes.
+//! Pictures, SVGs and models a scene uses, kept in one folder beside the scenes.
 //! Files are named by content (`<hash>-<length>.<ext>`), written once and
 //! never changed, so scenes only need to remember the name.
 
@@ -35,7 +35,7 @@ pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// Keeps `bytes` in the asset folder and returns the file name.
 pub fn put(bytes: &[u8], ext: &str) -> io::Result<String> {
-    if !matches!(ext, "svg" | "png") {
+    if !is_asset_ext(ext) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad extension"));
     }
     let name = format!("{:016x}-{}.{ext}", fnv1a(bytes), bytes.len());
@@ -63,7 +63,12 @@ pub fn touch(name: &str) -> io::Result<()> {
         .set_modified(SystemTime::now())
 }
 
-/// `<16 hex>-<digits>.svg|png`: no folders, no `..`.
+/// The kinds of file kept: logos, pictures and terrain heights, models.
+fn is_asset_ext(ext: &str) -> bool {
+    matches!(ext, "svg" | "png" | "obj" | "glb" | "gltf")
+}
+
+/// `<16 hex>-<digits>.<svg|png|obj|glb|gltf>`: no folders, no `..`.
 fn is_asset_name(name: &str) -> bool {
     let Some((stem, ext)) = name.rsplit_once('.') else {
         return false;
@@ -71,7 +76,7 @@ fn is_asset_name(name: &str) -> bool {
     let Some((hash, len)) = stem.split_once('-') else {
         return false;
     };
-    matches!(ext, "svg" | "png")
+    is_asset_ext(ext)
         && hash.len() == 16
         && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         && !len.is_empty()
@@ -197,6 +202,20 @@ mod tests {
         assert!(a.contains("-5."));
         assert_ne!(a, put(b"hellp", "png").unwrap());
         assert_eq!(std::fs::read(path(&a).unwrap()).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn put_keeps_models_and_refuses_other_kinds() {
+        test_dir();
+        for ext in ["obj", "glb", "gltf"] {
+            let n = put(format!("model {ext}").as_bytes(), ext).unwrap();
+            assert!(n.ends_with(&format!(".{ext}")), "{n}");
+            assert!(path(&n).is_some(), "{n}");
+        }
+        for ext in ["jpg", "mtl", "", "png/x"] {
+            assert!(put(b"x", ext).is_err(), "{ext}");
+        }
+        assert_eq!(path("0000000000000000-1.mtl"), None);
     }
 
     #[test]

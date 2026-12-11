@@ -1,12 +1,16 @@
 //! The scene model: pure data, no rendering.
 
+pub mod effects;
+pub mod lights;
 pub mod material;
 pub mod presets;
 pub mod sky;
 pub mod terrain;
 pub mod text;
 
+pub use effects::Effects;
 use glam::{Mat3, Mat4, Vec3};
+pub use lights::{Gel, Lamp, LampShape};
 pub use material::{Material, Pattern, Rgb};
 use serde::{Deserialize, Serialize};
 pub use sky::Sky;
@@ -28,11 +32,12 @@ pub enum Shape {
     Water,
 }
 
+/// One part of a model file in the asset folder.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PointLight {
-    pub colour: Rgb,
-    pub strength: f32,
-    pub range: f32,
+pub struct ModelSpec {
+    /// An `.obj`, `.glb` or `.gltf` asset.
+    pub asset: String,
+    pub part: u32,
 }
 
 // A terrain carries three materials; objects are few, so the size is fine.
@@ -40,17 +45,20 @@ pub struct PointLight {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ObjectKind {
     Shape(Shape),
-    Light(PointLight),
+    Light(Lamp),
     Text(TextSpec),
     Logo(LogoSpec),
     Picture(PictureSpec),
     Terrain(TerrainSpec),
+    /// No geometry: its Transform carries its children.
+    Group,
+    Model(ModelSpec),
 }
 
 impl ObjectKind {
-    /// Everything but a light has a surface and a material.
+    /// Everything but a light or a group has a surface and a material.
     pub fn is_body(&self) -> bool {
-        !matches!(self, ObjectKind::Light(_))
+        !matches!(self, ObjectKind::Light(_) | ObjectKind::Group)
     }
 }
 
@@ -106,6 +114,9 @@ pub struct Object {
     pub at: Transform,
     pub material: Material,
     pub visible: bool,
+    /// The group this object is in; its Transform is then local to it.
+    #[serde(default)]
+    pub parent: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -191,6 +202,8 @@ pub struct Scene {
     pub render_size: (u32, u32),
     pub quality: Quality,
     #[serde(default)]
+    pub effects: Effects,
+    #[serde(default)]
     next_id: u64,
 }
 
@@ -202,6 +215,7 @@ impl Scene {
             ObjectKind::Logo(l) => Some(l.asset.as_str()),
             ObjectKind::Picture(p) => Some(p.asset.as_str()),
             ObjectKind::Terrain(t) => Some(t.heights.as_str()),
+            ObjectKind::Model(m) => Some(m.asset.as_str()),
             _ => None,
         })
     }
@@ -217,6 +231,8 @@ impl Scene {
             ObjectKind::Logo(_) => "Logo".to_string(),
             ObjectKind::Picture(_) => "Picture".to_string(),
             ObjectKind::Terrain(_) => "Terrain".to_string(),
+            ObjectKind::Group => "Group".to_string(),
+            ObjectKind::Model(_) => "Model".to_string(),
         };
         self.objects.push(Object {
             id,
@@ -225,6 +241,7 @@ impl Scene {
             at,
             material,
             visible: true,
+            parent: None,
         });
         id
     }
@@ -237,18 +254,102 @@ impl Scene {
         self.objects.iter_mut().find(|o| o.id == id)
     }
 
-    pub fn remove(&mut self, id: u64) {
-        self.objects.retain(|o| o.id != id);
+    /// `id`'s parent, if that is another object that exists.
+    fn parent_of(&self, id: u64) -> Option<u64> {
+        let p = self.get(id)?.parent?;
+        (p != id && self.get(p).is_some()).then_some(p)
     }
 
+    /// `id`, then its parent, and so on up to the top. A missing parent or
+    /// a cycle ends the chain there.
+    fn ancestry(&self, id: u64) -> Vec<u64> {
+        let mut chain = vec![id];
+        while let Some(p) = self.parent_of(*chain.last().expect("not empty")) {
+            if chain.contains(&p) {
+                break;
+            }
+            chain.push(p);
+        }
+        chain
+    }
+
+    /// Object space to world through every group above `id`. Identity if
+    /// `id` is missing.
+    pub fn world_matrix(&self, id: u64) -> Mat4 {
+        self.ancestry(id)
+            .iter()
+            .filter_map(|a| self.get(*a))
+            .fold(Mat4::IDENTITY, |m, o| o.at.matrix() * m)
+    }
+
+    /// The group (or object) at the top of `id`'s chain.
+    pub fn top_level(&self, id: u64) -> u64 {
+        *self.ancestry(id).last().expect("not empty")
+    }
+
+    /// The objects directly in group `id`, in scene order.
+    pub fn children(&self, id: u64) -> Vec<u64> {
+        self.objects
+            .iter()
+            .filter(|o| o.parent == Some(id) && o.id != id)
+            .map(|o| o.id)
+            .collect()
+    }
+
+    /// Everything under `id`, nearest first; each once, even in a cycle.
+    pub fn descendants(&self, id: u64) -> Vec<u64> {
+        let mut out: Vec<u64> = Vec::new();
+        let mut i = 0;
+        let mut next = self.children(id);
+        loop {
+            for c in next {
+                if c != id && !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+            let Some(&at) = out.get(i) else {
+                return out;
+            };
+            i += 1;
+            next = self.children(at);
+        }
+    }
+
+    /// Removes `id` and everything under it.
+    pub fn remove(&mut self, id: u64) {
+        let mut gone = self.descendants(id);
+        gone.push(id);
+        self.objects.retain(|o| !gone.contains(&o.id));
+    }
+
+    /// Copies `id` and everything under it, with new ids and the same
+    /// structure; the copy sits beside the original, 1 along x. Returns the
+    /// copy of `id`.
     pub fn duplicate(&mut self, id: u64) -> Option<u64> {
-        let mut o = self.get(id)?.clone();
-        o.id = self.next_id;
-        self.next_id += 1;
-        o.name = format!("{} copy", o.name);
-        o.at.pos.x += 1.0;
-        let new = o.id;
-        self.objects.push(o);
+        let top = self.get(id)?.clone();
+        let mut copies = vec![top];
+        for d in self.descendants(id) {
+            copies.extend(self.get(d).cloned());
+        }
+        let ids: Vec<(u64, u64)> = copies
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (o.id, self.next_id + i as u64))
+            .collect();
+        self.next_id += copies.len() as u64;
+        for (i, o) in copies.iter_mut().enumerate() {
+            o.id = ids[i].1;
+            if i > 0 {
+                o.parent = o
+                    .parent
+                    .and_then(|p| ids.iter().find(|(old, _)| *old == p).map(|(_, n)| *n));
+            }
+        }
+        let new = &mut copies[0];
+        new.name = format!("{} copy", new.name);
+        new.at.pos.x += 1.0;
+        let new = new.id;
+        self.objects.extend(copies);
         Some(new)
     }
 
@@ -260,13 +361,13 @@ impl Scene {
         let v: serde_json::Value =
             serde_json::from_str(s).map_err(|e| SceneError::Damaged(e.to_string()))?;
         if let Some(ver) = v.get("version").and_then(|x| x.as_u64())
-            && ver > 3
+            && ver > 4
         {
             return Err(SceneError::NewerVersion(ver.min(u64::from(u32::MAX)) as u32));
         }
         let mut sc: Scene =
             serde_json::from_value(v).map_err(|e| SceneError::Damaged(e.to_string()))?;
-        sc.version = 3;
+        sc.version = 4;
         let min_next = sc.objects.iter().map(|o| o.id + 1).max().unwrap_or(0);
         sc.next_id = sc.next_id.max(min_next);
         Ok(sc)
@@ -275,13 +376,14 @@ impl Scene {
 
 pub fn new_scene() -> Scene {
     let mut s = Scene {
-        version: 3,
+        version: 4,
         name: "Untitled scene".to_string(),
         objects: Vec::new(),
         camera: Camera::look_at(Vec3::new(0.0, 2.2, 7.0), Vec3::new(0.0, 1.0, 0.0), 45.0),
         sky: Sky::default(),
         render_size: (1920, 1080),
         quality: Quality::Good,
+        effects: Effects::default(),
         next_id: 1,
     };
     let sand = presets::preset("Sand").expect("Sand preset");

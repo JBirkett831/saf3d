@@ -296,7 +296,7 @@ fn a_newer_scene_is_never_opened() {
     let file = dir.path().join("scenes").join(&id.0).join("scene.json");
     let newer = std::fs::read_to_string(&file)
         .unwrap()
-        .replace("\"version\": 3", "\"version\": 4");
+        .replace("\"version\": 4", "\"version\": 5");
     std::fs::write(&file, &newer).unwrap();
     let mut e = Editor::new(Store::new(dir.path().to_path_buf()));
     assert!(e.recent.is_empty(), "the gallery skips it");
@@ -1678,11 +1678,7 @@ fn object_menus_by_kind() {
         labels(ground(&e)),
         ["Duplicate", "Rename", "Hide", "Edit material", "Delete"]
     );
-    let light = ObjectKind::Light(crate::scene::PointLight {
-        colour: [1.0; 3],
-        strength: 1.0,
-        range: 5.0,
-    });
+    let light = ObjectKind::Light(crate::scene::Lamp::point([1.0; 3], 1.0, 5.0));
     let l: Vec<_> = ObjectAction::menu(&light)
         .into_iter()
         .map(|a| a.label(true))

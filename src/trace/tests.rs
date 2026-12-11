@@ -1127,3 +1127,39 @@ fn terrain_scene_speed() {
     assert!(f.done);
     assert!(mesh + bvh + took < Duration::from_secs(30), "took {took:?}");
 }
+
+/// The stage 3 terrain scene (`terrain_scene_speed`'s), built from
+/// `generate(..)` so it is the same every run.
+fn terrain_scene() -> Scene {
+    let mut s = reference_scene();
+    let h = crate::terrain::generate::generate(crate::terrain::Style::Mountains, 512, 0.5, 1);
+    s.add(
+        terrain_kind(&h, crate::scene::TerrainLook::default()),
+        Transform {
+            pos: Vec3::new(0.0, 0.0, -12.0),
+            size: Vec3::new(10.0, 4.0, 10.0),
+            ..Transform::default()
+        },
+        matte(RED),
+    );
+    s
+}
+
+/// With every new switch off, renders match stage 3 (main b592e85) pixel
+/// for pixel.
+#[test]
+fn defaults_render_identical() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    for (file, s) in [
+        ("ref64.png", reference_scene()),
+        ("terrain64.png", terrain_scene()),
+    ] {
+        let f = quick(&s, (64, 36), Quality::Good);
+        let png = crate::io::png::encode_png(64, 36, &f.rgba);
+        let want = std::fs::read(dir.join(file)).expect("fixture");
+        let (w, h, px) = crate::io::png::decode_png(&want).expect("fixture decodes");
+        assert_eq!((w, h), (64, 36), "{file}");
+        assert!(px == f.rgba, "{file} differs from stage 3");
+        assert!(png == want, "{file} PNG bytes differ");
+    }
+}

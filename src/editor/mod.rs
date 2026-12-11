@@ -23,8 +23,8 @@ use crate::{
         store::{Claim, Id, Recent, Store},
     },
     scene::{
-        Align, BevelStyle, Material, ObjectKind, Pattern, PointLight, Quality, Rgb, Scene, Shape,
-        TextSpec, Transform, presets,
+        Align, BevelStyle, Material, ObjectKind, Pattern, Quality, Rgb, Scene, Shape, TextSpec,
+        Transform, presets,
     },
     terrain,
     trace::{Frame, Prepared, bound, first_hit},
@@ -1118,11 +1118,7 @@ impl Editor {
             AddItem::Picture => return self.out.push(Effect::PickOpen(OpenFor::Picture)),
             AddItem::Terrain => return self.add_terrain(),
             AddItem::Light => (
-                ObjectKind::Light(PointLight {
-                    colour: [1.0; 3],
-                    strength: 1.0,
-                    range: 5.0,
-                }),
+                ObjectKind::Light(crate::scene::Lamp::default()),
                 preset("Plastic"),
             ),
             AddItem::Shape(s) => (

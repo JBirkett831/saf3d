@@ -504,11 +504,7 @@ mod tests {
             Material::default(),
         );
         s.add(
-            ObjectKind::Light(crate::scene::PointLight {
-                colour: [1.0; 3],
-                strength: 1.0,
-                range: 5.0,
-            }),
+            ObjectKind::Light(crate::scene::Lamp::point([1.0; 3], 1.0, 5.0)),
             Transform::default(),
             Material::default(),
         );

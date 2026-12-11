@@ -14,10 +14,10 @@ fn json_round_trip() {
 #[test]
 fn newer_version_refused() {
     let mut s = new_scene();
-    s.version = 4;
+    s.version = 5;
     assert!(matches!(
         Scene::from_json(&s.to_json()),
-        Err(SceneError::NewerVersion(4))
+        Err(SceneError::NewerVersion(5))
     ));
 }
 
@@ -176,29 +176,31 @@ fn presets_all_named_in_order() {
 }
 
 #[test]
-fn v1_scene_loads_and_is_written_back_as_v3() {
+fn v1_scene_loads_and_is_written_back_as_v4() {
     let s = Scene::from_json(include_str!("../../tests/data/v1.json")).unwrap();
-    assert_eq!(s.version, 3);
+    assert_eq!(s.version, 4);
     assert_eq!(s.objects.len(), 2);
-    assert!(s.to_json().contains("\"version\": 3"));
+    assert!(s.to_json().contains("\"version\": 4"));
 }
 
 #[test]
-fn v2_scene_upgrades_to_v3() {
-    let json = new_scene()
-        .to_json()
-        .replace("\"version\": 3", "\"version\": 2");
-    let s = Scene::from_json(&json).unwrap();
-    assert_eq!(s.version, 3);
-    assert!(s.to_json().contains("\"version\": 3"));
+fn v2_and_v3_scenes_upgrade_to_v4() {
+    for old in ["2", "3"] {
+        let json = new_scene()
+            .to_json()
+            .replace("\"version\": 4", &format!("\"version\": {old}"));
+        let s = Scene::from_json(&json).unwrap();
+        assert_eq!(s.version, 4);
+        assert!(s.to_json().contains("\"version\": 4"));
+    }
 }
 
 #[test]
-fn v4_is_newer() {
+fn v5_is_newer() {
     let json = new_scene()
         .to_json()
-        .replace("\"version\": 3", "\"version\": 4");
-    assert_eq!(Scene::from_json(&json), Err(SceneError::NewerVersion(4)));
+        .replace("\"version\": 4", "\"version\": 5");
+    assert_eq!(Scene::from_json(&json), Err(SceneError::NewerVersion(5)));
 }
 
 #[test]
@@ -354,11 +356,7 @@ fn text_defaults() {
 
 #[test]
 fn is_body_excludes_lights_only() {
-    let light = ObjectKind::Light(PointLight {
-        colour: [1.0; 3],
-        strength: 1.0,
-        range: 1.0,
-    });
+    let light = ObjectKind::Light(Lamp::point([1.0; 3], 1.0, 1.0));
     assert!(!light.is_body());
     assert!(ObjectKind::Shape(Shape::Ground).is_body());
     assert!(ObjectKind::Text(TextSpec::default()).is_body());
@@ -369,4 +367,252 @@ fn is_body_excludes_lights_only() {
         })
         .is_body()
     );
+}
+
+#[test]
+fn v3_with_light_loads_as_point_lamp() {
+    // Written by stage 3 (main b592e85): a light as `PointLight`.
+    let s = Scene::from_json(include_str!("../../tests/data/v3-light.json")).unwrap();
+    assert_eq!(s.version, 4);
+    let o = s.objects.last().unwrap();
+    assert_eq!(
+        o.kind,
+        ObjectKind::Light(Lamp::point([1.0, 0.5, 0.25], 2.0, 8.0))
+    );
+    assert_eq!(o.parent, None);
+    assert_eq!(s.effects, Effects::default());
+    assert_eq!(s.sky, Sky::default());
+    assert_eq!(s.objects[1].material.blur, 0.0);
+}
+
+#[test]
+fn v4_round_trip_all_new_fields() {
+    let mut s = new_scene();
+    let g = s.add(ObjectKind::Group, Transform::default(), Material::default());
+    assert_eq!(s.get(g).unwrap().name, "Group");
+    assert!(!s.get(g).unwrap().kind.is_body());
+    s.objects[1].parent = Some(g);
+    s.objects[1].material.blur = 0.4;
+    for shape in [
+        LampShape::Point,
+        LampShape::SPOT,
+        LampShape::Square {
+            cone: 30.0,
+            softness: 0.5,
+        },
+        LampShape::Area {
+            width: 2.0,
+            height: 0.5,
+        },
+    ] {
+        s.add(
+            ObjectKind::Light(Lamp {
+                shape,
+                shadow_softness: 0.3,
+                gel: Some(Gel {
+                    pattern: Pattern::Clouds,
+                    scale: 2.0,
+                }),
+                ..Lamp::default()
+            }),
+            Transform::default(),
+            Material::default(),
+        );
+    }
+    let m = s.add(
+        ObjectKind::Model(ModelSpec {
+            asset: "0123456789abcdef-12.glb".into(),
+            part: 3,
+        }),
+        Transform::default(),
+        Material::default(),
+    );
+    assert_eq!(s.get(m).unwrap().name, "Model");
+    assert!(s.get(m).unwrap().kind.is_body());
+    assert!(s.asset_names().any(|a| a == "0123456789abcdef-12.glb"));
+    s.effects = Effects {
+        soft_shadows: true,
+        sun_size: 2.0,
+        blurred_reflections: true,
+        depth_blur: true,
+        aperture: 0.5,
+        focus: 3.0,
+        sky_light: true,
+        sky_light_amount: 0.7,
+    };
+    s.sky.set_time(9.0);
+    s.sky.glow = 0.5;
+    (s.sky.moon, s.sky.moon_phase) = (true, 0.6);
+    (s.sky.stars, s.sky.star_density) = (true, 0.4);
+    (s.sky.rainbow, s.sky.rainbow_strength) = (true, 0.8);
+    let json = s.to_json();
+    assert!(json.contains("\"version\": 4"));
+    assert_eq!(Scene::from_json(&json).unwrap(), s);
+}
+
+#[test]
+fn new_field_defaults() {
+    let l = Lamp::default();
+    assert_eq!((l.colour, l.strength, l.range), ([1.0; 3], 1.0, 5.0));
+    assert_eq!(
+        (l.shape, l.shadow_softness, l.gel),
+        (LampShape::Point, 0.0, None)
+    );
+    let e = Effects::default();
+    assert!(!e.soft_shadows && !e.blurred_reflections && !e.depth_blur && !e.sky_light);
+    assert_eq!(
+        (e.sun_size, e.aperture, e.focus, e.sky_light_amount),
+        (1.0, 0.2, 6.0, 0.5)
+    );
+    let k = Sky::default();
+    assert_eq!(k.time, None);
+    assert!(!k.moon && !k.stars && !k.rainbow);
+    assert_eq!(
+        (k.glow, k.moon_phase, k.star_density, k.rainbow_strength),
+        (0.0, 0.0, 0.0, 0.0)
+    );
+    assert_eq!(Material::default().blur, 0.0);
+}
+
+#[test]
+fn mix_covers_blur() {
+    let a = Material::default();
+    let b = Material {
+        blur: 1.0,
+        ..Material::default()
+    };
+    assert_eq!(a.mix(&b, 0.25).blur, 0.25);
+}
+
+fn child(s: &mut Scene, parent: u64, pos: Vec3) -> u64 {
+    let id = s.add(
+        ObjectKind::Shape(Shape::Cube),
+        Transform {
+            pos,
+            ..Transform::default()
+        },
+        Material::default(),
+    );
+    s.get_mut(id).unwrap().parent = Some(parent);
+    id
+}
+
+#[test]
+fn world_matrix_composes_and_survives_cycles() {
+    let mut s = new_scene();
+    let outer = s.add(
+        ObjectKind::Group,
+        Transform {
+            pos: Vec3::new(10.0, 0.0, 0.0),
+            turn: Vec3::new(0.0, 90.0, 0.0),
+            size: Vec3::splat(2.0),
+        },
+        Material::default(),
+    );
+    let inner = child(&mut s, outer, Vec3::new(0.0, 1.0, 0.0));
+    s.get_mut(inner).unwrap().kind = ObjectKind::Group;
+    let leaf = child(&mut s, inner, Vec3::new(1.0, 0.0, 0.0));
+    let w = s.world_matrix(leaf);
+    let want = s.get(outer).unwrap().at.matrix()
+        * s.get(inner).unwrap().at.matrix()
+        * s.get(leaf).unwrap().at.matrix();
+    assert!(w.abs_diff_eq(want, 1e-5));
+    // Local (1,1,0) in outer; Y 90 sends +x to -z; size 2; then +10 x.
+    assert!(near(
+        w.transform_point3(Vec3::ZERO),
+        Vec3::new(10.0, 2.0, -2.0)
+    ));
+    assert_eq!(s.top_level(leaf), outer);
+    assert_eq!(s.top_level(outer), outer);
+    assert_eq!(s.children(outer), vec![inner]);
+    assert_eq!(s.descendants(outer), vec![inner, leaf]);
+    // A top-level object's world matrix is its own; a missing id is identity.
+    let sphere = s.objects[1].id;
+    assert_eq!(s.world_matrix(sphere), s.objects[1].at.matrix());
+    assert_eq!(s.world_matrix(9999), glam::Mat4::IDENTITY);
+    // A missing parent counts as the root.
+    s.get_mut(sphere).unwrap().parent = Some(9999);
+    assert_eq!(s.world_matrix(sphere), s.objects[1].at.matrix());
+    assert_eq!(s.top_level(sphere), sphere);
+    // A cycle stops instead of looping forever.
+    s.get_mut(outer).unwrap().parent = Some(leaf);
+    assert!(s.world_matrix(leaf).is_finite());
+    s.top_level(leaf);
+    assert_eq!(s.descendants(outer).len(), 2);
+    s.get_mut(leaf).unwrap().parent = Some(leaf);
+    assert_eq!(s.world_matrix(leaf), s.get(leaf).unwrap().at.matrix());
+    assert_eq!(s.top_level(leaf), leaf);
+}
+
+#[test]
+fn duplicate_and_remove_group_deep() {
+    let mut s = new_scene();
+    let base = s.objects.len();
+    let g = s.add(ObjectKind::Group, Transform::default(), Material::default());
+    let a = child(&mut s, g, Vec3::X);
+    let sub = child(&mut s, g, Vec3::Y);
+    s.get_mut(sub).unwrap().kind = ObjectKind::Group;
+    let b = child(&mut s, sub, Vec3::Z);
+    let d = s.duplicate(g).unwrap();
+    assert_eq!(s.objects.len(), base + 8);
+    let copy = s.get(d).unwrap();
+    assert_eq!(copy.name, "Group copy");
+    assert_eq!(copy.at.pos, Vec3::new(1.0, 0.0, 0.0));
+    assert_eq!(copy.parent, None);
+    // Same structure, new ids, children keep their own names and places.
+    let kids = s.children(d);
+    assert_eq!(kids.len(), 2);
+    assert!(kids.iter().all(|k| ![a, sub, b].contains(k)));
+    let names: Vec<_> = kids
+        .iter()
+        .map(|k| s.get(*k).unwrap().name.clone())
+        .collect();
+    assert_eq!(names, ["Cube", "Cube"]);
+    assert_eq!(s.get(kids[0]).unwrap().at.pos, Vec3::X);
+    let sub2 = kids[1];
+    assert_eq!(s.get(sub2).unwrap().kind, ObjectKind::Group);
+    let grand = s.children(sub2);
+    assert_eq!(grand.len(), 1);
+    assert_eq!(s.get(grand[0]).unwrap().at.pos, Vec3::Z);
+    // The originals are untouched.
+    assert_eq!(s.children(g), vec![a, sub]);
+    assert_eq!(s.children(sub), vec![b]);
+    let mut ids: Vec<u64> = s.objects.iter().map(|o| o.id).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), s.objects.len());
+    // Duplicating a child copies it beside itself, in the same group.
+    let a2 = s.duplicate(a).unwrap();
+    assert_eq!(s.get(a2).unwrap().parent, Some(g));
+    // Removing a group removes everything under it, nothing else.
+    s.remove(g);
+    for id in [g, a, sub, b, a2] {
+        assert!(s.get(id).is_none());
+    }
+    assert_eq!(s.objects.len(), base + 4);
+    s.remove(d);
+    assert_eq!(s.objects.len(), base);
+}
+
+#[test]
+fn set_time_noon_and_sunset() {
+    let mut k = Sky::default();
+    k.set_time(12.0);
+    assert_eq!(k.time, Some(12.0));
+    assert!((k.sun_elevation - 60.0).abs() < 1e-4);
+    assert!((k.sun_azimuth - 180.0).abs() < 1e-4);
+    k.set_time(18.0);
+    assert!(k.sun_elevation.abs() < 1e-4);
+    assert!((k.sun_azimuth - 270.0).abs() < 1e-4);
+    k.set_time(6.0);
+    assert!(k.sun_elevation.abs() < 1e-4);
+    assert!((k.sun_azimuth - 90.0).abs() < 1e-4);
+    k.set_time(9.0);
+    assert!((k.sun_elevation - 60.0 * (std::f32::consts::PI / 4.0).sin()).abs() < 1e-4);
+    assert!((k.sun_azimuth - 135.0).abs() < 1e-4);
+    // Night: below the horizon.
+    k.set_time(0.0);
+    assert!((k.sun_elevation + 60.0).abs() < 1e-4);
+    k.set_time(30.0);
+    assert_eq!(k.time, Some(24.0));
 }

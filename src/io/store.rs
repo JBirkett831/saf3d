@@ -386,7 +386,7 @@ mod tests {
         s.save(&good, &new_scene(), None).unwrap();
         let newer = new_scene()
             .to_json()
-            .replace("\"version\": 3", "\"version\": 4");
+            .replace("\"version\": 4", "\"version\": 5");
         let mut files = Vec::new();
         for (i, text) in ["{ not json", newer.as_str()].into_iter().enumerate() {
             let dir = s.root.join("scenes").join(format!("{i}abc"));

@@ -39,6 +39,9 @@ pub struct Material {
     /// Mirror reflections are tinted by the colour.
     #[serde(default)]
     pub metal: bool,
+    /// Mirror blur 0..1 (with the Blurred reflections effect).
+    #[serde(default)]
+    pub blur: f32,
 }
 
 impl Default for Material {
@@ -57,6 +60,7 @@ impl Default for Material {
             bend: 1.5,
             bump: 0.0,
             metal: false,
+            blur: 0.0,
         }
     }
 }
@@ -82,6 +86,7 @@ impl Material {
             bend: f(self.bend, other.bend),
             bump: f(self.bump, other.bump),
             metal: pick.metal,
+            blur: f(self.blur, other.blur),
         }
     }
 }

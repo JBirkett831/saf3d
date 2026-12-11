@@ -148,12 +148,12 @@ enum MeshKey {
     TerrainGrid(u32),
 }
 
-/// `None` for lights, terrains (drawn by `grid_key`) and a kind that
+/// `None` for lights, groups, terrains (drawn by `grid_key`) and a kind that
 /// can't be keyed.
 fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
     let s = match kind {
         ObjectKind::Shape(s) => s,
-        ObjectKind::Light(_) | ObjectKind::Terrain(_) => return None,
+        ObjectKind::Light(_) | ObjectKind::Group | ObjectKind::Terrain(_) => return None,
         k => return geom_key(k).map(MeshKey::Geom),
     };
     Some(match s {
@@ -1426,7 +1426,7 @@ fn draw_mesh(gl: &glow::Context, m: &GpuMesh) {
 mod tests {
     use super::*;
     use crate::geom::{Picture, PictureGeom};
-    use crate::scene::{PointLight, TextSpec};
+    use crate::scene::TextSpec;
     use crate::terrain::Heights;
 
     #[test]
@@ -1512,11 +1512,9 @@ mod tests {
         assert_ne!(text("Saf3D"), k(Shape::Cube));
         // Lights have no mesh.
         assert_eq!(
-            mesh_key(&ObjectKind::Light(PointLight {
-                colour: [1.0; 3],
-                strength: 1.0,
-                range: 1.0,
-            })),
+            mesh_key(&ObjectKind::Light(crate::scene::Lamp::point(
+                [1.0; 3], 1.0, 1.0
+            ))),
             None
         );
     }

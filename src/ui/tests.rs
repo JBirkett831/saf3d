@@ -3,8 +3,7 @@ use crate::{
     editor::*,
     io::store::Store,
     scene::{
-        Brush, Material, ObjectKind, Pattern, PictureSpec, PointLight, Shape, Style, TerrainSpec,
-        TextSpec,
+        Brush, Material, ObjectKind, Pattern, PictureSpec, Shape, Style, TerrainSpec, TextSpec,
     },
     trace::Frame,
 };
@@ -184,11 +183,7 @@ fn object_menu_order() {
         ["Duplicate", "Rename", "Hide", "Edit material", "Delete"]
     );
     let l = e.scene.as_mut().unwrap().add(
-        ObjectKind::Light(PointLight {
-            colour: [1.0; 3],
-            strength: 5.0,
-            range: 20.0,
-        }),
+        ObjectKind::Light(crate::scene::Lamp::point([1.0; 3], 5.0, 20.0)),
         Default::default(),
         Material::default(),
     );
@@ -356,11 +351,7 @@ fn every_bead_and_pill_is_inside_the_oval() {
             crate::scene::presets::preset("Gold").unwrap(),
         );
         let light = e.scene.as_mut().unwrap().add(
-            ObjectKind::Light(PointLight {
-                colour: [1.0; 3],
-                strength: 5.0,
-                range: 20.0,
-            }),
+            ObjectKind::Light(crate::scene::Lamp::point([1.0; 3], 5.0, 20.0)),
             Default::default(),
             crate::scene::presets::preset("Gold").unwrap(),
         );
@@ -477,11 +468,7 @@ fn every_bead_and_pill_is_inside_the_oval() {
 fn object_beads_show_balls_and_bulbs() {
     let (mut e, _d) = open();
     let light = e.scene.as_mut().unwrap().add(
-        ObjectKind::Light(PointLight {
-            colour: [1.0; 3],
-            strength: 5.0,
-            range: 20.0,
-        }),
+        ObjectKind::Light(crate::scene::Lamp::point([1.0; 3], 5.0, 20.0)),
         Default::default(),
         Material {
             ..crate::scene::presets::preset("Gold").unwrap()
@@ -565,11 +552,7 @@ fn object_pill_rows() {
     assert!(has(&s, Target::Control(Control::TorusMinor)));
     // Light.
     let l = e.scene.as_mut().unwrap().add(
-        ObjectKind::Light(PointLight {
-            colour: [1.0; 3],
-            strength: 5.0,
-            range: 20.0,
-        }),
+        ObjectKind::Light(crate::scene::Lamp::point([1.0; 3], 5.0, 20.0)),
         Default::default(),
         crate::scene::presets::preset("Gold").unwrap(),
     );

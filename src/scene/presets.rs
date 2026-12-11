@@ -31,6 +31,7 @@ fn m(
         bend,
         bump,
         metal,
+        blur: 0.0,
     }
 }
 
