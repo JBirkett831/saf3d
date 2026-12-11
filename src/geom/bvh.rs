@@ -423,6 +423,7 @@ fn hit(mesh: &Mesh, i: u32, ray: &Ray, t: f32, u: f32, v: f32) -> (Hit, bool) {
             t,
             n,
             local: ray.at(t),
+            tag: mesh.tag.get(i as usize).copied().unwrap_or(0),
         },
         gd > 0.0,
     )
@@ -573,6 +574,7 @@ mod tests {
             normal: vec![Vec3::Z; 3],
             tri: vec![[0, 1, 2]],
             uv: Vec::new(),
+            tag: Vec::new(),
         };
         let bvh = Bvh::new(&mesh);
         let ray = Ray {
@@ -590,6 +592,36 @@ mod tests {
         assert!(bvh.spans(&mesh, &back).is_empty());
         let (_, inside) = bvh.first(&mesh, &back, 0.0, f32::INFINITY).unwrap();
         assert!(inside);
+    }
+
+    #[test]
+    fn bvh_hit_carries_tag() {
+        // Two triangles side by side, tagged 0 and 1; and the same mesh untagged.
+        let mut mesh = Mesh {
+            pos: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(3.0, 0.0, 0.0),
+                Vec3::new(4.0, 0.0, 0.0),
+                Vec3::new(3.0, 1.0, 0.0),
+            ],
+            normal: Vec::new(),
+            tri: vec![[0, 1, 2], [3, 4, 5]],
+            uv: Vec::new(),
+            tag: vec![0, 1],
+        };
+        let at = |x: f32| Ray {
+            o: Vec3::new(x, 0.2, 1.0),
+            d: Vec3::NEG_Z,
+        };
+        let bvh = Bvh::new(&mesh);
+        let tag = |m: &Mesh, x| bvh.first(m, &at(x), 0.0, f32::INFINITY).unwrap().0.tag;
+        assert_eq!(tag(&mesh, 0.2), 0);
+        assert_eq!(tag(&mesh, 3.2), 1);
+        assert_eq!(bvh.spans(&mesh, &at(3.2))[0].enter.tag, 1);
+        mesh.tag.clear();
+        assert_eq!(tag(&mesh, 3.2), 0);
     }
 
     #[test]

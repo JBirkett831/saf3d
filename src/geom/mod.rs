@@ -159,6 +159,8 @@ fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
 /// and 8M triangles. A model's parts are kept apart (see [`model_parts`]).
 pub fn geom_of(kind: &ObjectKind) -> Option<Geom> {
     match kind {
+        // A blob has no shape of its own yet: it's skipped.
+        ObjectKind::Shape(Shape::Blob { .. }) => return None,
         ObjectKind::Shape(s) => return Some(Geom::Prim(*s)),
         ObjectKind::Light(_) | ObjectKind::Group => return None,
         ObjectKind::Model(m) => {
@@ -223,7 +225,12 @@ fn build(kind: &ObjectKind, key: u64) -> Option<Geom> {
             let heights = crate::terrain::load(&t.heights)?;
             mesh(terrain_mesh::terrain_mesh(&heights))
         }
-        ObjectKind::Shape(_) | ObjectKind::Light(_) | ObjectKind::Group | ObjectKind::Model(_) => {
+        ObjectKind::Shape(_)
+        | ObjectKind::Light(_)
+        | ObjectKind::Group
+        | ObjectKind::Model(_)
+        | ObjectKind::Rock(_)
+        | ObjectKind::Tree(_) => {
             return None;
         }
     })
@@ -400,6 +407,7 @@ mod tests {
             normal: Vec::new(),
             tri: vec![[0, 1, 2]; n],
             uv: Vec::new(),
+            tag: Vec::new(),
         };
         Geom::Mesh(Arc::new(MeshGeom::new(mesh, key)))
     }

@@ -30,6 +30,8 @@ pub fn intersect(shape: &Shape, ray: &Ray) -> Vec<Span> {
     };
     let (o, d) = (r.o, r.d);
     let mut out: Vec<Span> = match shape {
+        // Blobs fuse into one field; the tracer skips them for now.
+        Shape::Blob { .. } => Vec::new(),
         Shape::Slab => planes(r, &[(Vec3::Y, 0.0), (Vec3::NEG_Y, 1.0)]),
         Shape::CloudPlane => planes(r, &[(Vec3::Y, 1.0), (Vec3::NEG_Y, 0.0)]),
         Shape::Sphere => quadric(r, d.dot(d), o.dot(d), o.dot(o) - 1.0, |p| p)
@@ -100,7 +102,7 @@ pub fn intersect(shape: &Shape, ray: &Ray) -> Vec<Span> {
 pub fn bound(shape: &Shape) -> Option<(Vec3, f32)> {
     let s2 = std::f32::consts::SQRT_2;
     Some(match shape {
-        Shape::Sphere | Shape::Disc => (Vec3::ZERO, 1.0),
+        Shape::Sphere | Shape::Disc | Shape::Blob { .. } => (Vec3::ZERO, 1.0),
         Shape::Cube => (Vec3::ZERO, 3f32.sqrt()),
         Shape::Cylinder | Shape::Square => (Vec3::ZERO, s2),
         // Smallest spheres through the tip and the base rim / corners.
@@ -249,6 +251,7 @@ pub fn first_hit(p: &Prepared, g: &Geom, ray: &Ray, t_min: f32, t_max: f32) -> O
                 t,
                 n: to_world(Vec3::Z),
                 local,
+                tag: 0,
             };
             return Some((h, false));
         }
@@ -393,6 +396,7 @@ impl Iv {
                     t,
                     n,
                     local: r.at(t),
+                    tag: 0,
                 }
             } else {
                 // An end at infinity: no real surface; face back along the ray.
@@ -400,6 +404,7 @@ impl Iv {
                     t,
                     n: away.normalize_or(Vec3::Y),
                     local: r.o,
+                    tag: 0,
                 }
             }
         };
@@ -495,6 +500,7 @@ fn flat(r: &Ray, inside: impl Fn(Vec3) -> bool) -> Vec<Span> {
         t,
         n: Vec3::Y,
         local,
+        tag: 0,
     };
     vec![Span {
         enter: h,
@@ -570,6 +576,7 @@ fn torus(r: &Ray, minor: f32) -> Vec<Span> {
             t,
             n: g.normalize_or(DVec3::Y).as_vec3(),
             local: r.at(t),
+            tag: 0,
         }
     };
     ivs.into_iter()

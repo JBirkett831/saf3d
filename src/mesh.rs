@@ -12,6 +12,8 @@ pub struct Mesh {
     pub tri: Vec<[u32; 3]>,
     /// Texture coordinates, one per vertex, or empty when the mesh has none.
     pub uv: Vec<[f32; 2]>,
+    /// A tag per triangle (a tree's leaves are 1), or empty: all 0.
+    pub tag: Vec<u8>,
 }
 
 const SEG: u32 = 48;
@@ -54,6 +56,8 @@ pub fn mesh_for(shape: &Shape) -> Mesh {
     let mut m = Mesh::default();
     match shape {
         Shape::Sphere => sphere(&mut m),
+        // A blob has no mesh of its own yet.
+        Shape::Blob { .. } => {}
         // A slab and cloud plane draw as a (stretched) box.
         Shape::Cube | Shape::Slab | Shape::CloudPlane => cube(&mut m),
         Shape::Cylinder => {

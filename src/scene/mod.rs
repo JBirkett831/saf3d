@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 pub use sky::Sky;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-pub use terrain::{Brush, Style, TerrainLook, TerrainSpec, band_weights};
+pub use terrain::{
+    Brush, RockSpec, Style, TerrainLook, TerrainSpec, TreeKind, TreeSpec, band_weights,
+};
 pub use text::{Align, BEVEL_STYLES, Bevel, BevelStyle, LogoSpec, PictureSpec, TextSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,12 +33,32 @@ pub enum Shape {
     Pyramid,
     Disc,
     Square,
+    /// Radius 1 in object space; fuses with its sibling blobs.
+    Blob {
+        /// 0.1..2.
+        #[serde(default = "default_strength")]
+        strength: f32,
+    },
     Ground,
     Water,
     /// `pos.y - size.y <= y <= pos.y`, endless in x and z.
     Slab,
     /// An endless horizontal slab of cloud.
     CloudPlane,
+}
+
+fn default_strength() -> f32 {
+    1.0
+}
+
+/// How an object in a group takes part in the group's solid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Combine {
+    #[default]
+    Normal,
+    Cuts,
+    Joins,
+    KeepsOverlap,
 }
 
 /// One part of a model file in the asset folder.
@@ -60,6 +82,8 @@ pub enum ObjectKind {
     /// No geometry: its Transform carries its children.
     Group,
     Model(ModelSpec),
+    Rock(RockSpec),
+    Tree(TreeSpec),
 }
 
 impl ObjectKind {
@@ -77,7 +101,7 @@ impl ObjectKind {
                 Shape::Disc | Shape::Square | Shape::Ground | Shape::Water | Shape::CloudPlane
             ),
             ObjectKind::Text(_) | ObjectKind::Logo(_) | ObjectKind::Terrain(_) => true,
-            ObjectKind::Model(_) => true,
+            ObjectKind::Model(_) | ObjectKind::Rock(_) | ObjectKind::Tree(_) => true,
             ObjectKind::Light(_) | ObjectKind::Group | ObjectKind::Picture(_) => false,
         }
     }
@@ -144,6 +168,9 @@ pub struct Object {
     /// The group this object is in; its Transform is then local to it.
     #[serde(default)]
     pub parent: Option<u64>,
+    /// How it takes part in its group's solid.
+    #[serde(default)]
+    pub combine: Combine,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -284,6 +311,10 @@ impl Scene {
                 ObjectKind::Model(m) => Some(m.asset.as_str()),
                 _ => None,
             };
+            let leaves = match &o.kind {
+                ObjectKind::Tree(t) => tex(&t.leaves),
+                _ => None,
+            };
             let bands = match &o.kind {
                 ObjectKind::Terrain(t) => [
                     Some(&t.look.flats),
@@ -294,6 +325,7 @@ impl Scene {
             };
             own.into_iter()
                 .chain(tex(&o.material))
+                .chain(leaves)
                 .chain(bands.into_iter().flatten().filter_map(tex))
         })
     }
@@ -318,6 +350,8 @@ impl Scene {
             ObjectKind::Terrain(_) => "Terrain".to_string(),
             ObjectKind::Group => "Group".to_string(),
             ObjectKind::Model(_) => "Model".to_string(),
+            ObjectKind::Rock(_) => "Rock".to_string(),
+            ObjectKind::Tree(_) => "Tree".to_string(),
         };
         self.objects.push(Object {
             id,
@@ -327,6 +361,7 @@ impl Scene {
             material,
             visible: true,
             parent: None,
+            combine: Combine::Normal,
         });
         id
     }
@@ -577,13 +612,13 @@ impl Scene {
         let v: serde_json::Value =
             serde_json::from_str(s).map_err(|e| SceneError::Damaged(e.to_string()))?;
         if let Some(ver) = v.get("version").and_then(|x| x.as_u64())
-            && ver > 5
+            && ver > 6
         {
             return Err(SceneError::NewerVersion(ver.min(u64::from(u32::MAX)) as u32));
         }
         let mut sc: Scene =
             serde_json::from_value(v).map_err(|e| SceneError::Damaged(e.to_string()))?;
-        sc.version = 5;
+        sc.version = 6;
         let min_next = sc.objects.iter().map(|o| o.id + 1).max().unwrap_or(0);
         sc.next_id = sc.next_id.max(min_next);
         Ok(sc)
@@ -592,7 +627,7 @@ impl Scene {
 
 pub fn new_scene() -> Scene {
     let mut s = Scene {
-        version: 5,
+        version: 6,
         name: "Untitled scene".to_string(),
         objects: Vec::new(),
         camera: Camera::look_at(Vec3::new(0.0, 2.2, 7.0), Vec3::new(0.0, 1.0, 0.0), 45.0),

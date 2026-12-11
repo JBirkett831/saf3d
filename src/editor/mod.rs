@@ -523,6 +523,7 @@ impl AddItem {
             AddItem::Shape(Shape::Pyramid) => "Pyramid",
             AddItem::Shape(Shape::Disc) => "Disc",
             AddItem::Shape(Shape::Square) => "Square",
+            AddItem::Shape(Shape::Blob { .. }) => "Blob",
             AddItem::Shape(Shape::Ground) => "Ground",
             AddItem::Shape(Shape::Water) => "Water",
             AddItem::Shape(Shape::Slab) => "Slab",

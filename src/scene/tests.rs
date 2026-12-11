@@ -14,10 +14,10 @@ fn json_round_trip() {
 #[test]
 fn newer_version_refused() {
     let mut s = new_scene();
-    s.version = 6;
+    s.version = 7;
     assert!(matches!(
         Scene::from_json(&s.to_json()),
-        Err(SceneError::NewerVersion(6))
+        Err(SceneError::NewerVersion(7))
     ));
 }
 
@@ -176,31 +176,31 @@ fn presets_all_named_in_order() {
 }
 
 #[test]
-fn v1_scene_loads_and_is_written_back_as_v5() {
+fn v1_scene_loads_and_is_written_back_as_v6() {
     let s = Scene::from_json(include_str!("../../tests/data/v1.json")).unwrap();
-    assert_eq!(s.version, 5);
+    assert_eq!(s.version, 6);
     assert_eq!(s.objects.len(), 2);
-    assert!(s.to_json().contains("\"version\": 5"));
+    assert!(s.to_json().contains("\"version\": 6"));
 }
 
 #[test]
-fn v2_to_v4_scenes_upgrade_to_v5() {
-    for old in ["2", "3", "4"] {
+fn v2_to_v4_scenes_upgrade_to_v6() {
+    for old in ["2", "3", "4", "5"] {
         let json = new_scene()
             .to_json()
-            .replace("\"version\": 5", &format!("\"version\": {old}"));
+            .replace("\"version\": 6", &format!("\"version\": {old}"));
         let s = Scene::from_json(&json).unwrap();
-        assert_eq!(s.version, 5);
-        assert!(s.to_json().contains("\"version\": 5"));
+        assert_eq!(s.version, 6);
+        assert!(s.to_json().contains("\"version\": 6"));
     }
 }
 
 #[test]
-fn v6_is_newer() {
+fn v7_is_newer() {
     let json = new_scene()
         .to_json()
-        .replace("\"version\": 5", "\"version\": 6");
-    assert_eq!(Scene::from_json(&json), Err(SceneError::NewerVersion(6)));
+        .replace("\"version\": 6", "\"version\": 7");
+    assert_eq!(Scene::from_json(&json), Err(SceneError::NewerVersion(7)));
 }
 
 #[test]
@@ -217,6 +217,7 @@ fn terrain_round_trip() {
         strength: 0.4,
         erosion: 0.6,
         look: TerrainLook::default(),
+        symmetric: false,
     };
     let id = s.add(
         ObjectKind::Terrain(spec),
@@ -373,7 +374,7 @@ fn is_body_excludes_lights_only() {
 fn v3_with_light_loads_as_point_lamp() {
     // Written by stage 3 (main b592e85): a light as `PointLight`.
     let s = Scene::from_json(include_str!("../../tests/data/v3-light.json")).unwrap();
-    assert_eq!(s.version, 5);
+    assert_eq!(s.version, 6);
     let o = s.objects.last().unwrap();
     assert_eq!(
         o.kind,
@@ -446,7 +447,7 @@ fn v4_round_trip_all_new_fields() {
     (s.sky.stars, s.sky.star_density) = (true, 0.4);
     (s.sky.rainbow, s.sky.rainbow_strength) = (true, 0.8);
     let json = s.to_json();
-    assert!(json.contains("\"version\": 5"));
+    assert!(json.contains("\"version\": 6"));
     assert_eq!(Scene::from_json(&json).unwrap(), s);
 }
 
@@ -716,13 +717,13 @@ fn layout_matches_per_object_queries() {
 }
 
 #[test]
-fn v4_loads_as_v5() {
+fn v4_loads_as_v6() {
     let json = new_scene()
         .to_json()
-        .replace("\"version\": 5", "\"version\": 4");
+        .replace("\"version\": 6", "\"version\": 4");
     let s = Scene::from_json(&json).unwrap();
-    assert_eq!(s.version, 5);
-    assert!(s.to_json().contains("\"version\": 5"));
+    assert_eq!(s.version, 6);
+    assert!(s.to_json().contains("\"version\": 6"));
     assert!(!s.sky.clouds3d);
     assert_eq!((s.sky.cloud_thickness, s.sky.cloud_density), (30.0, 0.15));
 }
@@ -836,4 +837,99 @@ fn asset_names_include_textures() {
     for n in ["a.png", "h.png", "b.png", "c.png"] {
         assert!(names.contains(&n), "{n} missing from {names:?}");
     }
+}
+
+#[test]
+fn v5_loads_as_v6() {
+    // A stage 4b file has no `combine` and no `symmetric`.
+    let mut s = new_scene();
+    s.add(
+        ObjectKind::Terrain(TerrainSpec::new("h.png".into(), 64)),
+        Transform::default(),
+        Material::default(),
+    );
+    let mut v: serde_json::Value = serde_json::from_str(&s.to_json()).unwrap();
+    v["version"] = 5.into();
+    for o in v["objects"].as_array_mut().unwrap() {
+        o.as_object_mut().unwrap().remove("combine");
+        if let Some(t) = o["kind"].get_mut("Terrain") {
+            t.as_object_mut().unwrap().remove("symmetric");
+        }
+    }
+    let json = v.to_string();
+    assert!(!json.contains("combine") && !json.contains("symmetric"));
+    let l = Scene::from_json(&json).unwrap();
+    assert_eq!(l.version, 6);
+    assert!(l.objects.iter().all(|o| o.combine == Combine::Normal));
+    assert!(matches!(
+        &l.objects.last().unwrap().kind,
+        ObjectKind::Terrain(t) if !t.symmetric
+    ));
+    assert!(l.to_json().contains("\"version\": 6"));
+}
+
+#[test]
+fn new_fields_round_trip() {
+    let mut s = new_scene();
+    let blob = s.add(
+        ObjectKind::Shape(Shape::Blob { strength: 1.5 }),
+        Transform::default(),
+        Material::default(),
+    );
+    let rock = s.add(
+        ObjectKind::Rock(RockSpec {
+            seed: 9,
+            roughness: 0.2,
+            sharpness: 0.9,
+        }),
+        Transform::default(),
+        Material::default(),
+    );
+    let leaves = Material {
+        texture: Some(Texture {
+            asset: "leaf.png".into(),
+            mapping: Mapping::Flat,
+            scale: 1.0,
+            name: "leaf".into(),
+        }),
+        ..Material::default()
+    };
+    let tree = s.add(
+        ObjectKind::Tree(TreeSpec {
+            kind: TreeKind::Palm,
+            seed: 5,
+            height: 7.0,
+            trunk: 0.4,
+            branches: 2,
+            leaf_size: 1.2,
+            leaf_density: 0.5,
+            leaves,
+        }),
+        Transform::default(),
+        Material::default(),
+    );
+    let mut t = TerrainSpec::new("h.png".into(), 64);
+    t.symmetric = true;
+    let ter = s.add(
+        ObjectKind::Terrain(t),
+        Transform::default(),
+        Material::default(),
+    );
+    for id in [blob, rock] {
+        s.objects.iter_mut().find(|o| o.id == id).unwrap().combine = Combine::KeepsOverlap;
+    }
+    s.objects.iter_mut().find(|o| o.id == ter).unwrap().combine = Combine::Cuts;
+    let back = Scene::from_json(&s.to_json()).unwrap();
+    assert_eq!(back, s);
+    let by = |id| back.objects.iter().find(|o| o.id == id).unwrap();
+    assert!(by(tree).kind.is_body() && by(rock).kind.is_body());
+    assert!(by(blob).kind.holds_volume());
+    assert_eq!(by(blob).combine, Combine::KeepsOverlap);
+    assert!(back.asset_names().any(|n| n == "leaf.png"));
+    // Defaults.
+    assert_eq!(TreeSpec::default().kind, TreeKind::Leafy);
+    assert_eq!(TreeSpec::default().height, 6.0);
+    assert_eq!(RockSpec::default().roughness, 0.6);
+    let d: Shape = serde_json::from_str("{\"Blob\":{}}").unwrap();
+    assert_eq!(d, Shape::Blob { strength: 1.0 });
 }

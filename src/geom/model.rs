@@ -349,6 +349,7 @@ fn obj_part(
             normal,
             tri,
             uv: Vec::new(),
+            tag: Vec::new(),
         }
     } else {
         flat(v, p.tri.iter().map(|t| t.map(|c| c.0)))
@@ -572,6 +573,7 @@ fn gltf_parts(bytes: &[u8]) -> Result<Vec<Part>, ModelProblem> {
                         pos,
                         tri: tri.collect(),
                         uv: Vec::new(),
+                        tag: Vec::new(),
                     },
                     None => flat(&pos, tri),
                 };

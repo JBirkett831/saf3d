@@ -219,7 +219,12 @@ enum MeshKey {
 fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
     let s = match kind {
         ObjectKind::Shape(s) => s,
-        ObjectKind::Light(_) | ObjectKind::Group | ObjectKind::Terrain(_) => return None,
+        // Blobs, rocks and trees aren't drawn yet.
+        ObjectKind::Light(_)
+        | ObjectKind::Group
+        | ObjectKind::Terrain(_)
+        | ObjectKind::Rock(_)
+        | ObjectKind::Tree(_) => return None,
         k => return geom_key(k).map(MeshKey::Geom),
     };
     Some(match s {
@@ -232,6 +237,7 @@ fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
         Shape::Disc => MeshKey::Disc,
         Shape::Square | Shape::Ground | Shape::Water => MeshKey::Square,
         Shape::Slab | Shape::CloudPlane => MeshKey::Cube,
+        Shape::Blob { .. } => return None,
     })
 }
 
@@ -271,6 +277,7 @@ pub(crate) fn picture_quad(half: Vec2) -> Mesh {
             .iter()
             .map(|&(x, y)| [(x + 1.0) * 0.5, (1.0 - y) * 0.5])
             .collect(),
+        tag: Vec::new(),
     }
 }
 

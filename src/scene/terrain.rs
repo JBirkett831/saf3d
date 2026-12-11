@@ -66,6 +66,9 @@ pub struct TerrainSpec {
     /// Erosion amount 0.05..1.
     pub erosion: f32,
     pub look: TerrainLook,
+    /// Mirrored below y = 0 into a closed lattice.
+    #[serde(default)]
+    pub symmetric: bool,
 }
 
 impl TerrainSpec {
@@ -82,6 +85,66 @@ impl TerrainSpec {
             strength: 0.5,
             erosion: 0.5,
             look: TerrainLook::default(),
+            symmetric: false,
+        }
+    }
+}
+
+/// A rock: a displaced, faceted icosphere.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RockSpec {
+    pub seed: u32,
+    /// 0..1.
+    pub roughness: f32,
+    /// 0..1.
+    pub sharpness: f32,
+}
+
+impl Default for RockSpec {
+    fn default() -> Self {
+        RockSpec {
+            seed: 1,
+            roughness: 0.6,
+            sharpness: 0.4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TreeKind {
+    Leafy,
+    Conifer,
+    Palm,
+}
+
+/// A tree: bark is the object's material, leaves are `leaves`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TreeSpec {
+    pub kind: TreeKind,
+    pub seed: u32,
+    pub height: f32,
+    pub trunk: f32,
+    /// 1..4 levels.
+    pub branches: u32,
+    pub leaf_size: f32,
+    pub leaf_density: f32,
+    pub leaves: Material,
+}
+
+impl Default for TreeSpec {
+    fn default() -> Self {
+        let mut leaves = preset("Grass").unwrap_or_default();
+        leaves.colour = leaves.colour.map(|c| c * 0.6);
+        leaves.colour2 = leaves.colour2.map(|c| c * 0.6);
+        TreeSpec {
+            kind: TreeKind::Leafy,
+            seed: 1,
+            height: 6.0,
+            trunk: 0.3,
+            branches: 3,
+            leaf_size: 1.0,
+            leaf_density: 0.7,
+            leaves,
         }
     }
 }

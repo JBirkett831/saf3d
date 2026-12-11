@@ -181,6 +181,7 @@ impl Tracer {
                     t: 0.0,
                     n: Vec3::Y,
                     local,
+                    tag: 0,
                 };
                 return mul(o.surface(&o.m, &hit).colour, light);
             }

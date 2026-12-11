@@ -22,6 +22,8 @@ pub struct Hit {
     pub n: Vec3,
     /// Object-space point, for patterns.
     pub local: Vec3,
+    /// The hit triangle's mesh tag; 0 for anything but a mesh.
+    pub tag: u8,
 }
 
 /// A stretch of the ray inside a solid. Flat shapes give `enter == exit`.

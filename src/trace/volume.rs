@@ -476,6 +476,7 @@ mod tests {
             normal: vec![Vec3::Z; 3],
             tri: vec![[0, 1, 2]],
             uv: Vec::new(),
+            tag: Vec::new(),
         };
         let geom = Geom::Mesh(Arc::new(MeshGeom::new(mesh, 1)));
         let vol = Volume {
