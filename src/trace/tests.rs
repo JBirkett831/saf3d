@@ -2866,4 +2866,43 @@ fn cloud_tops_bright_bases_grey() {
     let (top, base) = (top / n as f32, base / n as f32);
     assert!(top >= 0.6, "sunlit top {top}");
     assert!(base < top, "base {base} vs top {top}");
+    assert!(base > 0.2, "base {base}");
+}
+
+/// R72: under a cloud deck the clouds fade out toward the march's cap
+/// instead of stopping at it: no hard clear band above the horizon.
+#[test]
+fn cloud_deck_fades_to_the_horizon() {
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(10.0, 1.0, 0.0),
+        40.0,
+    ));
+    add(&mut s, Shape::CloudPlane, layer_at(20.0, 4.0), cloud(0.6));
+    let t = Tracer::new(&s, (64, 48));
+    // Up through where the deck crosses 1000 units (about 1.09°), in
+    // 0.01° steps; higher up, neighbouring rays meet different puffs.
+    let col: Vec<f32> = (0..=45)
+        .map(|i| {
+            let a = (0.8 + 0.01 * i as f32).to_radians();
+            let d = Vec3::new(a.cos(), a.sin(), 0.0);
+            sum(t.shade(
+                &Ray {
+                    o: Vec3::new(0.0, 1.0, 0.0),
+                    d,
+                },
+                0,
+            ))
+        })
+        .collect();
+    let step = col
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f32, f32::max);
+    // The clear sky there, for scale.
+    let clear = col[0];
+    // Without the fade the clear band ends in a jump of about half the
+    // sky's brightness (1.15 of 2.19); with it, only the far puffs' own
+    // patchiness shows (about 0.47).
+    assert!(step < 0.3 * clear, "step {step} against sky {clear}");
 }

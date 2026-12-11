@@ -52,6 +52,12 @@ pub const CLOUD_A: f32 = 0.5;
 /// See [`CLOUD_OCTAVES`].
 pub const CLOUD_B: f32 = 0.8;
 
+/// Clouds thin out from 0.6 × [`CAP`] to nothing at the cap, `t` along
+/// the ray from its origin (R72): no hard edge where far spans are cut.
+pub fn cap_fade(t: f32) -> f32 {
+    1.0 - smoothstep(0.6 * CAP, CAP, t)
+}
+
 /// A cloud plane's puffs are about this big, in world units.
 pub const CLOUD_PUFF: f32 = 8.0;
 
@@ -205,16 +211,18 @@ impl Obj {
             })
     }
 
-    /// The object's volume density at a world point. A cloud plane's is
-    /// its cloud: [`cloud_shape`] with cover `1 − patchiness` (patchiness
-    /// 0 is overcast), times the density.
-    fn density(&self, v: &Volume, x: Vec3) -> f32 {
+    /// The object's volume density at world point `x` on `ray`. A cloud
+    /// plane's is its cloud: [`cloud_shape`] with cover `1 − patchiness`
+    /// (patchiness 0 is overcast), times the density, faded out toward
+    /// the cap along `ray` ([`cap_fade`]).
+    fn density(&self, v: &Volume, ray: &Ray, x: Vec3) -> f32 {
         let p = local_point(&self.p, &self.geom, x);
         match self.geom {
             Geom::Prim(Shape::CloudPlane) => {
                 let h = p.y / self.p.m.y_axis.y;
                 let cover = 1.0 - v.patchiness.clamp(0.0, 1.0);
-                v.density.max(0.0) * cloud_shape(p / CLOUD_PUFF, cover, h)
+                let t = (x - ray.o).length() / ray.d.length();
+                v.density.max(0.0) * cloud_shape(p / CLOUD_PUFF, cover, h) * cap_fade(t)
             }
             _ => density_at(v, p),
         }
@@ -247,7 +255,7 @@ impl Tracer {
         for (k, (a, b, i)) in segs.into_iter().enumerate() {
             let o = &self.objs[i];
             let Some(v) = &o.vol else { continue };
-            let field = |x: Vec3| o.density(v, x);
+            let field = |x: Vec3| o.density(v, ray, x);
             let stream = sample::VOLUME.wrapping_add(k as u32);
             let octaves = match o.geom {
                 Geom::Prim(Shape::CloudPlane) => CLOUD_OCTAVES,
@@ -277,7 +285,7 @@ impl Tracer {
         t_min: f32,
         dist: f32,
     ) -> f32 {
-        let field = |x: Vec3| o.density(v, x);
+        let field = |x: Vec3| o.density(v, ray, x);
         let tau: f32 = o
             .volume_spans(ray, t_min, dist)
             .map(|(a, b)| optical_depth(ray, a, b, &field))
@@ -387,7 +395,7 @@ mod tests {
         assert_eq!(short[0].1, 50.0);
         // Its optical depth is finite: 0.5 × (1000 − 5).
         let (a, b) = all[0];
-        let tau = optical_depth(&ray, a, b, &|x| o.density(&vol, x));
+        let tau = optical_depth(&ray, a, b, &|x| o.density(&vol, &ray, x));
         assert!(
             tau.is_finite() && (tau - 0.5 * (CAP - 5.0)).abs() < 0.1,
             "{tau}"

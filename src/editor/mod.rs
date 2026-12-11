@@ -1465,6 +1465,9 @@ impl Editor {
         let y = match &kind {
             ObjectKind::Light(_) => 3.0,
             ObjectKind::Shape(Shape::CloudPlane) => CLOUD_LIFT,
+            // A slab's floor clears the Ground's top (as a terrain's
+            // does, R39): shared, refracted rays could start under it.
+            ObjectKind::Shape(Shape::Slab) => size.y + terrain_edit::TERRAIN_LIFT,
             ObjectKind::Shape(s) => rest_height(*s) * size.y,
             // Its bottom is y = 0 (without building its mesh).
             ObjectKind::Terrain(_) => terrain_edit::TERRAIN_LIFT,

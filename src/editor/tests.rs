@@ -4501,7 +4501,7 @@ fn slab_and_clouds_add_and_move_only() {
         ("Slab", "Water")
     );
     assert_eq!(o.at.size.y, 2.0);
-    assert!((o.at.pos.y - 2.0).abs() < 1e-6, "{:?}", o.at.pos);
+    assert!((o.at.pos.y - 2.01).abs() < 1e-6, "{:?}", o.at.pos);
     let slab = o.id;
     // Clouds: a white cloud volume, 4 thick, 20 up.
     click(&mut e, Target::Add(AddItem::Shape(Shape::CloudPlane)));
@@ -4532,4 +4532,45 @@ fn slab_and_clouds_add_and_move_only() {
     e.select(Some(slab));
     e.set_number(Control::SizeY, 3.5);
     assert_eq!(obj(&e, slab).at.size.y, 3.5);
+}
+
+/// A new water slab doesn't touch the Ground: where its floor and the
+/// Ground's top met, refracted rays could start under the Ground and take
+/// its from-below (`miss`) shading. Seen straight down through it, the
+/// floor matches the floor under the same slab lifted well clear.
+#[test]
+fn new_slab_floor_is_smooth() {
+    let (mut e, _d) = open();
+    click(&mut e, Target::Add(AddItem::Shape(Shape::Slab)));
+    let o = scene(&e).objects.last().unwrap();
+    assert!(o.at.pos.y - o.at.size.y > 0.0, "{:?}", o.at);
+    // Without its ripples, whose refraction varies the floor by design.
+    let mut sc = scene(&e).clone();
+    sc.objects.last_mut().unwrap().material.bump = 0.0;
+    let mut clear = sc.clone();
+    clear.objects.last_mut().unwrap().at.pos.y += 1.0;
+    let (t, c) = (
+        crate::trace::Tracer::new(&sc, (64, 36)),
+        crate::trace::Tracer::new(&clear, (64, 36)),
+    );
+    let n = 24;
+    let mut odd = Vec::new();
+    for i in 0..n * n {
+        let (x, z) = (4.0 + 0.25 * (i % n) as f32, 4.0 + 0.25 * (i / n) as f32);
+        let ray = crate::trace::Ray {
+            o: Vec3::new(x, 10.0, z),
+            d: Vec3::NEG_Y,
+        };
+        let (a, b): (f32, f32) = (t.shade(&ray, 0).iter().sum(), c.shade(&ray, 0).iter().sum());
+        if (a - b).abs() > 0.05 * b {
+            odd.push((x, z, a, b));
+        }
+    }
+    assert!(
+        odd.is_empty(),
+        "{} of {} off: {:?}",
+        odd.len(),
+        n * n,
+        &odd[..odd.len().min(5)]
+    );
 }
