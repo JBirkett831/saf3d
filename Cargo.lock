@@ -1817,6 +1817,7 @@ dependencies = [
  "ttf-parser",
  "winit",
  "zbus",
+ "zune-jpeg",
 ]
 
 [[package]]

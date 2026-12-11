@@ -15,7 +15,13 @@ pub fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
 
 /// Decode a PNG into (w, h, RGBA bytes).
 pub fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    decode_png_within(bytes, png::Limits::default().bytes)
+}
+
+/// [`decode_png`], refusing files that need more than `limit` bytes decoded.
+pub fn decode_png_within(bytes: &[u8], limit: usize) -> Option<(u32, u32, Vec<u8>)> {
+    let mut dec =
+        png::Decoder::new_with_limits(std::io::Cursor::new(bytes), png::Limits { bytes: limit });
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut r = dec.read_info().ok()?;
     let mut buf = vec![0; r.output_buffer_size()];

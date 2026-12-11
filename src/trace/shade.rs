@@ -55,7 +55,7 @@ impl Tracer {
         let mut best = None;
         let mut t_max = f32::INFINITY;
         for (i, o) in self.objs.iter().enumerate() {
-            if let Some((h, inside)) = first_hit(&o.p, &o.shape, ray, T_MIN, t_max) {
+            if let Some((h, inside)) = first_hit(&o.p, &o.geom, ray, T_MIN, t_max) {
                 t_max = h.t;
                 best = Some((i, h, inside));
             }
@@ -87,12 +87,12 @@ impl Tracer {
     fn transmit(&self, ray: &Ray, dist: f32) -> Rgb {
         let mut tr = [1.0f32; 3];
         for o in &self.objs {
-            if let Some((h, _)) = first_hit(&o.p, &o.shape, ray, T_MIN, dist) {
+            if let Some((h, _)) = first_hit(&o.p, &o.geom, ray, T_MIN, dist) {
                 let clear = o.m.clear.clamp(0.0, 1.0);
                 if clear <= 0.0 {
                     return [0.0; 3];
                 }
-                tr = mul(tr, scale(surface_colour(&o.m, h.local), clear));
+                tr = mul(tr, scale(o.colour(h.local), clear));
                 if tr.iter().all(|c| *c < 1e-4) {
                     return [0.0; 3];
                 }
@@ -110,7 +110,7 @@ impl Tracer {
         let o = &self.objs[i];
         let m = &o.m;
         let p = ray.at(hit.t);
-        let surf = surface_colour(m, hit.local);
+        let surf = o.colour(hit.local);
         let amb = self.sky.ambient();
         if depth >= MAX_DEPTH {
             return self.sky.atmosphere(mul(amb, surf), ray, hit.t);

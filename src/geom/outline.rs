@@ -281,6 +281,19 @@ fn shared_fonts() -> &'static Arc<fontdb::Database> {
     })
 }
 
+/// SVG parsing options: the system fonts, and pictures inside the SVG are
+/// ignored (never read files for them).
+pub(crate) fn svg_options() -> usvg::Options<'static> {
+    usvg::Options {
+        fontdb: shared_fonts().clone(),
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    }
+}
+
 /// The system fonts, loaded once.
 pub fn fonts() -> &'static fontdb::Database {
     shared_fonts()
@@ -426,16 +439,7 @@ fn lay_out(data: &[u8], index: u32, spec: &TextSpec) -> Option<Vec<Contour>> {
 /// Every filled path of an SVG, y flipped, fitted so the longer side is 2
 /// and centred.
 pub fn svg_outline(bytes: &[u8]) -> Result<SvgOutline, SvgProblem> {
-    let opt = usvg::Options {
-        fontdb: shared_fonts().clone(),
-        // Pictures inside the SVG are ignored; never read files for them.
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _| None),
-            resolve_string: Box::new(|_, _| None),
-        },
-        ..usvg::Options::default()
-    };
-    let tree = usvg::Tree::from_data(bytes, &opt).map_err(|_| SvgProblem::Unreadable)?;
+    let tree = usvg::Tree::from_data(bytes, &svg_options()).map_err(|_| SvgProblem::Unreadable)?;
     let mut paths = Vec::new();
     let mut dropped_strokes = false;
     filled_paths(tree.root(), None, &mut paths, &mut dropped_strokes);

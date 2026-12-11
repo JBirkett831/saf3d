@@ -620,6 +620,32 @@ fn click_picks_nearest_object() {
 }
 
 #[test]
+fn click_picks_text_by_its_letters() {
+    let (mut e, _d) = open();
+    let id = e.scene.as_mut().unwrap().add(
+        ObjectKind::Text(crate::scene::TextSpec {
+            text: "I".into(),
+            ..Default::default()
+        }),
+        crate::scene::Transform {
+            pos: Vec3::new(-2.5, 1.0, 0.0),
+            ..Default::default()
+        },
+        crate::scene::presets::preset("Gold").unwrap(),
+    );
+    // Just beside the letter (it is about 0.33 wide): not the text. Tried
+    // first, while nothing's gizmo is in the way.
+    let s = scr(&e, Vec3::new(-2.5 + 0.3, 1.0, 0.0));
+    e.on(down(s), None);
+    up(&mut e, s);
+    assert_ne!(e.selected, Some(id));
+    let s = scr(&e, Vec3::new(-2.5, 1.0, 0.0));
+    e.on(down(s), None);
+    up(&mut e, s);
+    assert_eq!(e.selected, Some(id));
+}
+
+#[test]
 fn click_sky_deselects() {
     let (mut e, _d) = open();
     e.selected = Some(sphere(&e));

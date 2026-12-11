@@ -27,6 +27,7 @@ rustix = { version = "1", features = ["fs"] }
 glam = { version = "0.30", features = ["serde"] }
 rayon = "1"
 lyon_tessellation = "1"
+zune-jpeg = "0.4"
 
 [features]
 # `--demo SCRIPT` in release builds too (for timing checks; not shipped).

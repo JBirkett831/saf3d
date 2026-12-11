@@ -682,3 +682,211 @@ fn write_reference_png() {
         .unwrap();
     eprintln!("wrote {}", path.display());
 }
+
+// ---- Text, logos and pictures ---------------------------------------------------
+
+fn text(s: &str) -> ObjectKind {
+    ObjectKind::Text(crate::scene::TextSpec {
+        text: s.to_string(),
+        ..crate::scene::TextSpec::default()
+    })
+}
+
+fn brightest(c: Rgb) -> f32 {
+    c[0].max(c[1]).max(c[2])
+}
+
+#[test]
+fn glass_text_refracts() {
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 40.0));
+    s.sky.sun_azimuth = 0.0; // light the backdrop's front
+    let mut checker = preset("Checker").unwrap();
+    checker.colour = [0.15; 3];
+    checker.colour2 = [0.8; 3];
+    checker.pattern_scale = 0.3;
+    checker.gloss = 0.0;
+    add(
+        &mut s,
+        Shape::Square,
+        Transform {
+            pos: Vec3::new(0.0, 0.0, -3.0),
+            turn: Vec3::new(90.0, 0.0, 0.0),
+            size: Vec3::new(6.0, 1.0, 6.0),
+        },
+        checker,
+    );
+    let id = s.add(
+        text("Saf3D"),
+        Transform::default(),
+        preset("Glass").unwrap(),
+    );
+    let with = image(&s, 64, 64);
+    s.get_mut(id).unwrap().visible = false;
+    let without = image(&s, 64, 64);
+    assert!(with.iter().all(|c| finite(*c)), "NaN or negative pixels");
+    let changed = with
+        .iter()
+        .zip(&without)
+        .filter(|(a, b)| (0..3).map(|i| (a[i] - b[i]).abs()).sum::<f32>() > 0.05)
+        .count();
+    assert!(changed > 64 * 64 / 20, "only {changed} pixels changed");
+    for (i, (a, b)) in with.iter().zip(&without).enumerate() {
+        if brightest(*b) > 0.1 {
+            assert!(
+                brightest(*a) > 0.02,
+                "black hole at pixel {i}: {a:?} (background {b:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn picture_cutout_passes_rays_and_shadows() {
+    crate::io::assets::test_dir();
+    // 4×4: the left two columns clear, the right two opaque red.
+    let px: Vec<u8> = (0..16)
+        .flat_map(|i| {
+            if i % 4 >= 2 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        })
+        .collect();
+    let name = crate::io::assets::put(&crate::io::png::encode_png(4, 4, &px), "png").unwrap();
+    let cam = Vec3::new(0.0, 3.0, 6.0);
+    let mut s = empty(Camera::look_at(cam, Vec3::new(0.0, 1.0, 0.0), 40.0));
+    // The sun from behind the camera, so shadows fall behind the picture.
+    s.sky.sun_azimuth = 0.0;
+    s.sky.sun_elevation = 45.0;
+    add(&mut s, Shape::Ground, Transform::default(), matte([0.8; 3]));
+    // A 2×2 quad standing on the ground, facing the camera.
+    let pic = s.add(
+        ObjectKind::Picture(crate::scene::PictureSpec {
+            asset: name,
+            aspect: 1.0,
+        }),
+        place(Vec3::new(0.0, 1.0, 0.0), 1.0),
+        matte([0.1, 0.9, 0.1]),
+    );
+    let t = Tracer::new(&s, (64, 64));
+    let toward = |p: Vec3| Ray {
+        o: cam,
+        d: (p - cam).normalize(),
+    };
+    let down = |x: f32, z: f32| Ray {
+        o: Vec3::new(x, 5.0, z),
+        d: Vec3::NEG_Y,
+    };
+    let sum = |c: Rgb| c[0] + c[1] + c[2];
+
+    // Through the clear left half: the ground beyond, as if the picture weren't there.
+    let left = t.shade(&toward(Vec3::new(-0.5, 1.0, 0.0)), 0);
+    let mut bare = s.clone();
+    bare.get_mut(pic).unwrap().visible = false;
+    let bare_t = Tracer::new(&bare, (64, 64));
+    let ground = bare_t.shade(&toward(Vec3::new(-0.5, 1.0, 0.0)), 0);
+    assert!(
+        (0..3).all(|i| (left[i] - ground[i]).abs() < 1e-5),
+        "{left:?} vs ground {ground:?}"
+    );
+    // Through the right half: the picture's red, not the material's green.
+    let right = t.shade(&toward(Vec3::new(0.5, 1.0, 0.0)), 0);
+    assert!(is_red(right), "{right:?}");
+    // Behind it: the clear half casts no shadow, the opaque half does.
+    let lit = sum(t.shade(&down(-0.5, -1.0), 0));
+    let shade = sum(t.shade(&down(0.5, -1.0), 0));
+    assert!(shade < 0.6 * lit, "shadow {shade} vs lit {lit}");
+    let bare_lit = sum(bare_t.shade(&down(-0.5, -1.0), 0));
+    assert!((lit - bare_lit).abs() < 1e-5, "{lit} vs {bare_lit}");
+}
+
+#[test]
+fn missing_asset_renders_nothing() {
+    crate::io::assets::test_dir();
+    let kind = ObjectKind::Logo(crate::scene::LogoSpec {
+        asset: "0000000000000000-1.svg".into(),
+        depth: 0.3,
+        front: crate::scene::Bevel {
+            style: crate::scene::BevelStyle::Round,
+            size: 0.04,
+        },
+        back: crate::scene::Bevel {
+            style: crate::scene::BevelStyle::Flat,
+            size: 0.0,
+        },
+    });
+    assert!(crate::geom::geom_of(&kind).is_none());
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 40.0));
+    assert!(!crate::geom::missing_assets(&s));
+    add(&mut s, Shape::Sphere, Transform::default(), matte(RED));
+    s.add(kind, Transform::default(), matte(RED));
+    assert!(crate::geom::missing_assets(&s));
+    let t = Tracer::new(&s, (8, 8));
+    assert_eq!(t.objs.len(), 1, "only the sphere");
+}
+
+#[test]
+fn text_render_is_deterministic() {
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.5, 1.5, 4.0),
+        Vec3::new(0.0, 0.4, 0.0),
+        45.0,
+    ));
+    add(&mut s, Shape::Ground, Transform::default(), matte(GREY));
+    s.add(
+        text("Saf3D"),
+        place(Vec3::new(0.0, 0.45, 0.0), 1.0),
+        preset("Gold").unwrap(),
+    );
+    let a = quick(&s, (64, 36), Quality::Good);
+    let b = quick(&s, (64, 36), Quality::Good);
+    assert!(a.rgba == b.rgba);
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let c = one.install(|| quick(&s, (64, 36), Quality::Good));
+    assert!(a.rgba == c.rgba, "differs with one thread");
+    let distinct: std::collections::HashSet<&[u8]> = a.rgba.chunks(4).collect();
+    assert!(distinct.len() > 50);
+    // The text shows: hiding it changes the picture.
+    let id = s.objects.last().unwrap().id;
+    s.get_mut(id).unwrap().visible = false;
+    assert!(quick(&s, (64, 36), Quality::Good).rgba != a.rgba);
+}
+
+/// The reference scene plus a Gold "Saf3D" with a Round bevel.
+fn text_reference() -> Scene {
+    let mut s = reference_scene();
+    let spec = crate::scene::TextSpec {
+        text: "Saf3D".into(),
+        front: crate::scene::Bevel {
+            style: crate::scene::BevelStyle::Round,
+            size: 0.04,
+        },
+        ..crate::scene::TextSpec::default()
+    };
+    s.add(
+        ObjectKind::Text(spec),
+        place(Vec3::new(0.0, 0.5, 2.6), 1.0),
+        preset("Gold").unwrap(),
+    );
+    s
+}
+
+#[test]
+#[ignore]
+fn text_scene_speed() {
+    let s = text_reference();
+    // Geometry is built once and cached; time it apart from the render.
+    let start = Instant::now();
+    crate::geom::geom_of(&s.objects.last().unwrap().kind).expect("text geometry");
+    let build = start.elapsed();
+    let start = Instant::now();
+    let f = quick(&s, (1920, 1080), Quality::Good);
+    let took = start.elapsed();
+    eprintln!("text scene 1920x1080 Good: geometry {build:?}, render {took:?}");
+    assert!(f.done);
+    assert!(build + took < Duration::from_secs(30), "took {took:?}");
+}

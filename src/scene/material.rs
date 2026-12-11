@@ -41,7 +41,8 @@ pub struct Material {
     pub metal: bool,
 }
 
-fn lin(c: u8) -> f32 {
+/// One sRGB byte as linear light.
+pub(crate) fn lin(c: u8) -> f32 {
     let c = f32::from(c) / 255.0;
     if c <= 0.04045 {
         c / 12.92

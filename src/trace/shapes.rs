@@ -7,8 +7,12 @@
 //! - Pyramid: square base −1..1 at y = −1, apex (0, 1, 0).
 //! - Disc (radius 1) and Square (−1..1): in the XZ plane at y = 0, thin.
 //! - Ground and Water: the half-space y ≤ 0 (world y ≤ `pos.y`).
+//!
+//! Texts and logos are triangle meshes (see `geom::Bvh`); a picture is a
+//! quad in the XY plane at z = 0, seen from both sides.
 
 use super::ray::{Hit, Ray, Span};
+use crate::geom::Geom;
 use crate::scene::{Shape, Transform};
 use glam::{DVec3, Mat3, Mat4, Vec3};
 
@@ -114,23 +118,34 @@ pub struct Prepared {
     pub normal_m: Mat3,
     /// Conservative world-space bounding sphere.
     pub world_bound: Option<(Vec3, f32)>,
-    /// Disc or Square.
+    /// Disc, Square or picture.
     pub flat: bool,
 }
 
 impl Prepared {
-    pub fn new(id: u64, shape: &Shape, at: &Transform) -> Prepared {
+    pub fn new(id: u64, g: &Geom, at: &Transform) -> Prepared {
         let m = at.matrix();
         let inv = at.inverse();
+        let local = match g {
+            Geom::Prim(shape) => bound(shape),
+            Geom::Mesh(mg) => {
+                let (lo, hi) = mg.bvh.bounds();
+                Some(((lo + hi) * 0.5, (hi - lo).length() * 0.5))
+            }
+            Geom::Picture(pg) => Some((Vec3::ZERO, pg.half.length())),
+        };
         let world_bound =
-            bound(shape).map(|(c, r)| (m.transform_point3(c), r * at.size.abs().max_element()));
+            local.map(|(c, r)| (m.transform_point3(c), r * at.size.abs().max_element()));
         Prepared {
             id,
             inv,
             m,
             normal_m: Mat3::from_mat4(inv).transpose(),
             world_bound,
-            flat: matches!(shape, Shape::Disc | Shape::Square),
+            flat: matches!(
+                g,
+                Geom::Prim(Shape::Disc | Shape::Square) | Geom::Picture(_)
+            ),
         }
     }
 }
@@ -141,13 +156,11 @@ impl Prepared {
 ///
 /// Ground and Water ignore turn and size: they are the world half-space
 /// y ≤ `pos.y`, and their `local` is the world point minus (0, pos.y, 0).
-pub fn first_hit(
-    p: &Prepared,
-    shape: &Shape,
-    ray: &Ray,
-    t_min: f32,
-    t_max: f32,
-) -> Option<(Hit, bool)> {
+///
+/// A mesh reports its nearest triangle crossing. A picture is flat like a
+/// Disc, and where its texel is less than half opaque it isn't there: the
+/// ray passes on to whatever is behind.
+pub fn first_hit(p: &Prepared, g: &Geom, ray: &Ray, t_min: f32, t_max: f32) -> Option<(Hit, bool)> {
     if let Some((c, r)) = p.world_bound {
         let r = r * (1.0 + 1e-4);
         let oc = ray.o - c;
@@ -162,6 +175,46 @@ pub fn first_hit(
             return None;
         }
     }
+    let object_ray = || Ray {
+        o: p.inv.transform_point3(ray.o),
+        d: p.inv.transform_vector3(ray.d),
+    };
+    let to_world = |n: Vec3| (p.normal_m * n).normalize_or(n);
+    let shape = match g {
+        Geom::Prim(shape) => shape,
+        Geom::Mesh(mg) => {
+            return mg
+                .bvh
+                .first(&object_ray(), t_min, t_max)
+                .map(|(h, inside)| {
+                    (
+                        Hit {
+                            n: to_world(h.n),
+                            ..h
+                        },
+                        inside,
+                    )
+                });
+        }
+        Geom::Picture(pg) => {
+            let r = object_ray();
+            let t = -r.o.z / r.d.z;
+            if !(t > t_min && t < t_max) {
+                return None;
+            }
+            let q = r.at(t);
+            let local = Vec3::new(q.x, q.y, 0.0);
+            if q.x.abs() > pg.half.x || q.y.abs() > pg.half.y || pg.texel_at(local)[3] < 0.5 {
+                return None;
+            }
+            let h = Hit {
+                t,
+                n: to_world(Vec3::Z),
+                local,
+            };
+            return Some((h, false));
+        }
+    };
     let plane = matches!(shape, Shape::Ground | Shape::Water);
     let local_ray = if plane {
         Ray {
@@ -169,10 +222,7 @@ pub fn first_hit(
             d: ray.d,
         }
     } else {
-        Ray {
-            o: p.inv.transform_point3(ray.o),
-            d: p.inv.transform_vector3(ray.d),
-        }
+        object_ray()
     };
     for s in intersect(shape, &local_ray) {
         let (h, inside) = if s.enter.t > t_min {
@@ -186,11 +236,7 @@ pub fn first_hit(
         if h.t >= t_max {
             return None;
         }
-        let n = if plane {
-            h.n
-        } else {
-            (p.normal_m * h.n).normalize_or(h.n)
-        };
+        let n = if plane { h.n } else { to_world(h.n) };
         return Some((Hit { n, ..h }, inside));
     }
     None
@@ -790,9 +836,16 @@ mod tests {
         assert_eq!(s.exit, Some(s.enter));
         assert!(intersect(&q, &ray([1.1, 5., 0.], [0., -1., 0.])).is_empty());
         // first_hit never reports a flat shape as entered from inside.
-        let p = Prepared::new(1, &q, &Transform::default());
+        let p = Prepared::new(1, &Geom::Prim(q), &Transform::default());
         assert!(p.flat);
-        let (h, inside) = first_hit(&p, &q, &ray([0., -3., 0.], [0., 1., 0.]), EPS, 1e9).unwrap();
+        let (h, inside) = first_hit(
+            &p,
+            &Geom::Prim(q),
+            &ray([0., -3., 0.], [0., 1., 0.]),
+            EPS,
+            1e9,
+        )
+        .unwrap();
         assert!(close(h.t, 3.0) && !inside);
     }
 
@@ -808,11 +861,34 @@ mod tests {
         assert!(s.enter.t < 0.0);
         check(&s.exit.unwrap(), 5.0, Vec3::Y);
         // Above, looking up: nothing ahead.
-        let p = Prepared::new(1, &g, &Transform::default());
-        assert!(first_hit(&p, &g, &ray([0., 5., 0.], [0., 1., 0.]), EPS, 1e9).is_none());
-        let (h, inside) = first_hit(&p, &g, &ray([0., 5., 0.], [0., -1., 0.]), EPS, 1e9).unwrap();
+        let p = Prepared::new(1, &Geom::Prim(g), &Transform::default());
+        assert!(
+            first_hit(
+                &p,
+                &Geom::Prim(g),
+                &ray([0., 5., 0.], [0., 1., 0.]),
+                EPS,
+                1e9
+            )
+            .is_none()
+        );
+        let (h, inside) = first_hit(
+            &p,
+            &Geom::Prim(g),
+            &ray([0., 5., 0.], [0., -1., 0.]),
+            EPS,
+            1e9,
+        )
+        .unwrap();
         assert!(close(h.t, 5.0) && !inside);
-        let (h, inside) = first_hit(&p, &g, &ray([0., -5., 0.], [0., 1., 0.]), EPS, 1e9).unwrap();
+        let (h, inside) = first_hit(
+            &p,
+            &Geom::Prim(g),
+            &ray([0., -5., 0.], [0., 1., 0.]),
+            EPS,
+            1e9,
+        )
+        .unwrap();
         assert!(close(h.t, 5.0) && inside);
         check(&h, 5.0, Vec3::Y);
     }
@@ -826,17 +902,17 @@ mod tests {
             turn: Vec3::new(30.0, 40.0, 50.0),
             size: Vec3::new(2.0, 0.1, 5.0),
         };
-        let p = Prepared::new(9, &w, &at);
+        let p = Prepared::new(9, &Geom::Prim(w), &at);
         assert_eq!(p.world_bound, None);
         let r = ray([0., 4.5, 0.], [0., -3., 4.]);
-        let (h, inside) = first_hit(&p, &w, &r, EPS, 1e9).unwrap();
+        let (h, inside) = first_hit(&p, &Geom::Prim(w), &r, EPS, 1e9).unwrap();
         assert!(!inside);
         check(&h, 25.0 / 3.0, Vec3::Y);
         assert!(close(r.at(h.t).y, -0.5));
         // Pattern space is the world point lifted to the plane's height.
         assert!(near(h.local, r.at(h.t) + Vec3::new(0.0, 0.5, 0.0)));
         // t_max cuts it off.
-        assert!(first_hit(&p, &w, &r, EPS, 8.0).is_none());
+        assert!(first_hit(&p, &Geom::Prim(w), &r, EPS, 8.0).is_none());
     }
 
     #[test]
@@ -850,12 +926,12 @@ mod tests {
             size: Vec3::new(2.0, 1.0, 1.0),
         };
         let shape = Shape::Sphere;
-        let p = Prepared::new(4, &shape, &at);
+        let p = Prepared::new(4, &Geom::Prim(shape), &at);
         let (c, r) = p.world_bound.unwrap();
         assert!(near(c, at.pos) && close(r, 2.0));
         // Along +x at z = 4: (x-1)² <= 3/4.
         let ry = ray([-5., 2., 4.], [1., 0., 0.]);
-        let (h, inside) = first_hit(&p, &shape, &ry, EPS, 1e9).unwrap();
+        let (h, inside) = first_hit(&p, &Geom::Prim(shape), &ry, EPS, 1e9).unwrap();
         assert!(!inside);
         let x = 1.0 - 0.75f32.sqrt();
         assert!(close(h.t, x + 5.0), "{}", h.t);
@@ -865,10 +941,19 @@ mod tests {
         assert!(h.n.dot(ry.d) < 0.0);
         // Along the long axis: in at z = 1, out at z = 5.
         let ry = ray([1., 2., -5.], [0., 0., 1.]);
-        let (h, _) = first_hit(&p, &shape, &ry, EPS, 1e9).unwrap();
+        let (h, _) = first_hit(&p, &Geom::Prim(shape), &ry, EPS, 1e9).unwrap();
         check(&h, 6.0, Vec3::NEG_Z);
         // A miss well clear of the bound.
-        assert!(first_hit(&p, &shape, &ray([-5., 5., 4.], [1., 0., 0.]), EPS, 1e9).is_none());
+        assert!(
+            first_hit(
+                &p,
+                &Geom::Prim(shape),
+                &ray([-5., 5., 4.], [1., 0., 0.]),
+                EPS,
+                1e9
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -878,18 +963,24 @@ mod tests {
             ..Transform::default()
         };
         for shape in [Shape::Sphere, Shape::Cube, Shape::Cylinder] {
-            let p = Prepared::new(2, &shape, &at);
-            let (h, inside) =
-                first_hit(&p, &shape, &ray([0., 1., 0.], [1., 0., 0.]), EPS, 1e9).unwrap();
+            let p = Prepared::new(2, &Geom::Prim(shape), &at);
+            let (h, inside) = first_hit(
+                &p,
+                &Geom::Prim(shape),
+                &ray([0., 1., 0.], [1., 0., 0.]),
+                EPS,
+                1e9,
+            )
+            .unwrap();
             assert!(inside, "{shape:?}");
             check(&h, 1.0, Vec3::X);
         }
         // Just past the exit: nothing.
-        let p = Prepared::new(2, &Shape::Sphere, &at);
+        let p = Prepared::new(2, &Geom::Prim(Shape::Sphere), &at);
         assert!(
             first_hit(
                 &p,
-                &Shape::Sphere,
+                &Geom::Prim(Shape::Sphere),
                 &ray([1.01, 1., 0.], [1., 0., 0.]),
                 EPS,
                 1e9
@@ -898,11 +989,25 @@ mod tests {
         );
         // Behind the ray start, the torus's second span is still found.
         let t = Shape::Torus { minor: 0.25 };
-        let p = Prepared::new(3, &t, &Transform::default());
-        let (h, inside) = first_hit(&p, &t, &ray([-1., 0., 0.], [1., 0., 0.]), EPS, 1e9).unwrap();
+        let p = Prepared::new(3, &Geom::Prim(t), &Transform::default());
+        let (h, inside) = first_hit(
+            &p,
+            &Geom::Prim(t),
+            &ray([-1., 0., 0.], [1., 0., 0.]),
+            EPS,
+            1e9,
+        )
+        .unwrap();
         assert!(inside);
         check(&h, 0.25, Vec3::X);
-        let (h, inside) = first_hit(&p, &t, &ray([0., 0., 0.], [1., 0., 0.]), EPS, 1e9).unwrap();
+        let (h, inside) = first_hit(
+            &p,
+            &Geom::Prim(t),
+            &ray([0., 0., 0.], [1., 0., 0.]),
+            EPS,
+            1e9,
+        )
+        .unwrap();
         assert!(!inside);
         check(&h, 0.75, Vec3::NEG_X);
     }

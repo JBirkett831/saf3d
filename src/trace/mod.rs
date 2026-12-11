@@ -11,6 +11,7 @@ pub mod sky;
 pub use ray::{Hit, Ray, Span};
 pub use shapes::{Prepared, bound, first_hit, intersect};
 
+use crate::geom::{Geom, geom_of};
 use crate::scene::material::{Material, Rgb};
 use crate::scene::presets::preset;
 use crate::scene::{Camera, ObjectKind, Quality, Scene, Shape, Transform};
@@ -23,11 +24,25 @@ use std::time::{Duration, Instant};
 /// Rays stop bouncing at this depth.
 pub const MAX_DEPTH: u32 = 8;
 
-/// One visible shape, ready to trace.
+/// One visible body, ready to trace.
 struct Obj {
     p: Prepared,
-    shape: Shape,
+    geom: Geom,
     m: Material,
+}
+
+impl Obj {
+    /// Surface colour at object-space `local`: a picture's own colour, or
+    /// the material's (with its pattern).
+    fn colour(&self, local: Vec3) -> Rgb {
+        match &self.geom {
+            Geom::Picture(pg) => {
+                let t = pg.texel_at(local);
+                [t[0], t[1], t[2]]
+            }
+            _ => pattern::surface_colour(&self.m, local),
+        }
+    }
 }
 
 /// A point light: colour already scaled by strength.
@@ -61,22 +76,25 @@ impl Tracer {
         let mut lamps = Vec::new();
         for o in scene.objects.iter().filter(|o| o.visible) {
             match &o.kind {
-                ObjectKind::Shape(s) => objs.push(Obj {
-                    p: Prepared::new(o.id, s, &o.at),
-                    shape: *s,
-                    m: o.material.clone(),
-                }),
                 ObjectKind::Light(l) => lamps.push(Lamp {
                     pos: o.at.pos,
                     colour: l.colour.map(|c| c * l.strength),
                     range: l.range.max(1e-3),
                 }),
-                // Text, logos and pictures join the tracer in a later task.
-                _ => continue,
+                // A logo or picture whose asset is missing is left out.
+                kind => {
+                    if let Some(geom) = geom_of(kind) {
+                        objs.push(Obj {
+                            p: Prepared::new(o.id, &geom, &o.at),
+                            geom,
+                            m: o.material.clone(),
+                        });
+                    }
+                }
             }
         }
         let planes = (0..objs.len())
-            .filter(|&i| matches!(objs[i].shape, Shape::Ground | Shape::Water))
+            .filter(|&i| matches!(objs[i].geom, Geom::Prim(Shape::Ground | Shape::Water)))
             .collect();
         let sky = SkyShade::new(&scene.sky);
         let sun_on = sky.sun_light().iter().any(|c| *c > 0.0);

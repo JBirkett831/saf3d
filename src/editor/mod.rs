@@ -15,6 +15,7 @@ use std::{
 };
 
 use crate::{
+    geom::geom_of,
     io::{
         saver::Job,
         store::{Claim, Id, Recent, Store},
@@ -908,18 +909,15 @@ impl Editor {
         let mut best: Option<(f32, u64)> = None;
         for o in scene.objects.iter().filter(|o| o.visible) {
             let t = match &o.kind {
-                ObjectKind::Shape(s) => {
-                    let p = Prepared::new(o.id, s, &o.at);
-                    first_hit(&p, s, &ray, 1e-4, f32::INFINITY).map(|(h, _)| h.t)
-                }
                 ObjectKind::Light(_) => self
                     .view
                     .to_screen(o.at.pos, self.win)
                     .filter(|p| (p.0 - at.0).hypot(p.1 - at.1) <= LIGHT_PICK)
                     .map(|_| (o.at.pos - ray.o).length()),
-                // Text, logos and pictures are pickable once they have
-                // geometry (later tasks).
-                _ => None,
+                kind => geom_of(kind).and_then(|g| {
+                    let p = Prepared::new(o.id, &g, &o.at);
+                    first_hit(&p, &g, &ray, 1e-4, f32::INFINITY).map(|(h, _)| h.t)
+                }),
             };
             if let Some(t) = t
                 && best.is_none_or(|(b, _)| t < b)
