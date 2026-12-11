@@ -3643,6 +3643,7 @@ fn add_shaped_lights_and_turn_them() {
             panic!("{item:?} added {:?}", o.kind)
         };
         assert_eq!(l.shape, shape);
+        assert_eq!(o.name, item.label(), "named by shape");
         assert!((o.at.pos.y - 3.0).abs() < 1e-6);
         assert_eq!(e.selected, Some(o.id));
         // Every light moves; all but a point light turn; none size.

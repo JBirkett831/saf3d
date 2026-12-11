@@ -1470,3 +1470,50 @@ fn soft_shadows_effect_softens_point_lights() {
     assert!(edge > 0.0 && edge < lit, "edge {edge}, lit {lit}");
     assert_eq!(sum(ground_light(&soft, -1.0, 0.0, 16)), 0.0);
 }
+
+/// A spot in a turned group points along the group's turn of its −y.
+#[test]
+fn spot_in_turned_group_follows_group() {
+    use crate::scene::LampShape;
+    let mut s = lamp_scene(
+        lamp_with(LampShape::SPOT),
+        place(Vec3::new(0.0, 4.0, 0.0), 1.0),
+    );
+    let lamp = s.objects.last().unwrap().id;
+    // The group sits at the origin, tipped 40° about x; the spot's own
+    // place is 4 up inside it.
+    let g = s.add(
+        ObjectKind::Group,
+        Transform {
+            turn: Vec3::new(40.0, 0.0, 0.0),
+            ..Transform::default()
+        },
+        matte(GREY),
+    );
+    s.get_mut(lamp).unwrap().parent = Some(g);
+    let world = s.layout().world[s.objects.iter().position(|o| o.id == lamp).unwrap()];
+    let pos = world.w_axis.truncate();
+    let down = -(world.y_axis.truncate().normalize());
+    assert!(down.z.abs() > 0.5, "the group tips the spot: {down:?}");
+    let hit = pos + down * (pos.y / -down.y);
+    let t = Tracer::new(&s, (8, 8));
+    assert!(
+        sum(ground_light(&t, hit.x, hit.z, 1)) > 0.05,
+        "dark at {hit:?}"
+    );
+    // Straight below the light is outside the cone.
+    assert_eq!(sum(ground_light(&t, pos.x, pos.z, 1)), 0.0);
+}
+
+#[test]
+fn light_grid_follows_quality() {
+    let grid = |q: Quality| Ctx::new(0, 0, 0, q.samples()).grid;
+    assert_eq!(
+        [
+            grid(Quality::Draft),
+            grid(Quality::Good),
+            grid(Quality::Best)
+        ],
+        [2, 3, 4]
+    );
+}

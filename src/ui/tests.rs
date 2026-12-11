@@ -1852,17 +1852,13 @@ fn light_pill_rows() {
     in_order(
         &s,
         &[
-            "Turn",
-            "Strength",
-            "Range",
-            "Color",
-            "Width",
-            "Height",
-            "Shadow softness",
-            "Gel",
+            "Turn", "Strength", "Range", "Color", "Width", "Height", "Gel",
         ],
     );
     assert!(!has(&s, Target::Control(Control::LightCone)));
+    // Always soft (R55): no Shadow softness row, and nothing to set.
+    assert!(!texts(&s).iter().any(|t| t.starts_with("Shadow softness")));
+    assert!(!has(&s, Target::Control(Control::ShadowSoftness)));
     e.set_number(Control::LightWidth, 0.01);
     e.set_number(Control::LightHeight, 3.0);
     e.set_number(Control::ShadowSoftness, 0.25);
@@ -1876,5 +1872,5 @@ fn light_pill_rows() {
             height: 3.0
         }
     );
-    assert_eq!(a.shadow_softness, 0.25);
+    assert_eq!(a.shadow_softness, 0.0);
 }

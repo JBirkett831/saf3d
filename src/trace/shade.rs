@@ -69,7 +69,9 @@ fn lamp_light(
     let n = ctx.grid.clamp(1, 4);
     let w = 1.0 / (n * n) as f32;
     let cell = |i: u32| {
-        let stream = sample::LAMP.wrapping_add(k.wrapping_mul(256)) + i;
+        let stream = sample::LAMP
+            .wrapping_add(k.wrapping_mul(256))
+            .wrapping_add(i);
         square_grid(n, i, rand2(ctx.px, ctx.py, ctx.s, depth, stream))
     };
     match lamp.beam {

@@ -146,7 +146,11 @@ impl Editor {
                 }
                 _ => return None,
             },
-            ShadowSoftness => l()?.shadow_softness,
+            // An area light is always soft (R55).
+            ShadowSoftness => match l()? {
+                l if matches!(l.shape, LampShape::Area { .. }) => return None,
+                l => l.shadow_softness,
+            },
             GelScale => l()?.gel.as_ref()?.scale,
             TorusMinor => match o()?.kind {
                 ObjectKind::Shape(Shape::Torus { minor }) => minor,

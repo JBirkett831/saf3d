@@ -82,7 +82,10 @@ fn light_rows(ed: &Editor, l: &Lamp) -> Vec<Row> {
             rows.push(num(ed, Control::LightHeight, "Height", ""));
         }
     }
-    rows.push(num(ed, Control::ShadowSoftness, "Shadow softness", ""));
+    // An area light is always soft (R55).
+    if !matches!(l.shape, LampShape::Area { .. }) {
+        rows.push(num(ed, Control::ShadowSoftness, "Shadow softness", ""));
+    }
     if l.shape != LampShape::Point {
         let now = l.gel.as_ref().map_or(Pattern::None, |g| g.pattern);
         rows.push(Row::ChipLines(

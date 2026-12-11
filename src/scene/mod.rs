@@ -261,7 +261,13 @@ impl Scene {
         let name = match &kind {
             ObjectKind::Shape(Shape::Torus { .. }) => "Torus".to_string(),
             ObjectKind::Shape(s) => format!("{s:?}"),
-            ObjectKind::Light(_) => "Light".to_string(),
+            ObjectKind::Light(l) => match l.shape {
+                LampShape::Point => "Light",
+                LampShape::Spot { .. } => "Spot light",
+                LampShape::Square { .. } => "Square light",
+                LampShape::Area { .. } => "Area light",
+            }
+            .to_string(),
             ObjectKind::Text(_) => "Text".to_string(),
             ObjectKind::Logo(_) => "Logo".to_string(),
             ObjectKind::Picture(_) => "Picture".to_string(),
