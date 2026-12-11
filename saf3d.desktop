@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Saf3D
+GenericName=3D Scene Designer
+Comment=Design 3D scenes and render them with a ray tracer
+Exec=saf3d
+Icon=applications-graphics
+Terminal=false
+Categories=Graphics;3DGraphics;
+StartupWMClass=saf3d
