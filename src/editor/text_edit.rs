@@ -54,7 +54,7 @@ pub(super) struct Typing {
 /// lights, and a logo or picture whose file is missing.
 pub(super) fn local_bounds(kind: &ObjectKind) -> Option<(Vec3, Vec3)> {
     match geom_of(kind)? {
-        Geom::Mesh(m) => Some(m.bvh.bounds()),
+        Geom::Mesh(m) => Some(m.bounds()),
         Geom::Picture(p) => Some((-p.half.extend(0.0), p.half.extend(0.0))),
         Geom::Prim(_) => None,
     }

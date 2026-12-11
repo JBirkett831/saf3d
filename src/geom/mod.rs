@@ -9,7 +9,7 @@ pub use bvh::Bvh;
 pub use picture::Picture;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use glam::{Vec2, Vec3};
 
@@ -29,9 +29,34 @@ pub enum Geom {
 #[derive(Debug)]
 pub struct MeshGeom {
     pub mesh: Mesh,
-    pub bvh: Bvh,
+    /// Built on the first trace or pick: the preview never needs it, and
+    /// it is most of a text's cost.
+    bvh: OnceLock<Bvh>,
+    /// The mesh's box (the same as the BVH's).
+    bounds: (Vec3, Vec3),
     /// The cache key: FNV-1a of the kind's JSON.
     pub key: u64,
+}
+
+impl MeshGeom {
+    pub fn new(mesh: Mesh, key: u64) -> MeshGeom {
+        MeshGeom {
+            bounds: bvh::mesh_bounds(&mesh),
+            mesh,
+            bvh: OnceLock::new(),
+            key,
+        }
+    }
+
+    /// The BVH, built on first use.
+    pub fn bvh(&self) -> &Bvh {
+        self.bvh.get_or_init(|| Bvh::new(&self.mesh))
+    }
+
+    /// The mesh's box, lowest corner first (zero for an empty mesh).
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        self.bounds
+    }
 }
 
 /// A picture quad in the XY plane at z = 0, `half` its half-size.
@@ -151,10 +176,7 @@ pub fn geom_key(kind: &ObjectKind) -> Option<u64> {
 }
 
 fn build(kind: &ObjectKind, key: u64) -> Option<Geom> {
-    let mesh = |mesh: Mesh| {
-        let bvh = Bvh::new(&mesh);
-        Geom::Mesh(Arc::new(MeshGeom { mesh, bvh, key }))
-    };
+    let mesh = |mesh: Mesh| Geom::Mesh(Arc::new(MeshGeom::new(mesh, key)));
     let read = |name: &str| std::fs::read(assets::path(name)?).ok();
     Some(match kind {
         ObjectKind::Text(t) => mesh(extrude::extrude(
@@ -222,6 +244,21 @@ mod tests {
         ));
     }
 
+    /// The preview never needs the BVH: `geom_of` leaves it to the first
+    /// trace or pick, and the mesh's own box matches the BVH's.
+    #[test]
+    fn bvh_is_built_on_first_use() {
+        let Some(Geom::Mesh(m)) = geom_of(&text("lazy BVH")) else {
+            panic!("text is a mesh");
+        };
+        assert!(m.bvh.get().is_none(), "not built by geom_of");
+        let (lo, hi) = m.bounds();
+        assert!(hi.x > lo.x && hi.y > lo.y && hi.z > lo.z);
+        assert_eq!(m.bvh().bounds(), (lo, hi));
+        assert!(m.bvh.get().is_some(), "built once asked for");
+        assert!(std::ptr::eq(m.bvh(), m.bvh()), "and kept");
+    }
+
     /// A cached mesh of `n` (degenerate) triangles.
     fn mesh_of(n: usize, key: u64) -> Geom {
         let mesh = Mesh {
@@ -230,8 +267,7 @@ mod tests {
             tri: vec![[0, 1, 2]; n],
             uv: Vec::new(),
         };
-        let bvh = Bvh::new(&mesh);
-        Geom::Mesh(Arc::new(MeshGeom { mesh, bvh, key }))
+        Geom::Mesh(Arc::new(MeshGeom::new(mesh, key)))
     }
 
     #[test]
@@ -271,6 +307,40 @@ mod tests {
         }
         assert_eq!(c.map.len(), 3);
         assert!(c.get(0).is_none() && c.get(4).is_some());
+    }
+
+    /// What one edit of a long text costs the window thread: `geom_of`
+    /// on a text not yet cached. `cargo test --release text_geom_edit_speed
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn text_geom_edit_speed() {
+        for len in [20, 200, 1000] {
+            let base: String = "The quick brown fox jumps over the lazy dog. "
+                .chars()
+                .cycle()
+                .take(len - 2)
+                .collect();
+            let (mut ms, mut bvh) = (Vec::new(), Vec::new());
+            for i in 0..5 {
+                let kind = text(&format!("{base}{i:02}"));
+                let t = std::time::Instant::now();
+                let Some(Geom::Mesh(m)) = geom_of(&kind) else {
+                    panic!("text is a mesh")
+                };
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+                // What the first trace or pick adds, off the edit path.
+                let t = std::time::Instant::now();
+                m.bvh();
+                bvh.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            ms.sort_by(f64::total_cmp);
+            bvh.sort_by(f64::total_cmp);
+            eprintln!(
+                "{len} chars: geom_of median {:.1} ms (all {ms:.1?}); first bvh() median {:.1} ms",
+                ms[2], bvh[2]
+            );
+        }
     }
 
     #[test]

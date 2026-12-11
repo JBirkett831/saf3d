@@ -129,7 +129,7 @@ impl Prepared {
         let local = match g {
             Geom::Prim(shape) => bound(shape),
             Geom::Mesh(mg) => {
-                let (lo, hi) = mg.bvh.bounds();
+                let (lo, hi) = mg.bounds();
                 Some(((lo + hi) * 0.5, (hi - lo).length() * 0.5))
             }
             Geom::Picture(pg) => Some((Vec3::ZERO, pg.half.length())),
@@ -184,7 +184,7 @@ pub fn first_hit(p: &Prepared, g: &Geom, ray: &Ray, t_min: f32, t_max: f32) -> O
         Geom::Prim(shape) => shape,
         Geom::Mesh(mg) => {
             return mg
-                .bvh
+                .bvh()
                 .first(&mg.mesh, &object_ray(), t_min, t_max)
                 .map(|(h, inside)| {
                     (

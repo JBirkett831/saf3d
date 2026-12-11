@@ -176,6 +176,29 @@ fn partition(s: &mut [Item], left: impl Fn(&Item) -> bool) -> usize {
     i
 }
 
+/// Triangle `t`'s box, or `None` if a corner is missing or not finite
+/// (the BVH leaves such triangles out).
+fn tri_box(mesh: &Mesh, t: &[u32; 3]) -> Option<(Vec3, Vec3)> {
+    let [a, b, c] = t.map(|v| mesh.pos.get(v as usize).copied());
+    let (a, b, c) = (a?, b?, c?);
+    (a.is_finite() && b.is_finite() && c.is_finite()).then(|| (a.min(b).min(c), a.max(b).max(c)))
+}
+
+/// A node box, grown by `PAD`.
+fn padded(min: Vec3, max: Vec3) -> (Vec3, Vec3) {
+    let pad = min.abs().max(max.abs()).max_element() * PAD + f32::MIN_POSITIVE;
+    (min - Vec3::splat(pad), max + Vec3::splat(pad))
+}
+
+/// The box `Bvh::new(mesh).bounds()` gives, without building it.
+pub fn mesh_bounds(mesh: &Mesh) -> (Vec3, Vec3) {
+    mesh.tri
+        .iter()
+        .filter_map(|t| tri_box(mesh, t))
+        .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+        .map_or((Vec3::ZERO, Vec3::ZERO), |(a, b)| padded(a, b))
+}
+
 impl Bvh {
     pub fn new(mesh: &Mesh) -> Bvh {
         let mut items: Vec<Item> = mesh
@@ -183,11 +206,10 @@ impl Bvh {
             .iter()
             .enumerate()
             .filter_map(|(i, t)| {
-                let [a, b, c] = t.map(|v| mesh.pos.get(v as usize).copied());
-                let (a, b, c) = (a?, b?, c?);
-                (a.is_finite() && b.is_finite() && c.is_finite()).then(|| Item {
-                    min: a.min(b).min(c),
-                    max: a.max(b).max(c),
+                let (min, max) = tri_box(mesh, t)?;
+                Some(Item {
+                    min,
+                    max,
                     tri: i as u32,
                 })
             })
@@ -215,9 +237,7 @@ impl Bvh {
                 cmin = cmin.min(c);
                 cmax = cmax.max(c);
             }
-            let pad = bmin.abs().max(bmax.abs()).max_element() * PAD + f32::MIN_POSITIVE;
-            nodes[ni].min = bmin - Vec3::splat(pad);
-            nodes[ni].max = bmax + Vec3::splat(pad);
+            (nodes[ni].min, nodes[ni].max) = padded(bmin, bmax);
             match split(s, bmin, bmax, cmin, cmax, depth) {
                 None => {
                     nodes[ni].first = lo as u32;

@@ -1283,7 +1283,7 @@ fn shift_enter() -> Input {
 /// The lowest y of an object's real bounds, at its size (no turn).
 fn bottom(o: &crate::scene::Object) -> f32 {
     let lo = match geom_of(&o.kind).expect("has geometry") {
-        Geom::Mesh(m) => m.bvh.bounds().0.y,
+        Geom::Mesh(m) => m.bounds().0.y,
         Geom::Picture(p) => -p.half.y,
         Geom::Prim(_) => panic!("a primitive"),
     };
