@@ -23,8 +23,8 @@ use crate::{
         store::{Claim, Id, Recent, Store},
     },
     scene::{
-        Align, BevelStyle, Material, ObjectKind, Pattern, Quality, Rgb, Scene, Shape, TextSpec,
-        Transform, presets,
+        Align, BevelStyle, Layout, Material, ObjectKind, Pattern, Quality, Rgb, Scene, Shape,
+        TextSpec, Transform, presets,
     },
     terrain,
     trace::{Frame, Prepared, bound, first_hit, shapes::stretch},
@@ -95,21 +95,31 @@ fn prim_box(s: Shape) -> Option<(Vec3, Vec3)> {
 /// Object `id`'s world box (lowest corner first): its own box through its
 /// world matrix, or for a group the union of everything in it. `None` for
 /// a light, an endless plane, a missing asset or an empty group.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "model placement (stage 4a task 7) uses it")
+)]
 pub(crate) fn world_bounds(s: &Scene, id: u64) -> Option<(Vec3, Vec3)> {
-    let o = s.get(id)?;
+    world_bounds_in(s, &s.layout(), id)
+}
+
+/// [`world_bounds`] with the scene's layout already made.
+fn world_bounds_in(s: &Scene, lay: &Layout, id: u64) -> Option<(Vec3, Vec3)> {
+    let i = lay.index(id)?;
+    let o = &s.objects[i];
     if o.kind == ObjectKind::Group {
         return s
             .descendants(id)
             .into_iter()
             .filter(|d| s.get(*d).is_some_and(|o| o.kind != ObjectKind::Group))
-            .filter_map(|d| world_bounds(s, d))
+            .filter_map(|d| world_bounds_in(s, lay, d))
             .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
     }
     let (lo, hi) = match &o.kind {
         ObjectKind::Shape(sh) => prim_box(*sh)?,
         k => terrain_edit::terrain_bounds(k).or_else(|| text_edit::local_bounds(k))?,
     };
-    let m = s.world_matrix(id);
+    let m = lay.world[i];
     (0..8)
         .map(|i| {
             let pick = |b: usize, a: f32, z: f32| if i & b == 0 { a } else { z };
@@ -1143,8 +1153,12 @@ impl Editor {
         let scene = self.scene.as_ref()?;
         let ray = self.view.ray_at(at, self.win);
         let mut best: Option<(f32, u64)> = None;
-        for o in scene.objects.iter().filter(|o| scene.shown(o.id)) {
-            let world = scene.world_matrix(o.id);
+        let lay = scene.layout();
+        for (i, o) in scene.objects.iter().enumerate() {
+            if !lay.shown[i] {
+                continue;
+            }
+            let world = lay.world[i];
             let t = match &o.kind {
                 ObjectKind::Light(_) => {
                     let pos = world.w_axis.truncate();
@@ -1399,8 +1413,9 @@ impl Editor {
     /// F: fit the selection (or, with none, every finite object) in the view.
     fn frame_selection(&mut self) {
         let Some(s) = &self.scene else { return };
+        let lay = s.layout();
         let ball = |o: &crate::scene::Object| {
-            let m = s.world_matrix(o.id);
+            let m = lay.index(o.id).map_or(Mat4::IDENTITY, |i| lay.world[i]);
             let pos = m.w_axis.truncate();
             match &o.kind {
                 ObjectKind::Shape(sh) => match bound(sh) {
@@ -1408,7 +1423,7 @@ impl Editor {
                     None => (pos, PLANE_FRAME),
                 },
                 // The union of everything in it.
-                ObjectKind::Group => match world_bounds(s, o.id) {
+                ObjectKind::Group => match world_bounds_in(s, &lay, o.id) {
                     Some((lo, hi)) => ((lo + hi) / 2.0, (hi - lo).length() / 2.0),
                     None => (pos, 1.0),
                 },
@@ -1429,12 +1444,13 @@ impl Editor {
             None => s
                 .objects
                 .iter()
-                .filter(|o| {
-                    s.shown(o.id)
+                .enumerate()
+                .filter(|(i, o)| {
+                    lay.shown[*i]
                         && o.kind != ObjectKind::Group
                         && !matches!(o.kind, ObjectKind::Shape(s) if is_plane(s))
                 })
-                .map(ball)
+                .map(|(_, o)| ball(o))
                 .collect(),
         };
         if balls.is_empty() {

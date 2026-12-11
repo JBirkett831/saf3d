@@ -668,3 +668,49 @@ fn parent_matrix_and_shown_follow_the_chain() {
     assert!(s.shown(s.objects[1].id));
     assert!(!s.shown(9999));
 }
+
+#[test]
+fn layout_matches_per_object_queries() {
+    let mut s = new_scene();
+    let outer = s.add(
+        ObjectKind::Group,
+        Transform {
+            pos: Vec3::new(1.0, -0.0, 2.0),
+            turn: Vec3::new(10.0, 45.0, -0.0),
+            size: Vec3::new(2.0, 1.0, -0.5),
+        },
+        Material::default(),
+    );
+    let inner = child(&mut s, outer, Vec3::new(0.0, 1.0, -0.0));
+    s.get_mut(inner).unwrap().kind = ObjectKind::Group;
+    s.get_mut(inner).unwrap().at.turn = Vec3::new(0.0, 0.0, 30.0);
+    let leaf = child(&mut s, inner, Vec3::new(1.0, 0.0, 0.0));
+    s.get_mut(leaf).unwrap().at.turn = Vec3::new(-20.0, 0.0, 0.0);
+    // A loop a ↔ b, with c hanging under a.
+    let a = child(&mut s, outer, Vec3::X);
+    let b = child(&mut s, a, Vec3::Y);
+    s.get_mut(a).unwrap().parent = Some(b);
+    s.get_mut(a).unwrap().at.turn = Vec3::new(0.0, 60.0, 0.0);
+    let c = child(&mut s, a, Vec3::Z);
+    // Its own parent, a missing parent, and a hidden group.
+    let selfish = child(&mut s, 0, Vec3::ONE);
+    s.get_mut(selfish).unwrap().parent = Some(selfish);
+    child(&mut s, 9999, Vec3::NEG_ONE);
+    let hidden = s.add(ObjectKind::Group, Transform::default(), Material::default());
+    s.get_mut(hidden).unwrap().visible = false;
+    let under = child(&mut s, hidden, Vec3::ONE);
+    let l = s.layout();
+    let bits = |m: glam::Mat4| m.to_cols_array().map(f32::to_bits);
+    for (i, o) in s.objects.iter().enumerate() {
+        assert_eq!(l.index(o.id), Some(i));
+        assert_eq!(bits(l.world[i]), bits(s.world_matrix(o.id)), "{}", o.id);
+        assert_eq!(l.shown[i], s.shown(o.id), "{}", o.id);
+        assert_eq!(l.top[i], s.top_level(o.id), "{}", o.id);
+    }
+    assert_eq!(l.top_of(leaf), outer);
+    assert!(!l.shown[l.index(under).unwrap()]);
+    // In a loop, each is its own top (so keeps its bead); c tops at a.
+    assert_eq!((s.top_level(a), s.top_level(b)), (a, b));
+    assert_eq!(s.top_level(c), a);
+    assert_eq!(l.top_of(9999), 9999);
+}

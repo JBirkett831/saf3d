@@ -229,8 +229,11 @@ impl Editor {
         let scene = self.scene.as_ref()?;
         let ray = self.view.ray_at(at, self.win);
         let mut best: Option<(f32, u64, Vec2)> = None;
-        for o in scene.objects.iter().filter(|o| scene.shown(o.id)) {
-            if !matches!(o.kind, ObjectKind::Terrain(_)) || only.is_some_and(|id| id != o.id) {
+        for o in &scene.objects {
+            if !matches!(o.kind, ObjectKind::Terrain(_))
+                || only.is_some_and(|id| id != o.id)
+                || !scene.shown(o.id)
+            {
                 continue;
             }
             let world = scene.world_matrix(o.id);

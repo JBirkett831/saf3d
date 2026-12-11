@@ -14,6 +14,7 @@ pub use lights::{Gel, Lamp, LampShape};
 pub use material::{Material, Pattern, Rgb};
 use serde::{Deserialize, Serialize};
 pub use sky::Sky;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 pub use terrain::{Brush, Style, TerrainLook, TerrainSpec, band_weights};
 pub use text::{Align, BEVEL_STYLES, Bevel, BevelStyle, LogoSpec, PictureSpec, TextSpec};
@@ -192,6 +193,40 @@ impl fmt::Display for SceneError {
 
 impl std::error::Error for SceneError {}
 
+/// ((first × second) × …): a chain's matrices from the top down; identity
+/// for none.
+fn top_down(mut ms: impl Iterator<Item = Mat4>) -> Mat4 {
+    let Some(first) = ms.next() else {
+        return Mat4::IDENTITY;
+    };
+    ms.fold(first, |m, down| m * down)
+}
+
+/// Per-object placement from [`Scene::layout`], indexed like
+/// `Scene::objects`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    index: HashMap<u64, usize>,
+    /// Object space to world.
+    pub world: Vec<Mat4>,
+    /// It and every group above it are visible.
+    pub shown: Vec<bool>,
+    /// The id of the group (or object) at the top of its chain.
+    pub top: Vec<u64>,
+}
+
+impl Layout {
+    /// Where object `id` is in `Scene::objects` (and these tables).
+    pub fn index(&self, id: u64) -> Option<usize> {
+        self.index.get(&id).copied()
+    }
+
+    /// Object `id`'s top-level object; `id` itself if it's missing.
+    pub fn top_of(&self, id: u64) -> u64 {
+        self.index(id).map_or(id, |i| self.top[i])
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     pub version: u32,
@@ -262,7 +297,7 @@ impl Scene {
 
     /// `id`, then its parent, and so on up to the top. A missing parent or
     /// a cycle ends the chain there.
-    pub fn ancestry(&self, id: u64) -> Vec<u64> {
+    fn ancestry(&self, id: u64) -> Vec<u64> {
         let mut chain = vec![id];
         while let Some(p) = self.parent_of(*chain.last().expect("not empty")) {
             if chain.contains(&p) {
@@ -273,18 +308,19 @@ impl Scene {
         chain
     }
 
-    /// The product of the chain's matrices, top first. Starting from the
-    /// nearest's own matrix (not identity × it) keeps a top-level object's
-    /// world matrix bit for bit its `at.matrix()`, signed zeros too.
+    /// The product of a chain's matrices (nearest first in `chain`),
+    /// multiplied from the top down: ((top × next) × …) × nearest, as
+    /// [`Layout`] builds it. Starting from the top's own matrix (not
+    /// identity × it) keeps a top-level object's world matrix bit for bit
+    /// its `at.matrix()`, signed zeros too.
     fn chain_matrix(&self, chain: &[u64]) -> Mat4 {
-        let mut ms = chain
-            .iter()
-            .filter_map(|a| self.get(*a))
-            .map(|o| o.at.matrix());
-        let Some(first) = ms.next() else {
-            return Mat4::IDENTITY;
-        };
-        ms.fold(first, |m, up| up * m)
+        top_down(
+            chain
+                .iter()
+                .rev()
+                .filter_map(|a| self.get(*a))
+                .map(|o| o.at.matrix()),
+        )
     }
 
     /// Object space to world through every group above `id`. Identity if
@@ -308,9 +344,103 @@ impl Scene {
                 .all(|a| self.get(*a).is_none_or(|o| o.visible))
     }
 
-    /// The group (or object) at the top of `id`'s chain.
+    /// The group (or object) at the top of `id`'s chain. A damaged chain
+    /// that loops tops out where it joins the loop: each object in a loop
+    /// is its own top (and keeps its bead).
     pub fn top_level(&self, id: u64) -> u64 {
-        *self.ancestry(id).last().expect("not empty")
+        let last = *self.ancestry(id).last().expect("not empty");
+        // The chain stopped short of a parent only because of a loop.
+        self.parent_of(last).unwrap_or(last)
+    }
+
+    /// Every object's world matrix, whether it shows and its top-level
+    /// object, in one pass: what `world_matrix`, `shown` and `top_level`
+    /// give, bit for bit, without their scans. For per-frame use.
+    pub fn layout(&self) -> Layout {
+        let n = self.objects.len();
+        let mut index = HashMap::with_capacity(n);
+        for (i, o) in self.objects.iter().enumerate() {
+            index.entry(o.id).or_insert(i);
+        }
+        // Each object's parent, as `parent_of` sees it.
+        let up: Vec<Option<usize>> = self
+            .objects
+            .iter()
+            .map(|o| {
+                o.parent
+                    .filter(|p| *p != o.id)
+                    .and_then(|p| index.get(&p).copied())
+            })
+            .collect();
+        let own = |i: usize| self.objects[i].at.matrix();
+        let mut world = vec![Mat4::IDENTITY; n];
+        let mut shown = vec![false; n];
+        let mut top = vec![0u64; n];
+        // 0 not yet, 1 on this walk, 2 done.
+        let mut state = vec![0u8; n];
+        let mut path = Vec::new();
+        for start in 0..n {
+            // Up to something done, the top, or a loop.
+            path.clear();
+            let mut cur = Some(start);
+            let mut looped = None;
+            while let Some(c) = cur {
+                match state[c] {
+                    2 => break,
+                    1 => {
+                        looped = path.iter().position(|p| *p == c);
+                        break;
+                    }
+                    _ => {
+                        state[c] = 1;
+                        path.push(c);
+                        cur = up[c];
+                    }
+                }
+            }
+            let mut rest = path.len();
+            // A loop's members: their own tops, each matrix its own chain
+            // round the loop.
+            if let Some(at) = looped {
+                for &m in &path[at..] {
+                    let mut chain = vec![m];
+                    while let Some(p) = up[*chain.last().expect("not empty")]
+                        && !chain.contains(&p)
+                    {
+                        chain.push(p);
+                    }
+                    world[m] = top_down(chain.iter().rev().map(|c| own(*c)));
+                    shown[m] = chain.iter().all(|c| self.objects[*c].visible);
+                    top[m] = self.objects[m].id;
+                }
+                rest = at;
+            }
+            // The rest, from the top down.
+            for &i in path[..rest].iter().rev() {
+                let o = &self.objects[i];
+                match up[i] {
+                    Some(p) => {
+                        world[i] = world[p] * own(i);
+                        shown[i] = shown[p] && o.visible;
+                        top[i] = top[p];
+                    }
+                    None => {
+                        world[i] = own(i);
+                        shown[i] = o.visible;
+                        top[i] = o.id;
+                    }
+                }
+            }
+            for &i in &path {
+                state[i] = 2;
+            }
+        }
+        Layout {
+            index,
+            world,
+            shown,
+            top,
+        }
     }
 
     /// The objects directly in group `id`, in scene order.
@@ -322,22 +452,32 @@ impl Scene {
             .collect()
     }
 
-    /// Everything under `id`, nearest first; each once, even in a cycle.
+    /// Everything under `id`, nearest first (each level in scene order);
+    /// each once, even in a cycle.
     pub fn descendants(&self, id: u64) -> Vec<u64> {
+        let mut kids: HashMap<u64, Vec<u64>> = HashMap::new();
+        for o in &self.objects {
+            if let Some(p) = o.parent
+                && p != o.id
+            {
+                kids.entry(p).or_default().push(o.id);
+            }
+        }
+        let mut seen = HashSet::from([id]);
         let mut out: Vec<u64> = Vec::new();
         let mut i = 0;
-        let mut next = self.children(id);
+        let mut at = id;
         loop {
-            for c in next {
-                if c != id && !out.contains(&c) {
-                    out.push(c);
+            for c in kids.get(&at).into_iter().flatten() {
+                if seen.insert(*c) {
+                    out.push(*c);
                 }
             }
-            let Some(&at) = out.get(i) else {
+            let Some(&next) = out.get(i) else {
                 return out;
             };
             i += 1;
-            next = self.children(at);
+            at = next;
         }
     }
 

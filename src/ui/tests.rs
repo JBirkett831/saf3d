@@ -1501,3 +1501,50 @@ fn beads_show_top_level_only() {
             .any(|i| matches!(i, Item::Bead { selected: true, .. }))
     );
 }
+
+/// 2000 cubes in 20 groups (plus the new scene's two), for timing.
+fn big_grouped() -> (Editor, tempfile::TempDir) {
+    let (mut e, d) = open();
+    let s = e.scene.as_mut().unwrap();
+    for _ in 0..20 {
+        let g = s.add(ObjectKind::Group, Default::default(), Material::default());
+        for _ in 0..100 {
+            let c = s.add(
+                ObjectKind::Shape(Shape::Cube),
+                Default::default(),
+                Material::default(),
+            );
+            s.get_mut(c).unwrap().parent = Some(g);
+        }
+    }
+    (e, d)
+}
+
+#[test]
+#[ignore = "timing: cargo test --release -- --ignored --nocapture group_timing"]
+fn group_timing() {
+    let (e, _d) = big_grouped();
+    let s = e.scene.as_ref().unwrap();
+    let n = 20;
+    let t = Instant::now();
+    for _ in 0..n {
+        let mut k = 0usize;
+        for o in &s.objects {
+            k += usize::from(s.shown(o.id));
+            k += s.world_matrix(o.id).w_axis.x as usize;
+            k += s.top_level(o.id) as usize;
+        }
+        std::hint::black_box(k);
+    }
+    println!("per-object queries: {:?} / pass", t.elapsed() / n);
+    let t = Instant::now();
+    for _ in 0..n {
+        std::hint::black_box(s.layout());
+    }
+    println!("layout table: {:?} / pass", t.elapsed() / n);
+    let t = Instant::now();
+    for _ in 0..n {
+        std::hint::black_box(build(&e, WIN));
+    }
+    println!("bead build: {:?} / frame", t.elapsed() / n);
+}

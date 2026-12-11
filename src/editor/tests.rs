@@ -2693,7 +2693,9 @@ fn group_child_same_place_everywhere() {
     assert!((ray.at(t) - top).length() < 1e-4, "{}", ray.at(t));
 
     // The preview draws it with the same matrix.
-    let m = crate::render::preview::model_of(scene(&e), obj(&e, c), Vec3::ZERO, 200.0);
+    let lay = scene(&e).layout();
+    let world = lay.world[lay.index(c).unwrap()];
+    let m = crate::render::preview::model_of(obj(&e, c), world, Vec3::ZERO, 200.0);
     assert!(m.abs_diff_eq(w, 1e-4), "{m} vs {w}");
 
     // Picking finds the child; a click selects its group, Alt+click the child.

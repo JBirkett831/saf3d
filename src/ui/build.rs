@@ -558,10 +558,11 @@ fn editing(b: &mut B, win: (f32, f32)) {
     }
     // Top-level objects, newest on top; a group is one bead. A selected
     // thing in a group marks its group's bead. `slots` index the scene.
+    let lay = scene.layout();
     let tops: Vec<usize> = (0..scene.objects.len())
-        .filter(|i| scene.top_level(scene.objects[*i].id) == scene.objects[*i].id)
+        .filter(|i| lay.top[*i] == scene.objects[*i].id)
         .collect();
-    let marked = ed.selected.map(|id| scene.top_level(id));
+    let marked = ed.selected.map(|id| lay.top_of(id));
     let selected = marked.and_then(|id| tops.iter().position(|i| scene.objects[*i].id == id));
     let mut slots = object_beads(win, tops.len(), selected);
     for (i, _) in &mut slots.beads {

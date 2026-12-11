@@ -103,8 +103,12 @@ impl Tracer {
         let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
         let mut objs = Vec::new();
         let mut lamps = Vec::new();
-        for o in scene.objects.iter().filter(|o| scene.shown(o.id)) {
-            let world = scene.world_matrix(o.id);
+        let lay = scene.layout();
+        for (i, o) in scene.objects.iter().enumerate() {
+            if !lay.shown[i] {
+                continue;
+            }
+            let world = lay.world[i];
             match &o.kind {
                 ObjectKind::Light(l) => lamps.push(Lamp {
                     pos: world.w_axis.truncate(),

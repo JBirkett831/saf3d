@@ -3,7 +3,7 @@
 //! overlay. Shading is a quick stand-in for the tracer's (same sky, sun,
 //! lamps and haze; mirror and glass faked), in linear light with sRGB out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::anyhow;
 use glam::{Mat3, Mat4, Vec2, Vec3};
@@ -13,7 +13,7 @@ use crate::editor::gizmo::Handle;
 use crate::geom::terrain_mesh::terrain_mesh;
 use crate::geom::{Geom, Picture, geom_key, geom_of};
 use crate::mesh::{Mesh, mesh_for};
-use crate::scene::{Material, Object, ObjectKind, Pattern, Scene, Shape, TerrainLook};
+use crate::scene::{Layout, Material, Object, ObjectKind, Pattern, Scene, Shape, TerrainLook};
 use crate::terrain::{self, Heights};
 use crate::trace::Frame;
 use crate::trace::sky::SkyShade;
@@ -441,10 +441,9 @@ impl Failed {
     }
 }
 
-/// Body `o`'s model matrix: its world matrix; for an endless plane, its top
-/// at its world height, out to `reach` around the eye.
-pub(crate) fn model_of(scene: &Scene, o: &Object, eye: Vec3, reach: f32) -> Mat4 {
-    let world = scene.world_matrix(o.id);
+/// Body `o`'s model matrix from its `world` matrix: that; for an endless
+/// plane, its top at its world height, out to `reach` around the eye.
+pub(crate) fn model_of(o: &Object, world: Mat4, eye: Vec3, reach: f32) -> Mat4 {
     if matches!(o.kind, ObjectKind::Shape(Shape::Ground | Shape::Water)) {
         Mat4::from_translation(Vec3::new(eye.x, world.w_axis.y, eye.z))
             * Mat4::from_scale(Vec3::new(reach, 1.0, reach))
@@ -454,10 +453,10 @@ pub(crate) fn model_of(scene: &Scene, o: &Object, eye: Vec3, reach: f32) -> Mat4
 }
 
 /// `selected` and everything in it: drawn as selected.
-fn selection(scene: &Scene, selected: Option<u64>) -> Vec<u64> {
-    selected.map_or_else(Vec::new, |id| {
-        let mut v = scene.descendants(id);
-        v.push(id);
+fn selection(scene: &Scene, selected: Option<u64>) -> HashSet<u64> {
+    selected.map_or_else(HashSet::new, |id| {
+        let mut v: HashSet<u64> = scene.descendants(id).into_iter().collect();
+        v.insert(id);
         v
     })
 }
@@ -604,10 +603,15 @@ impl Preview {
         self.frames += 1;
         let mut items = Vec::new();
         let reach = (view.dist * 50.0).max(200.0);
+        // One pass for every object's place, not a scan per object.
+        let lay = scene.layout();
         let chosen = selection(scene, selected);
-        for o in scene.objects.iter().filter(|o| scene.shown(o.id)) {
+        for (i, o) in scene.objects.iter().enumerate() {
+            if !lay.shown[i] {
+                continue;
+            }
             let plane = matches!(o.kind, ObjectKind::Shape(Shape::Ground | Shape::Water));
-            let model = model_of(scene, o, eye, reach);
+            let model = model_of(o, lay.world[i], eye, reach);
             // Lights, and logos, pictures and terrains whose asset is
             // missing, have none.
             let (key, terrain) = match &o.kind {
@@ -677,7 +681,7 @@ impl Preview {
         Self::sky_uniforms(gl, &self.mesh, scene, &shade, eye);
         self.mesh.mat4(gl, "mvp", &vp);
         self.mesh.vec3(gl, "ambient", shade.ambient());
-        self.lamps(gl, scene);
+        self.lamps(gl, scene, &lay);
         // World units per logical px at unit depth.
         let per_px = 2.0 * view.half_tan(win) / win.1;
         // SAFETY: context current.
@@ -760,11 +764,14 @@ impl Preview {
         self.line.use_it(gl);
         self.line.mat4(gl, "mvp", &ortho);
         self.line.i32(gl, "textured", 0);
-        for o in scene.objects.iter().filter(|o| scene.shown(o.id)) {
+        for (i, o) in scene.objects.iter().enumerate() {
             let ObjectKind::Light(l) = &o.kind else {
                 continue;
             };
-            let pos = scene.world_matrix(o.id).w_axis.truncate();
+            if !lay.shown[i] {
+                continue;
+            }
+            let pos = lay.world[i].w_axis.truncate();
             let Some(c) = view.to_screen(pos, win) else {
                 continue;
             };
@@ -982,13 +989,14 @@ impl Preview {
         p.vec3(gl, "cam", eye);
     }
 
-    fn lamps(&self, gl: &glow::Context, scene: &Scene) {
+    fn lamps(&self, gl: &glow::Context, scene: &Scene, lay: &Layout) {
         let (mut pos, mut col, mut range) = (Vec::new(), Vec::new(), Vec::new());
-        for o in scene.objects.iter().filter(|o| scene.shown(o.id)) {
+        for (i, o) in scene.objects.iter().enumerate() {
             if let ObjectKind::Light(l) = &o.kind
+                && lay.shown[i]
                 && range.len() < MAX_LAMPS
             {
-                pos.extend(scene.world_matrix(o.id).w_axis.truncate().to_array());
+                pos.extend(lay.world[i].w_axis.truncate().to_array());
                 col.extend(l.colour.map(|c| c * l.strength));
                 range.push(l.range.max(1e-3));
             }
