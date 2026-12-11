@@ -229,6 +229,9 @@ fn copy_in_order() {
             "Water",
             "Terrain",
             "Light",
+            "Spot light",
+            "Square light",
+            "Area light",
             "Text",
             "Logo…",
             "Picture…"
@@ -3622,4 +3625,55 @@ fn shift_click_with_the_terrain_tool_toggles() {
     up(&mut e, p);
     assert_eq!(e.selection(), vec![g, a]);
     assert!(!e.busy());
+}
+
+#[test]
+fn add_shaped_lights_and_turn_them() {
+    use crate::scene::LampShape;
+    let (mut e, _d) = open();
+    for (item, shape) in [
+        (AddItem::SpotLight, LampShape::SPOT),
+        (AddItem::SquareLight, LampShape::SQUARE),
+        (AddItem::AreaLight, LampShape::AREA),
+        (AddItem::Light, LampShape::Point),
+    ] {
+        click(&mut e, Target::Add(item));
+        let o = scene(&e).objects.last().unwrap();
+        let ObjectKind::Light(l) = &o.kind else {
+            panic!("{item:?} added {:?}", o.kind)
+        };
+        assert_eq!(l.shape, shape);
+        assert!((o.at.pos.y - 3.0).abs() < 1e-6);
+        assert_eq!(e.selected, Some(o.id));
+        // Every light moves; all but a point light turn; none size.
+        let turns = shape != LampShape::Point;
+        e.set_tool(Some(Tool::Select));
+        assert_eq!(e.gizmo_mode(), Some(gizmo::Mode::Move));
+        e.set_tool(Some(Tool::Turn));
+        assert_eq!(e.gizmo_mode().is_some(), turns, "{item:?}");
+        e.set_tool(Some(Tool::Size));
+        assert_eq!(e.gizmo_mode(), None);
+    }
+    // A gel is one undo step, and keeps its scale across patterns.
+    click(&mut e, Target::Add(AddItem::SpotLight));
+    let id = e.selected.unwrap();
+    press(&mut e, Control::Gel(crate::scene::Pattern::Checker));
+    e.set_number(Control::GelScale, 2.5);
+    press(&mut e, Control::Gel(crate::scene::Pattern::Wood));
+    let ObjectKind::Light(l) = &obj(&e, id).kind else {
+        unreachable!()
+    };
+    let g = l.gel.clone().unwrap();
+    assert_eq!((g.pattern, g.scale), (crate::scene::Pattern::Wood, 2.5));
+    e.undo();
+    let ObjectKind::Light(l) = &obj(&e, id).kind else {
+        unreachable!()
+    };
+    assert_eq!(
+        l.gel.as_ref().unwrap().pattern,
+        crate::scene::Pattern::Checker
+    );
+    // Gel scale has nothing to show without a gel.
+    press(&mut e, Control::Gel(crate::scene::Pattern::None));
+    assert_eq!(e.number(Control::GelScale), None);
 }

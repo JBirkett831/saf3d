@@ -7,7 +7,7 @@ use super::{
     terrain_edit::band_mut,
     text_edit::{solid, solid_mut},
 };
-use crate::scene::{ObjectKind, Shape};
+use crate::scene::{LampShape, ObjectKind, Shape};
 
 /// A number row: its step and range in the units it shows; the scene keeps
 /// `shown / scale`.
@@ -56,6 +56,10 @@ pub fn spec(c: Control) -> Option<Num> {
         RenderW | RenderH => num(1.0, MIN_RENDER as f32, MAX_RENDER as f32),
         LightStrength => num(0.1, 0.0, 1000.0),
         LightRange => num(0.1, 0.1, 10_000.0),
+        LightCone => num(1.0, 5.0, 170.0),
+        LightSoftness | ShadowSoftness => num(0.01, 0.0, 1.0),
+        LightWidth | LightHeight => num(0.05, 0.05, 50.0),
+        GelScale => num(0.05, 0.05, 20.0),
         TorusMinor => num(0.01, 0.01, 1.0),
         Depth => num(0.01, 0.01, 5.0),
         BevelSize(_) => num(0.01, 0.0, 0.2),
@@ -126,6 +130,24 @@ impl Editor {
             RenderH => s.render_size.1 as f32,
             LightStrength => l()?.strength,
             LightRange => l()?.range,
+            LightCone | LightSoftness => match l()?.shape {
+                LampShape::Spot { cone, softness } | LampShape::Square { cone, softness } => {
+                    if c == LightCone { cone } else { softness }
+                }
+                _ => return None,
+            },
+            LightWidth | LightHeight => match l()?.shape {
+                LampShape::Area { width, height } => {
+                    if c == LightWidth {
+                        width
+                    } else {
+                        height
+                    }
+                }
+                _ => return None,
+            },
+            ShadowSoftness => l()?.shadow_softness,
+            GelScale => l()?.gel.as_ref()?.scale,
             TorusMinor => match o()?.kind {
                 ObjectKind::Shape(Shape::Torus { minor }) => minor,
                 _ => return None,
@@ -205,12 +227,30 @@ impl Editor {
                         size[i] = v;
                         o.at.set_size(size);
                     }
-                    LightStrength | LightRange => {
+                    LightStrength | LightRange | LightCone | LightSoftness | LightWidth
+                    | LightHeight | ShadowSoftness | GelScale => {
                         if let ObjectKind::Light(l) = &mut o.kind {
-                            if c == LightStrength {
-                                l.strength = v;
-                            } else {
-                                l.range = v;
+                            match (c, &mut l.shape) {
+                                (LightStrength, _) => l.strength = v,
+                                (LightRange, _) => l.range = v,
+                                (ShadowSoftness, _) => l.shadow_softness = v,
+                                (GelScale, _) => {
+                                    if let Some(g) = &mut l.gel {
+                                        g.scale = v;
+                                    }
+                                }
+                                (
+                                    LightCone,
+                                    LampShape::Spot { cone, .. } | LampShape::Square { cone, .. },
+                                ) => *cone = v,
+                                (
+                                    LightSoftness,
+                                    LampShape::Spot { softness, .. }
+                                    | LampShape::Square { softness, .. },
+                                ) => *softness = v,
+                                (LightWidth, LampShape::Area { width, .. }) => *width = v,
+                                (LightHeight, LampShape::Area { height, .. }) => *height = v,
+                                _ => {}
                             }
                         }
                     }

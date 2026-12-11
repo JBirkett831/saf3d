@@ -9,8 +9,8 @@ use crate::{
         text_edit::{font_name, solid},
     },
     scene::{
-        Align, BEVEL_STYLES, BevelStyle, Brush, Material, Object, ObjectKind, Pattern, Quality,
-        Shape, Style, TerrainSpec, TextSpec, presets,
+        Align, BEVEL_STYLES, BevelStyle, Brush, Lamp, LampShape, Material, Object, ObjectKind,
+        Pattern, Quality, Shape, Style, TerrainSpec, TextSpec, presets,
     },
     ui::{
         balls::{PREVIEW_KEY, ball_key},
@@ -61,6 +61,50 @@ const ALIGN_TO: [(usize, Edge, &str); 9] = [
     (2, Edge::Center, "Center Z"),
     (2, Edge::Max, "Front"),
 ];
+
+/// A light's rows after its place: Strength, Range and Color; Cone and
+/// Softness (spot, square) or Width and Height (area); Shadow softness;
+/// then, but for a point light, the Gel chips and (with a gel) its scale.
+fn light_rows(ed: &Editor, l: &Lamp) -> Vec<Row> {
+    let mut rows = vec![
+        num(ed, Control::LightStrength, "Strength", ""),
+        num(ed, Control::LightRange, "Range", ""),
+        Row::Chip("Color".into(), ColourFor::Light),
+    ];
+    match l.shape {
+        LampShape::Point => {}
+        LampShape::Spot { .. } | LampShape::Square { .. } => {
+            rows.push(num(ed, Control::LightCone, "Cone", "°"));
+            rows.push(num(ed, Control::LightSoftness, "Softness", ""));
+        }
+        LampShape::Area { .. } => {
+            rows.push(num(ed, Control::LightWidth, "Width", ""));
+            rows.push(num(ed, Control::LightHeight, "Height", ""));
+        }
+    }
+    rows.push(num(ed, Control::ShadowSoftness, "Shadow softness", ""));
+    if l.shape != LampShape::Point {
+        let now = l.gel.as_ref().map_or(Pattern::None, |g| g.pattern);
+        rows.push(Row::ChipLines(
+            "Gel",
+            PATTERNS
+                .iter()
+                .map(|(p, name)| {
+                    (
+                        name.to_string(),
+                        Target::Control(Control::Gel(*p)),
+                        *p == now,
+                    )
+                })
+                .collect(),
+            CHIPS_PER_LINE,
+        ));
+        if l.gel.is_some() {
+            rows.push(num(ed, Control::GelScale, "Gel scale", ""));
+        }
+    }
+    rows
+}
 
 /// Characters of a text shown in its row.
 const TEXT_SHOWN: usize = 24;
@@ -207,8 +251,9 @@ impl B<'_> {
             );
             return;
         };
-        let moves_only = matches!(o.kind, ObjectKind::Light(_))
-            || matches!(o.kind, ObjectKind::Shape(Shape::Ground | Shape::Water));
+        let point = matches!(&o.kind, ObjectKind::Light(l) if l.shape == LampShape::Point);
+        let lamp = matches!(o.kind, ObjectKind::Light(_));
+        let moves_only = point || matches!(o.kind, ObjectKind::Shape(Shape::Ground | Shape::Water));
         let mut rows = vec![Row::Line(o.name.clone(), Target::Backing, false)];
         let text = match &o.kind {
             ObjectKind::Text(t) => Some(t),
@@ -265,11 +310,14 @@ impl B<'_> {
                 [Control::TurnX, Control::TurnY, Control::TurnZ],
                 "°",
             ));
-            rows.push(Row::Triple(
-                "Size",
-                [Control::SizeX, Control::SizeY, Control::SizeZ],
-                "",
-            ));
+            // Lights turn but don't size.
+            if !lamp {
+                rows.push(Row::Triple(
+                    "Size",
+                    [Control::SizeX, Control::SizeY, Control::SizeZ],
+                    "",
+                ));
+            }
         }
         // Two or more selected: line them up with this one.
         let many = ed.roots().len() >= 2;
@@ -287,11 +335,7 @@ impl B<'_> {
             ));
         }
         match &o.kind {
-            ObjectKind::Light(_) => {
-                rows.push(num(ed, Control::LightStrength, "Strength", ""));
-                rows.push(num(ed, Control::LightRange, "Range", ""));
-                rows.push(Row::Chip("Color".into(), ColourFor::Light));
-            }
+            ObjectKind::Light(l) => rows.extend(light_rows(ed, l)),
             ObjectKind::Terrain(_) => rows.extend(look_rows(o)),
             kind => {
                 if matches!(kind, ObjectKind::Shape(Shape::Torus { .. })) {
@@ -304,7 +348,7 @@ impl B<'_> {
                 ));
             }
         }
-        let w = if solid(&o.kind).is_some() || many {
+        let w = if solid(&o.kind).is_some() || many || (lamp && !point) {
             300.0
         } else {
             270.0

@@ -1163,3 +1163,310 @@ fn defaults_render_identical() {
         assert!(png == want, "{file} PNG bytes differ");
     }
 }
+
+// ---- Lights: spot, square, area, gels ------------------------------------------
+
+/// Point lights over a gloss ball, a box and the ground; one has a shadow
+/// softness and a gel, which a point light ignores with the effects off.
+fn point_lights_scene() -> Scene {
+    let mut s = empty(Camera::look_at(
+        Vec3::new(0.0, 3.0, 7.0),
+        Vec3::new(0.0, 0.5, 0.0),
+        45.0,
+    ));
+    s.sky.sun_strength = 0.3;
+    add(&mut s, Shape::Ground, Transform::default(), matte(GREY));
+    let mut shiny = matte([0.6, 0.6, 0.7]);
+    shiny.gloss = 0.6;
+    add(
+        &mut s,
+        Shape::Sphere,
+        place(Vec3::new(-1.0, 1.0, 0.0), 1.0),
+        shiny,
+    );
+    add(
+        &mut s,
+        Shape::Cube,
+        place(Vec3::new(1.5, 0.5, 0.5), 0.5),
+        matte(RED),
+    );
+    let mut warm = crate::scene::Lamp::point([1.0, 0.7, 0.4], 3.0, 4.0);
+    warm.shadow_softness = 0.8;
+    warm.gel = Some(crate::scene::Gel {
+        pattern: Pattern::Checker,
+        scale: 0.3,
+    });
+    s.add(
+        ObjectKind::Light(warm),
+        place(Vec3::new(1.0, 3.0, 2.0), 1.0),
+        matte(GREY),
+    );
+    s.add(
+        ObjectKind::Light(crate::scene::Lamp::point([0.4, 0.6, 1.0], 2.0, 6.0)),
+        place(Vec3::new(-3.0, 2.0, -1.0), 1.0),
+        matte(GREY),
+    );
+    s
+}
+
+/// A point light renders as in stage 3, pixel for pixel, even with a
+/// shadow softness and a gel set (both need Soft shadows or another shape).
+#[test]
+fn point_light_unchanged() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/point64.png");
+    let f = quick(&point_lights_scene(), (64, 36), Quality::Good);
+    let png = crate::io::png::encode_png(64, 36, &f.rgba);
+    let want = std::fs::read(&path).expect("fixture");
+    let (_, _, px) = crate::io::png::decode_png(&want).expect("fixture decodes");
+    assert!(px == f.rgba, "point lights differ from stage 3");
+    assert!(png == want, "PNG bytes differ");
+}
+
+/// A dark scene (no sun, no ambient) with a grey ground and `lamp` at `at`.
+fn lamp_scene(lamp: crate::scene::Lamp, at: Transform) -> Scene {
+    let mut s = empty(Camera::look_at(Vec3::new(0.0, 5.0, 8.0), Vec3::ZERO, 45.0));
+    s.sky.sun_strength = 0.0;
+    s.sky.ambient = 0.0;
+    add(&mut s, Shape::Ground, Transform::default(), matte(GREY));
+    s.add(ObjectKind::Light(lamp), at, matte(GREY));
+    s
+}
+
+fn lamp_with(shape: crate::scene::LampShape) -> crate::scene::Lamp {
+    crate::scene::Lamp {
+        shape,
+        ..crate::scene::Lamp::point([1.0; 3], 4.0, 10.0)
+    }
+}
+
+/// The light on the ground at (x, z), seen from just above (under any
+/// card), with the light grid of `samples`' quality.
+fn ground_light(t: &Tracer, x: f32, z: f32, samples: u32) -> Rgb {
+    let ray = Ray {
+        o: Vec3::new(x, 1.0, z),
+        d: Vec3::NEG_Y,
+    };
+    t.shade_with(&ray, Ctx::new(3, 5, 0, samples))
+}
+
+fn sum(c: Rgb) -> f32 {
+    c[0] + c[1] + c[2]
+}
+
+#[test]
+fn spot_lights_inside_cone_only() {
+    use crate::scene::LampShape;
+    let spot = LampShape::Spot {
+        cone: 45.0,
+        softness: 0.2,
+    };
+    let s = lamp_scene(lamp_with(spot), place(Vec3::new(0.0, 4.0, 0.0), 1.0));
+    let t = Tracer::new(&s, (8, 8));
+    // Edge of the cone 4 below: 4·tan(22.5°) ≈ 1.66.
+    let centre = sum(ground_light(&t, 0.0, 0.0, 1));
+    let near = sum(ground_light(&t, 0.0, 1.0, 1));
+    assert!(centre > 0.1 && near > 0.1, "{centre} {near}");
+    for (x, z) in [(2.2, 0.0), (0.0, -2.5), (-1.8, 1.8), (5.0, 0.0)] {
+        assert_eq!(sum(ground_light(&t, x, z, 1)), 0.0, "lit at {x},{z}");
+    }
+    // Softness fades the rim: the inner 80% of the half-angle is full.
+    let rim = sum(ground_light(&t, 4.0 * 21.0f32.to_radians().tan(), 0.0, 1));
+    assert!(rim > 0.0 && rim < 0.6 * near, "rim {rim} vs {near}");
+    // A point light the same lights all of these.
+    let p = lamp_scene(
+        lamp_with(LampShape::Point),
+        place(Vec3::new(0.0, 4.0, 0.0), 1.0),
+    );
+    let tp = Tracer::new(&p, (8, 8));
+    assert!(sum(ground_light(&tp, 2.2, 0.0, 1)) > 0.1);
+    // Turned, it lights where its −y now points, not below.
+    let turned = Transform {
+        pos: Vec3::new(0.0, 4.0, 0.0),
+        turn: Vec3::new(40.0, 0.0, 0.0),
+        size: Vec3::ONE,
+    };
+    let s = lamp_scene(lamp_with(spot), turned.clone());
+    let down = -(turned.matrix().y_axis.truncate().normalize());
+    let hit = Vec3::new(0.0, 4.0, 0.0) + down * (4.0 / -down.y);
+    let t = Tracer::new(&s, (8, 8));
+    assert!(sum(ground_light(&t, hit.x, hit.z, 1)) > 0.05);
+    assert_eq!(sum(ground_light(&t, 0.0, 0.0, 1)), 0.0);
+}
+
+#[test]
+fn square_spot_has_square_footprint() {
+    use crate::scene::LampShape;
+    let at = place(Vec3::new(0.0, 4.0, 0.0), 1.0);
+    let square = LampShape::Square {
+        cone: 45.0,
+        softness: 0.0,
+    };
+    let round = LampShape::Spot {
+        cone: 45.0,
+        softness: 0.0,
+    };
+    let sq = Tracer::new(&lamp_scene(lamp_with(square), at.clone()), (8, 8));
+    let rd = Tracer::new(&lamp_scene(lamp_with(round), at.clone()), (8, 8));
+    // Half-width 4·tan(22.5°) ≈ 1.66 along x and z: the corners of the
+    // square are lit, outside the round spot's circle.
+    for (x, z) in [(1.4, 1.4), (-1.4, 1.4), (1.5, -1.5), (-1.5, -1.5)] {
+        assert!(
+            sum(ground_light(&sq, x, z, 1)) > 0.05,
+            "square dark at {x},{z}"
+        );
+        assert_eq!(sum(ground_light(&rd, x, z, 1)), 0.0, "round lit at {x},{z}");
+    }
+    // Both are dark past the edge along an axis, and lit inside it.
+    for (x, z) in [(1.9, 0.0), (0.0, -1.9)] {
+        assert_eq!(sum(ground_light(&sq, x, z, 1)), 0.0);
+    }
+    assert!(sum(ground_light(&sq, 1.5, 0.0, 1)) > 0.05);
+    // Turned 45° about y, the corners are now along the axes.
+    let turned = Transform {
+        turn: Vec3::new(0.0, 45.0, 0.0),
+        ..at
+    };
+    let tt = Tracer::new(&lamp_scene(lamp_with(square), turned), (8, 8));
+    assert_eq!(sum(ground_light(&tt, 1.5, 1.5, 1)), 0.0);
+    assert!(sum(ground_light(&tt, 2.0, 0.0, 1)) > 0.05);
+}
+
+/// Width of the penumbra an area light `w` wide casts past an edge at
+/// x = 0, halfway down to the ground: x from 10% to 90% lit.
+fn penumbra(w: f32) -> f32 {
+    use crate::scene::LampShape;
+    let at = place(Vec3::new(0.0, 3.0, 0.0), 1.0);
+    let lamp = lamp_with(LampShape::Area {
+        width: w,
+        height: w,
+    });
+    let open = lamp_scene(lamp.clone(), at);
+    let mut shut = open.clone();
+    // A card over x < 0 at y = 1.5.
+    add(
+        &mut shut,
+        Shape::Square,
+        Transform {
+            pos: Vec3::new(-4.0, 1.5, 0.0),
+            size: Vec3::new(4.0, 1.0, 4.0),
+            ..Transform::default()
+        },
+        matte(GREY),
+    );
+    let (to, ts) = (Tracer::new(&open, (8, 8)), Tracer::new(&shut, (8, 8)));
+    let (mut lo, mut hi) = (None, None);
+    for i in 0..=200 {
+        let x = -2.5 + i as f32 * 0.025;
+        let f = sum(ground_light(&ts, x, 0.0, 16)) / sum(ground_light(&to, x, 0.0, 16));
+        if lo.is_none() && f >= 0.1 {
+            lo = Some(x);
+        }
+        if hi.is_none() && f >= 0.9 {
+            hi = Some(x);
+        }
+    }
+    hi.expect("lit") - lo.expect("lit")
+}
+
+#[test]
+fn area_light_soft_shadow_edge() {
+    let small = penumbra(0.5);
+    let big = penumbra(2.0);
+    assert!(small > 0.1, "small {small}");
+    // Geometry gives a penumbra as wide as the light here (×0.8 for 10–90%).
+    assert!(big > small + 0.6, "small {small}, big {big}");
+    // An area light shines only down.
+    use crate::scene::LampShape;
+    let mut s = lamp_scene(
+        lamp_with(LampShape::AREA),
+        place(Vec3::new(0.0, 3.0, 0.0), 1.0),
+    );
+    let ceiling = add(
+        &mut s,
+        Shape::Square,
+        place(Vec3::new(0.0, 4.0, 0.0), 3.0),
+        matte(GREY),
+    );
+    let t = Tracer::new(&s, (8, 8));
+    let up = t.shade_with(
+        &Ray {
+            o: Vec3::new(0.0, 3.5, 0.0),
+            d: Vec3::Y,
+        },
+        Ctx::new(0, 0, 0, 1),
+    );
+    assert_eq!(sum(up), 0.0, "ceiling {ceiling} lit from below");
+    assert!(sum(ground_light(&t, 0.0, 0.0, 1)) > 0.1);
+}
+
+#[test]
+fn gel_tints_footprint() {
+    use crate::scene::{Gel, LampShape};
+    let at = place(Vec3::new(0.0, 4.0, 0.0), 1.0);
+    let spot = LampShape::Spot {
+        cone: 90.0,
+        softness: 0.0,
+    };
+    let mut lamp = lamp_with(spot);
+    lamp.colour = [1.0, 0.5, 0.25];
+    let plain = Tracer::new(&lamp_scene(lamp.clone(), at.clone()), (8, 8));
+    lamp.gel = Some(Gel {
+        pattern: Pattern::Checker,
+        scale: 0.25,
+    });
+    let gel = Tracer::new(&lamp_scene(lamp.clone(), at.clone()), (8, 8));
+    // Checker cells 0.25 wide on the y = −1 plane: 1 unit on the ground 4 below.
+    let (mut lit, mut dark) = (0, 0);
+    for i in 0..16 {
+        let (x, z) = (-1.75 + (i % 4) as f32, -1.75 + (i / 4) as f32);
+        let (p, g) = (ground_light(&plain, x, z, 1), ground_light(&gel, x, z, 1));
+        assert!(sum(p) > 0.05);
+        if sum(g) < 1e-6 {
+            dark += 1;
+        } else {
+            lit += 1;
+            // Lit cells keep the lamp's colour.
+            assert!((g[0] - p[0]).abs() < 1e-4 && (g[1] / g[0] - 0.5).abs() < 1e-3);
+        }
+    }
+    assert_eq!((lit, dark), (8, 8), "a checker's cells");
+    // A gel scale scales the pattern: at 1.0 one cell covers the middle.
+    lamp.gel = Some(Gel {
+        pattern: Pattern::Checker,
+        scale: 1.0,
+    });
+    let big = Tracer::new(&lamp_scene(lamp, at), (8, 8));
+    let centre: Vec<bool> = [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)]
+        .iter()
+        .map(|(x, z)| sum(ground_light(&big, *x, *z, 1)) > 0.0)
+        .collect();
+    assert!(centre.iter().filter(|l| **l).count() == 2, "{centre:?}");
+}
+
+#[test]
+fn soft_shadows_effect_softens_point_lights() {
+    use crate::scene::LampShape;
+    let at = place(Vec3::new(0.0, 3.0, 0.0), 1.0);
+    let mut lamp = lamp_with(LampShape::Point);
+    lamp.shadow_softness = 1.0;
+    let mut s = lamp_scene(lamp, at);
+    add(
+        &mut s,
+        Shape::Square,
+        Transform {
+            pos: Vec3::new(-4.0, 1.5, 0.0),
+            size: Vec3::new(4.0, 1.0, 4.0),
+            ..Transform::default()
+        },
+        matte(GREY),
+    );
+    // Off: a hard edge at x = 0.
+    let hard = Tracer::new(&s, (8, 8));
+    assert_eq!(sum(ground_light(&hard, -0.1, 0.0, 16)), 0.0);
+    s.effects.soft_shadows = true;
+    let soft = Tracer::new(&s, (8, 8));
+    let edge = sum(ground_light(&soft, -0.1, 0.0, 16));
+    let lit = sum(ground_light(&soft, 1.0, 0.0, 16));
+    assert!(edge > 0.0 && edge < lit, "edge {edge}, lit {lit}");
+    assert_eq!(sum(ground_light(&soft, -1.0, 0.0, 16)), 0.0);
+}

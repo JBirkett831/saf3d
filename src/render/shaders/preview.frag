@@ -21,6 +21,9 @@ uniform int lamps;
 uniform vec3 lamp_pos[8];
 uniform vec3 lamp_colour[8];  // colour × strength
 uniform float lamp_range[8];
+uniform vec3 lamp_dir[8];    // where a cone points (the light's -y), unit
+uniform vec3 lamp_side[8];   // the light's x, unit (a square cone's side)
+uniform vec3 lamp_cone[8];   // shape (0 all round, 1 round cone, 2 square), half-angle, softness
 // Endless planes melt into the sky toward this distance from the eye (0: not a plane).
 uniform float fade_r;
 // The grid fades out by this distance from the eye.
@@ -55,6 +58,36 @@ float grid_lines(vec2 g) {
     float line = 1.0 - min(min(a.x, a.y), 1.0);
     // Lines closer than a few pixels apart fade rather than shimmer.
     return line * (1.0 - smoothstep(0.15, 0.45, max(w.x, w.y)));
+}
+
+// How much of lamp i's light leaves along unit d (from the light): 1 for
+// a point light; for a cone, full within (1 - softness) of the half-angle,
+// fading (smoothstep) to none at it. As the tracer's Lamp::beam_toward.
+float cone_fade(int i, vec3 d) {
+    vec3 c = lamp_cone[i];
+    if (c.x < 0.5) {
+        return 1.0;
+    }
+    float down = dot(d, lamp_dir[i]);
+    if (down <= 0.0) {
+        return 0.0;
+    }
+    float ang;
+    if (c.x < 1.5) {
+        ang = acos(clamp(down, -1.0, 1.0));
+    } else {
+        vec3 z = cross(lamp_side[i], -lamp_dir[i]);
+        ang = atan(max(abs(dot(d, lamp_side[i])), abs(dot(d, z))), down);
+    }
+    float inner = c.y * (1.0 - c.z);
+    if (ang >= c.y) {
+        return 0.0;
+    }
+    if (ang <= inner) {
+        return 1.0;
+    }
+    float t = (ang - inner) / (c.y - inner);
+    return 1.0 - t * t * (3.0 - 2.0 * t);
 }
 
 void main() {
@@ -130,7 +163,8 @@ void main() {
             vec3 to = lamp_pos[i] - v_world;
             float dist = length(to);
             l = to / max(dist, 1e-6);
-            col = lamp_colour[i] / (1.0 + pow(dist / lamp_range[i], 2.0));
+            col = lamp_colour[i] / (1.0 + pow(dist / lamp_range[i], 2.0))
+                * cone_fade(i, -l);
         }
         // A picture is a two-sided card (R34): lit from either side.
         vec3 nl_n = (textured == 1 && dot(n, l) < 0.0) ? -n : n;

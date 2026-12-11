@@ -25,8 +25,8 @@ use crate::{
         store::{Claim, Id, Recent, Store},
     },
     scene::{
-        Align, BevelStyle, Layout, Material, ObjectKind, Pattern, Quality, Rgb, Scene, Shape,
-        TextSpec, Transform, presets,
+        Align, BevelStyle, Gel, Lamp, LampShape, Layout, Material, ObjectKind, Pattern, Quality,
+        Rgb, Scene, Shape, TextSpec, Transform, presets,
     },
     terrain,
     trace::{Frame, Prepared, bound, first_hit, shapes::stretch},
@@ -62,6 +62,8 @@ pub const SHADE_W: f32 = 112.0;
 const LIGHT_PICK: f32 = 12.0;
 /// Where an added thing goes when the view's centre misses the ground.
 const ADD_AHEAD: f32 = 6.0;
+/// A new gel's scale: a checker shows about four cells across a 45° spot.
+const GEL_SCALE: f32 = 0.2;
 /// The size framed around an endless plane.
 const PLANE_FRAME: f32 = 5.0;
 /// Degrees of orbit per pixel dragged or scrolled.
@@ -440,6 +442,9 @@ fn exports(kind: &ObjectKind) -> bool {
 pub enum AddItem {
     Shape(Shape),
     Light,
+    SpotLight,
+    SquareLight,
+    AreaLight,
     Text,
     /// Picks an SVG first.
     Logo,
@@ -449,7 +454,7 @@ pub enum AddItem {
 }
 
 impl AddItem {
-    pub const MENU: [AddItem; 15] = [
+    pub const MENU: [AddItem; 18] = [
         AddItem::Shape(Shape::Sphere),
         AddItem::Shape(Shape::Cube),
         AddItem::Shape(Shape::Cylinder),
@@ -462,6 +467,9 @@ impl AddItem {
         AddItem::Shape(Shape::Water),
         AddItem::Terrain,
         AddItem::Light,
+        AddItem::SpotLight,
+        AddItem::SquareLight,
+        AddItem::AreaLight,
         AddItem::Text,
         AddItem::Logo,
         AddItem::Picture,
@@ -480,6 +488,9 @@ impl AddItem {
             AddItem::Shape(Shape::Ground) => "Ground",
             AddItem::Shape(Shape::Water) => "Water",
             AddItem::Light => "Light",
+            AddItem::SpotLight => "Spot light",
+            AddItem::SquareLight => "Square light",
+            AddItem::AreaLight => "Area light",
             AddItem::Text => "Text",
             AddItem::Logo => "Logo…",
             AddItem::Picture => "Picture…",
@@ -551,6 +562,15 @@ pub enum Control {
     RenderH,
     LightStrength,
     LightRange,
+    /// A spot or square light's full cone angle, degrees.
+    LightCone,
+    /// A spot or square light's fading share of its half-angle.
+    LightSoftness,
+    /// An area light's size.
+    LightWidth,
+    LightHeight,
+    ShadowSoftness,
+    GelScale,
     TorusMinor,
     /// A text or logo's depth.
     Depth,
@@ -561,6 +581,8 @@ pub enum Control {
     CameraFromView,
     QuickView(Quick),
     Pattern(Pattern),
+    /// A light's gel chip: `None` takes the gel away.
+    Gel(Pattern),
     /// Built-in presets, then the owner's.
     Preset(usize),
     SavePreset,
@@ -1156,7 +1178,8 @@ impl Editor {
     }
 
     /// The selected object's gizmo, as the tool says: Select moves, Turn
-    /// turns, Size sizes. Lights and the endless planes only move.
+    /// turns, Size sizes. Point lights and the endless planes only move;
+    /// other lights move and turn.
     pub fn gizmo_mode(&self) -> Option<gizmo::Mode> {
         let o = self
             .selected_object()
@@ -1167,9 +1190,16 @@ impl Editor {
             Tool::Size => gizmo::Mode::Size,
             _ => return None,
         };
-        let only_moves = matches!(o.kind, ObjectKind::Light(_))
-            || matches!(o.kind, ObjectKind::Shape(s) if is_plane(s));
-        (mode == gizmo::Mode::Move || !only_moves).then_some(mode)
+        let ok = match &o.kind {
+            // A point light only moves; the others turn too.
+            ObjectKind::Light(l) => {
+                mode == gizmo::Mode::Move
+                    || (mode == gizmo::Mode::Turn && l.shape != LampShape::Point)
+            }
+            ObjectKind::Shape(s) if is_plane(*s) => mode == gizmo::Mode::Move,
+            _ => true,
+        };
+        ok.then_some(mode)
     }
 
     /// The selected object's gizmo handles (screen polylines), for drawing.
@@ -1253,10 +1283,19 @@ impl Editor {
             AddItem::Logo => return self.out.push(Effect::PickOpen(OpenFor::Logo)),
             AddItem::Picture => return self.out.push(Effect::PickOpen(OpenFor::Picture)),
             AddItem::Terrain => return self.add_terrain(),
-            AddItem::Light => (
-                ObjectKind::Light(crate::scene::Lamp::default()),
-                preset("Plastic"),
-            ),
+            AddItem::Light | AddItem::SpotLight | AddItem::SquareLight | AddItem::AreaLight => {
+                let shape = match item {
+                    AddItem::SpotLight => LampShape::SPOT,
+                    AddItem::SquareLight => LampShape::SQUARE,
+                    AddItem::AreaLight => LampShape::AREA,
+                    _ => LampShape::Point,
+                };
+                let lamp = Lamp {
+                    shape,
+                    ..Lamp::default()
+                };
+                (ObjectKind::Light(lamp), preset("Plastic"))
+            }
             AddItem::Shape(s) => (
                 ObjectKind::Shape(s),
                 preset(match s {
@@ -1409,6 +1448,16 @@ impl Editor {
         self.edit(|s| {
             if let Some(m) = s.get_mut(id).and_then(|o| terrain_edit::band_mut(o, which)) {
                 f(m);
+            }
+        });
+    }
+
+    /// Change the selected light with `f`, as one undo step.
+    fn edit_lamp(&mut self, f: impl FnOnce(&mut Lamp)) {
+        let Some(id) = self.selected else { return };
+        self.edit(|s| {
+            if let Some(ObjectKind::Light(l)) = s.get_mut(id).map(|o| &mut o.kind) {
+                f(l);
             }
         });
     }
@@ -1710,6 +1759,12 @@ impl Editor {
                 self.camera_step();
             }
             Control::Pattern(p) => self.edit_material(|m| m.pattern = p),
+            Control::Gel(p) => self.edit_lamp(|l| {
+                l.gel = (p != Pattern::None).then(|| Gel {
+                    pattern: p,
+                    scale: l.gel.as_ref().map_or(GEL_SCALE, |g| g.scale),
+                })
+            }),
             Control::Preset(i) => {
                 if let Some(p) = self.preset_at(i) {
                     self.edit_material(|m| *m = p);

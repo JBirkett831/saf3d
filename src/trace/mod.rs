@@ -4,6 +4,7 @@
 pub mod noise;
 pub mod pattern;
 pub mod ray;
+pub mod sample;
 mod shade;
 pub mod shapes;
 pub mod sky;
@@ -12,13 +13,14 @@ pub use ray::{Hit, Ray, Span};
 pub use shapes::{Prepared, bound, first_hit, intersect};
 
 use crate::geom::{Geom, geom_of};
-use crate::scene::material::{Material, Rgb};
+use crate::scene::material::{Material, Pattern, Rgb};
 use crate::scene::presets::preset;
 use crate::scene::{
-    Camera, ObjectKind, Quality, Scene, Shape, TerrainLook, Transform, band_weights,
+    Camera, LampShape, ObjectKind, Quality, Scene, Shape, TerrainLook, Transform, band_weights,
 };
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 use rayon::prelude::*;
+use sample::hash;
 use sky::SkyShade;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,11 +75,160 @@ impl Obj {
     }
 }
 
-/// A point light: colour already scaled by strength.
+/// How a lamp's light leaves it.
+#[derive(Clone, Copy)]
+enum Beam {
+    Point,
+    /// A round (or, `square`, a square) cone: full light within `inner`
+    /// radians of the axis, none past `outer`.
+    Cone {
+        inner: f32,
+        outer: f32,
+        square: bool,
+    },
+    /// A rectangle spanned by `ex` and `ez` (world, full width and
+    /// height) round the lamp's position.
+    Area {
+        ex: Vec3,
+        ez: Vec3,
+    },
+}
+
+/// A light: colour already scaled by strength.
 struct Lamp {
     pos: Vec3,
     colour: Rgb,
     range: f32,
+    beam: Beam,
+    /// The light's own x, y and z axes in the world, unit length; it
+    /// shines along −y.
+    axes: Mat3,
+    /// Radius of the sphere sampled for soft shadows (0: a point).
+    soft: f32,
+    /// The gel's pattern and scale.
+    gel: Option<(Pattern, f32)>,
+}
+
+impl Lamp {
+    fn new(l: &crate::scene::Lamp, world: Mat4, soft_shadows: bool) -> Lamp {
+        let axis = |v: glam::Vec4, or: Vec3| v.truncate().normalize_or(or);
+        let axes = Mat3::from_cols(
+            axis(world.x_axis, Vec3::X),
+            axis(world.y_axis, Vec3::Y),
+            axis(world.z_axis, Vec3::Z),
+        );
+        let cone = |cone: f32, softness: f32, square: bool| {
+            let outer = (cone.clamp(5.0, 170.0) * 0.5).to_radians();
+            Beam::Cone {
+                inner: outer * (1.0 - softness.clamp(0.0, 1.0)),
+                outer,
+                square,
+            }
+        };
+        let beam = match l.shape {
+            LampShape::Point => Beam::Point,
+            LampShape::Spot { cone: c, softness } => cone(c, softness, false),
+            LampShape::Square { cone: c, softness } => cone(c, softness, true),
+            LampShape::Area { width, height } => Beam::Area {
+                ex: world.x_axis.truncate() * width.max(0.0),
+                ez: world.z_axis.truncate() * height.max(0.0),
+            },
+        };
+        let soft = match beam {
+            Beam::Area { .. } => 0.0,
+            _ if soft_shadows => l.shadow_softness.clamp(0.0, 1.0) * 0.5,
+            _ => 0.0,
+        };
+        let gel = match (&l.gel, beam) {
+            (_, Beam::Point) | (None, _) => None,
+            (Some(g), _) => Some((g.pattern, g.scale.max(1e-3))),
+        };
+        Lamp {
+            pos: world.w_axis.truncate(),
+            colour: l.colour.map(|c| c * l.strength),
+            range: l.range.max(1e-3),
+            beam,
+            axes,
+            soft,
+            gel,
+        }
+    }
+
+    /// The share of the light leaving toward world direction `d` (unit,
+    /// from the light): the cone's fade times the gel; 0 for none.
+    fn beam_toward(&self, d: Vec3) -> f32 {
+        if let Beam::Point = self.beam {
+            return 1.0;
+        }
+        let local = self.axes.transpose() * d;
+        let down = -local.y;
+        let fade = match self.beam {
+            Beam::Point => 1.0,
+            Beam::Cone {
+                inner,
+                outer,
+                square,
+            } => {
+                if down <= 0.0 {
+                    return 0.0;
+                }
+                let angle = if square {
+                    local.x.abs().max(local.z.abs()).atan2(down)
+                } else {
+                    down.clamp(-1.0, 1.0).acos()
+                };
+                if angle >= outer {
+                    return 0.0;
+                }
+                if angle <= inner {
+                    1.0
+                } else {
+                    let t = (angle - inner) / (outer - inner);
+                    1.0 - t * t * (3.0 - 2.0 * t)
+                }
+            }
+            Beam::Area { .. } => {
+                if down <= 0.0 {
+                    return 0.0;
+                }
+                1.0
+            }
+        };
+        let pass = match self.gel {
+            None => 1.0,
+            // White to black (R52): the pattern in light and shade, in
+            // the lamp's colour. On the plane y = −1.
+            Some((pattern, scale)) => {
+                let q = Vec3::new(local.x / down, -1.0, local.z / down) / scale;
+                1.0 - pattern::pattern_mix(pattern, q)
+            }
+        };
+        fade * pass
+    }
+}
+
+/// Where a ray's samples come from: its pixel, the pixel's sample, and
+/// the soft-light grid side for the render's quality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ctx {
+    pub px: u32,
+    pub py: u32,
+    pub s: u32,
+    /// Lights are sampled over a `grid`×`grid` grid.
+    pub grid: u32,
+}
+
+impl Ctx {
+    /// Sample `s` of pixel (`px`, `py`) in a render of `samples` per
+    /// pixel: Draft (1) has a 2×2 light grid, Good (4) 3×3, Best (16) 4×4.
+    pub fn new(px: u32, py: u32, s: u32, samples: u32) -> Ctx {
+        let grid = match samples {
+            0..=1 => 2,
+            2..=4 => 3,
+            _ => 4,
+        };
+        Ctx { px, py, s, grid }
+    }
 }
 
 /// A scene prepared for tracing at one picture size.
@@ -110,11 +261,7 @@ impl Tracer {
             }
             let world = lay.world[i];
             match &o.kind {
-                ObjectKind::Light(l) => lamps.push(Lamp {
-                    pos: world.w_axis.truncate(),
-                    colour: l.colour.map(|c| c * l.strength),
-                    range: l.range.max(1e-3),
-                }),
+                ObjectKind::Light(l) => lamps.push(Lamp::new(l, world, scene.effects.soft_shadows)),
                 // A logo, picture or terrain whose asset is missing is left out.
                 kind => {
                     if let Some(geom) = geom_of(kind) {
@@ -172,7 +319,8 @@ impl Tracer {
     pub fn pixel(&self, x: u32, y: u32, samples: u32) -> Rgb {
         let n = (samples.max(1) as f32).sqrt().round().max(1.0) as u32;
         if n == 1 {
-            return self.shade(&self.camera_ray(x as f32 + 0.5, y as f32 + 0.5), 0);
+            let ray = self.camera_ray(x as f32 + 0.5, y as f32 + 0.5);
+            return self.shade_with(&ray, Ctx::new(x, y, 0, samples));
         }
         let mut sum = [0.0f32; 3];
         for j in 0..n {
@@ -180,7 +328,8 @@ impl Tracer {
                 let (jx, jy) = jitter(x, y, j * n + i);
                 let fx = x as f32 + (i as f32 + jx) / n as f32;
                 let fy = y as f32 + (j as f32 + jy) / n as f32;
-                let c = self.shade(&self.camera_ray(fx, fy), 0);
+                let ctx = Ctx::new(x, y, j * n + i, samples);
+                let c = self.shade_with(&self.camera_ray(fx, fy), ctx);
                 for k in 0..3 {
                     sum[k] += c[k];
                 }
@@ -189,16 +338,6 @@ impl Tracer {
         let k = 1.0 / (n * n) as f32;
         sum.map(|c| c * k)
     }
-}
-
-/// A well-mixed 32-bit hash.
-fn hash(mut v: u32) -> u32 {
-    v ^= v >> 16;
-    v = v.wrapping_mul(0x7feb_352d);
-    v ^= v >> 15;
-    v = v.wrapping_mul(0x846c_a68b);
-    v ^= v >> 16;
-    v
 }
 
 /// Two numbers in 0..1 for sample `s` of pixel (x, y).

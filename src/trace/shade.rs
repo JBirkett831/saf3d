@@ -2,7 +2,8 @@
 //! refraction with a Schlick Fresnel term.
 
 use super::pattern::{bumped_normal, surface_colour};
-use super::{Hit, MAX_DEPTH, Ray, Tracer, first_hit};
+use super::sample::{self, rand2, square_grid};
+use super::{Beam, Ctx, Hit, Lamp, MAX_DEPTH, Ray, Tracer, first_hit};
 use crate::geom::Geom;
 use crate::scene::material::Rgb;
 use glam::Vec3;
@@ -45,10 +46,72 @@ fn schlick(cos: f32, n1: f32, n2: f32) -> f32 {
     r0 + (1.0 - r0) * (1.0 - cos.clamp(0.0, 1.0)).powi(5)
 }
 
+/// Calls `light(direction, colour, distance)` for each sample of `lamp`
+/// seen from `p`: one for a point, spot or square light, or a grid of them
+/// over an area light or (with soft shadows) a light's sphere.
+fn lamp_light(
+    lamp: &Lamp,
+    k: u32,
+    p: Vec3,
+    depth: u32,
+    ctx: Ctx,
+    light: &mut impl FnMut(Vec3, Rgb, f32),
+) {
+    let fall = |d: f32| 1.0 / (1.0 + (d / lamp.range).powi(2));
+    let to = lamp.pos - p;
+    let d = to.length();
+    let dir = to / d.max(1e-6);
+    let beam = lamp.beam_toward(-dir);
+    if beam <= 0.0 {
+        return;
+    }
+    let colour = scale(lamp.colour, beam);
+    let n = ctx.grid.clamp(1, 4);
+    let w = 1.0 / (n * n) as f32;
+    let cell = |i: u32| {
+        let stream = sample::LAMP.wrapping_add(k.wrapping_mul(256)) + i;
+        square_grid(n, i, rand2(ctx.px, ctx.py, ctx.s, depth, stream))
+    };
+    match lamp.beam {
+        Beam::Area { ex, ez } => {
+            // A Lambert emitter facing −y.
+            let up = lamp.axes.y_axis;
+            for i in 0..n * n {
+                let (u, v) = cell(i);
+                let to = lamp.pos + ex * (u - 0.5) + ez * (v - 0.5) - p;
+                let d = to.length();
+                let l = to / d.max(1e-6);
+                let cos = l.dot(up);
+                if cos > 0.0 {
+                    light(l, scale(colour, fall(d) * cos * w), d);
+                }
+            }
+        }
+        _ if lamp.soft > 0.0 && d > 1e-6 => {
+            // Over the sphere's disc as seen from `p`.
+            let (t, b) = sample::basis(dir);
+            for i in 0..n * n {
+                let (u, v) = cell(i);
+                let o = sample::disc(u, v) * lamp.soft;
+                let to = to + t * o.x + b * o.y;
+                let d = to.length();
+                light(to / d.max(1e-6), scale(colour, fall(d) * w), d);
+            }
+        }
+        _ => light(dir, scale(colour, fall(d)), d),
+    }
+}
+
 impl Tracer {
-    /// Linear colour seen along `ray` (unit direction), `depth` bounces in.
+    /// Linear colour seen along `ray` (unit direction), `depth` bounces in,
+    /// as sample 0 of pixel (0, 0) at Draft.
     pub fn shade(&self, ray: &Ray, depth: u32) -> Rgb {
-        self.trace(ray, depth, 1.0)
+        self.trace(ray, depth, 1.0, Ctx::new(0, 0, 0, 1))
+    }
+
+    /// Linear colour seen along camera `ray`, drawing samples from `ctx`.
+    pub fn shade_with(&self, ray: &Ray, ctx: Ctx) -> Rgb {
+        self.trace(ray, 0, 1.0, ctx)
     }
 
     /// The nearest hit: object index, hit, and whether the ray was inside.
@@ -105,7 +168,7 @@ impl Tracer {
 
     /// `shade`, skipping secondary rays that would add less than `MIN_WEIGHT`
     /// to a pixel already weighted by `weight`.
-    fn trace(&self, ray: &Ray, depth: u32, weight: f32) -> Rgb {
+    fn trace(&self, ray: &Ray, depth: u32, weight: f32, ctx: Ctx) -> Rgb {
         let Some((i, hit, inside)) = self.nearest(ray) else {
             return self.miss(ray);
         };
@@ -174,24 +237,19 @@ impl Tracer {
             let mut spec = [0.0f32; 3];
             let sun = self
                 .sun_on
-                .then(|| (self.sky.sun_dir(), self.sky.sun_light(), f32::INFINITY));
-            let lamps = self.lamps.iter().map(|l| {
-                let to = l.pos - p;
-                let d = to.length();
-                let fall = 1.0 / (1.0 + (d / l.range).powi(2));
-                (to / d.max(1e-6), scale(l.colour, fall), d)
-            });
+                .then(|| (self.sky.sun_dir(), self.sky.sun_light()));
             // A picture is a two-sided card (R34): lit from whichever side
             // the light is on.
             let card = matches!(o.geom, Geom::Picture(_));
-            for (l, colour, dist) in sun.into_iter().chain(lamps) {
+            // Light `colour` arriving along unit `l` from `dist` away.
+            let mut light = |l: Vec3, colour: Rgb, dist: f32| {
                 let (nf, n) = if card && nf.dot(l) < 0.0 {
                     (-nf, -n)
                 } else {
                     (nf, n)
                 };
                 if nf.dot(l) <= 0.0 {
-                    continue;
+                    return;
                 }
                 let tr = self.transmit(
                     &Ray {
@@ -201,7 +259,7 @@ impl Tracer {
                     dist,
                 );
                 if tr == [0.0; 3] {
-                    continue;
+                    return;
                 }
                 let lc = mul(colour, tr);
                 add(&mut diffuse, scale(lc, n.dot(l).max(0.0)));
@@ -210,6 +268,12 @@ impl Tracer {
                     let s = m.gloss * n.dot(hv).max(0.0).powf(m.shine.max(1.0));
                     add(&mut spec, scale(lc, s));
                 }
+            };
+            if let Some((l, colour)) = sun {
+                light(l, colour, f32::INFINITY);
+            }
+            for (k, lamp) in self.lamps.iter().enumerate() {
+                lamp_light(lamp, k as u32, p, depth, ctx, &mut light);
             }
             c = scale(mul(diffuse, surf), kd);
             add(&mut c, spec);
@@ -220,7 +284,7 @@ impl Tracer {
             if r.dot(nf) <= 0.0 {
                 r = reflect(ray.d, nf);
             }
-            let rc = self.trace(&Ray { o: off(r), d: r }, depth + 1, weight * refl_w);
+            let rc = self.trace(&Ray { o: off(r), d: r }, depth + 1, weight * refl_w, ctx);
             let tint = if m.metal { surf } else { [1.0; 3] };
             add(&mut c, mul(rc, scale(tint, mirror)));
             add(&mut c, scale(rc, t_amt * fresnel));
@@ -229,7 +293,7 @@ impl Tracer {
         if let Some(t) = through
             && weight * trans_w > MIN_WEIGHT
         {
-            let tc = self.trace(&Ray { o: off(t), d: t }, depth + 1, weight * trans_w);
+            let tc = self.trace(&Ray { o: off(t), d: t }, depth + 1, weight * trans_w, ctx);
             // Coloured once, on the way in.
             let tint = if inside { [1.0; 3] } else { surf };
             add(&mut c, mul(tc, scale(tint, trans_w)));

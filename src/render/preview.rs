@@ -13,7 +13,9 @@ use crate::editor::gizmo::Handle;
 use crate::geom::terrain_mesh::terrain_mesh;
 use crate::geom::{Geom, Picture, geom_key, geom_of};
 use crate::mesh::{Mesh, mesh_for};
-use crate::scene::{Layout, Material, Object, ObjectKind, Pattern, Scene, Shape, TerrainLook};
+use crate::scene::{
+    LampShape, Layout, Material, Object, ObjectKind, Pattern, Scene, Shape, TerrainLook,
+};
 use crate::terrain::{self, Heights};
 use crate::trace::Frame;
 use crate::trace::sky::SkyShade;
@@ -50,7 +52,7 @@ const SKY_SHARED: [&str; 6] = [
     "haze_colour",
 ];
 const SKY_ONLY: [&str; 4] = ["viewport", "cam_right", "cam_up", "cam_fwd"];
-const MESH_ONLY: [&str; 23] = [
+const MESH_ONLY: [&str; 26] = [
     "kind",
     "albedo",
     "gloss",
@@ -63,6 +65,9 @@ const MESH_ONLY: [&str; 23] = [
     "lamp_pos",
     "lamp_colour",
     "lamp_range",
+    "lamp_dir",
+    "lamp_side",
+    "lamp_cone",
     "fade_r",
     "grid_far",
     "textured",
@@ -76,6 +81,56 @@ const MESH_ONLY: [&str; 23] = [
     "snow_line",
 ];
 const LINE_ONLY: [&str; 4] = ["colour", "textured", "rect", "tex"];
+
+/// The preview's lamp arrays, flat (three floats per vec3).
+#[derive(Default)]
+struct LampUniforms {
+    pos: Vec<f32>,
+    /// Colour × strength; a gel's mean (½) tints it.
+    colour: Vec<f32>,
+    range: Vec<f32>,
+    /// The light's −y in the world (where a cone points), unit.
+    dir: Vec<f32>,
+    /// The light's x in the world (a square cone's side), unit.
+    side: Vec<f32>,
+    /// (shape, half-angle in radians, softness): shape 0 shines every
+    /// way, 1 in a round cone, 2 in a square one. An area light is a
+    /// point at its centre shining down its −y half, fading toward the
+    /// sides.
+    cone: Vec<f32>,
+}
+
+/// The first [`MAX_LAMPS`] shown lights as the mesh shader takes them.
+fn lamp_uniforms(scene: &Scene, lay: &Layout) -> LampUniforms {
+    let mut u = LampUniforms::default();
+    for (i, o) in scene.objects.iter().enumerate() {
+        let ObjectKind::Light(l) = &o.kind else {
+            continue;
+        };
+        if !lay.shown[i] || u.range.len() >= MAX_LAMPS {
+            continue;
+        }
+        let m = lay.world[i];
+        let point = l.shape == LampShape::Point;
+        let tint = if l.gel.is_some() && !point { 0.5 } else { 1.0 };
+        let half = |cone: f32| (cone.clamp(5.0, 170.0) * 0.5).to_radians();
+        let cone = match l.shape {
+            LampShape::Point => [0.0; 3],
+            LampShape::Spot { cone, softness } => [1.0, half(cone), softness.clamp(0.0, 1.0)],
+            LampShape::Square { cone, softness } => [2.0, half(cone), softness.clamp(0.0, 1.0)],
+            LampShape::Area { .. } => [1.0, std::f32::consts::FRAC_PI_2, 1.0],
+        };
+        u.pos.extend(m.w_axis.truncate().to_array());
+        u.colour.extend(l.colour.map(|c| c * l.strength * tint));
+        u.range.push(l.range.max(1e-3));
+        u.dir
+            .extend((-m.y_axis.truncate().normalize_or(Vec3::Y)).to_array());
+        u.side
+            .extend(m.x_axis.truncate().normalize_or(Vec3::X).to_array());
+        u.cone.extend(cone);
+    }
+    u
+}
 
 /// A mesh not drawn for this many frames is freed.
 const KEEP_FRAMES: u64 = 120;
@@ -990,26 +1045,19 @@ impl Preview {
     }
 
     fn lamps(&self, gl: &glow::Context, scene: &Scene, lay: &Layout) {
-        let (mut pos, mut col, mut range) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, o) in scene.objects.iter().enumerate() {
-            if let ObjectKind::Light(l) = &o.kind
-                && lay.shown[i]
-                && range.len() < MAX_LAMPS
-            {
-                pos.extend(lay.world[i].w_axis.truncate().to_array());
-                col.extend(l.colour.map(|c| c * l.strength));
-                range.push(l.range.max(1e-3));
-            }
-        }
+        let u = lamp_uniforms(scene, lay);
         let p = &self.mesh;
-        p.i32(gl, "lamps", range.len() as i32);
-        if !range.is_empty() {
+        p.i32(gl, "lamps", u.range.len() as i32);
+        if !u.range.is_empty() {
             // SAFETY: context current; the mesh program is in use and the
             // arrays hold at most MAX_LAMPS entries, its array size.
             unsafe {
-                gl.uniform_3_f32_slice(p.u("lamp_pos"), &pos);
-                gl.uniform_3_f32_slice(p.u("lamp_colour"), &col);
-                gl.uniform_1_f32_slice(p.u("lamp_range"), &range);
+                gl.uniform_3_f32_slice(p.u("lamp_pos"), &u.pos);
+                gl.uniform_3_f32_slice(p.u("lamp_colour"), &u.colour);
+                gl.uniform_1_f32_slice(p.u("lamp_range"), &u.range);
+                gl.uniform_3_f32_slice(p.u("lamp_dir"), &u.dir);
+                gl.uniform_3_f32_slice(p.u("lamp_side"), &u.side);
+                gl.uniform_3_f32_slice(p.u("lamp_cone"), &u.cone);
             }
         }
     }
@@ -1610,6 +1658,59 @@ mod tests {
             assert!(PREVIEW_FRAG.contains(part), "frag lacks {part}");
         }
         assert!(PREVIEW_VERT.contains("texelFetch(heights"));
+    }
+
+    #[test]
+    fn lamp_uniforms_carry_cones_and_gel_tint() {
+        use crate::scene::{Gel, Lamp, LampShape, Transform};
+        let mut s = crate::scene::new_scene();
+        s.objects.clear();
+        let add = |s: &mut Scene, shape, gel: bool, turn: Vec3| {
+            let lamp = Lamp {
+                shape,
+                gel: gel.then_some(Gel {
+                    pattern: Pattern::Checker,
+                    scale: 1.0,
+                }),
+                ..Lamp::point([1.0, 0.5, 0.25], 2.0, 5.0)
+            };
+            let at = Transform {
+                pos: Vec3::new(1.0, 3.0, 0.0),
+                turn,
+                ..Transform::default()
+            };
+            s.add(ObjectKind::Light(lamp), at, Material::default());
+        };
+        add(&mut s, LampShape::Point, true, Vec3::ZERO);
+        add(&mut s, LampShape::SPOT, true, Vec3::new(0.0, 0.0, 90.0));
+        add(&mut s, LampShape::SQUARE, false, Vec3::ZERO);
+        add(&mut s, LampShape::AREA, false, Vec3::ZERO);
+        let u = lamp_uniforms(&s, &s.layout());
+        assert_eq!(u.range.len(), 4);
+        // A point light ignores its gel; the spot's gel tints by its mean (½).
+        assert_eq!(&u.colour[0..3], &[2.0, 1.0, 0.5]);
+        assert_eq!(&u.colour[3..6], &[1.0, 0.5, 0.25]);
+        assert_eq!(&u.colour[6..9], &[2.0, 1.0, 0.5]);
+        // Shape code, half-angle (radians), softness.
+        assert_eq!(u.cone[0], 0.0);
+        let half = 22.5f32.to_radians();
+        assert_eq!(&u.cone[3..6], &[1.0, half, 0.2]);
+        assert_eq!(&u.cone[6..9], &[2.0, half, 0.2]);
+        // An area light: a point at its centre shining down its −y half.
+        assert_eq!(&u.cone[9..12], &[1.0, std::f32::consts::FRAC_PI_2, 1.0]);
+        assert_eq!(&u.pos[9..12], &[1.0, 3.0, 0.0]);
+        // Turned 90° about z, the spot's −y points along +x.
+        let d = Vec3::from_slice(&u.dir[3..6]);
+        assert!((d - Vec3::X).length() < 1e-5, "{d:?}");
+        assert!((Vec3::from_slice(&u.dir[6..9]) + Vec3::Y).length() < 1e-6);
+        assert!((Vec3::from_slice(&u.side[6..9]) - Vec3::X).length() < 1e-6);
+        for name in ["lamp_dir", "lamp_side", "lamp_cone"] {
+            assert!(MESH_ONLY.contains(&name), "{name} not looked up");
+            assert!(
+                PREVIEW_FRAG.contains(&format!("uniform vec3 {name}[8];")),
+                "{name} not declared"
+            );
+        }
     }
 
     #[test]

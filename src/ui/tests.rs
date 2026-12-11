@@ -137,6 +137,9 @@ fn add_menu_order() {
             "Water",
             "Terrain",
             "Light",
+            "Spot light",
+            "Square light",
+            "Area light",
             "Text",
             "Logo…",
             "Picture…"
@@ -1740,4 +1743,138 @@ fn randomize_pill_copy() {
     ] {
         assert!(has(&s, Target::Control(c)), "{c:?}");
     }
+}
+
+#[test]
+fn light_pill_rows() {
+    use crate::scene::{Gel, Lamp, LampShape};
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Select));
+    let add = |e: &mut Editor, shape| {
+        let l = e.scene.as_mut().unwrap().add(
+            ObjectKind::Light(Lamp {
+                shape,
+                ..Lamp::default()
+            }),
+            Default::default(),
+            Material::default(),
+        );
+        e.selected = Some(l);
+        l
+    };
+    // A point light: no Turn, no Gel.
+    add(&mut e, LampShape::Point);
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &["Position", "Strength", "Range", "Color", "Shadow softness"],
+    );
+    assert!(!has(&s, Target::Control(Control::TurnX)));
+    assert!(!texts(&s).iter().any(|t| t.starts_with("Gel")));
+    assert!(!has(&s, Target::Control(Control::LightCone)));
+    // A spot: Turn, Cone, Softness, then the Gel chips.
+    let spot = add(&mut e, LampShape::SPOT);
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Position",
+            "Turn",
+            "Strength",
+            "Range",
+            "Color",
+            "Cone  45°",
+            "Softness  0.20",
+            "Shadow softness",
+            "Gel",
+            "None",
+            "Checker",
+            "Marble",
+            "Wood",
+            "Stone",
+            "Noise",
+            "Clouds",
+            "Rust",
+            "Stripes",
+            "Rings",
+        ],
+    );
+    assert!(has(&s, Target::Control(Control::TurnX)));
+    assert!(!has(&s, Target::Control(Control::SizeX)));
+    assert!(!has(&s, Target::Control(Control::LightWidth)));
+    // No gel: no Gel scale. Picking one shows it.
+    assert!(!texts(&s).iter().any(|t| t.starts_with("Gel scale")));
+    let click = |e: &mut Editor, t| {
+        let at = (0.0, 0.0);
+        let button = Button::Primary;
+        e.on(
+            Input::Down {
+                at,
+                button,
+                mods: Mods::default(),
+            },
+            Some(t),
+        );
+        e.on(Input::Up { at, button }, None);
+    };
+    click(&mut e, Target::Control(Control::Gel(Pattern::Stripes)));
+    let l = |e: &Editor| match &e.scene.as_ref().unwrap().get(spot).unwrap().kind {
+        ObjectKind::Light(l) => l.clone(),
+        _ => unreachable!(),
+    };
+    assert!(matches!(
+        l(&e).gel,
+        Some(Gel {
+            pattern: Pattern::Stripes,
+            ..
+        })
+    ));
+    let s = build(&e, WIN);
+    assert!(texts(&s).iter().any(|t| t.starts_with("Gel scale")));
+    click(&mut e, Target::Control(Control::Gel(Pattern::None)));
+    assert_eq!(l(&e).gel, None);
+    // Numbers write into the lamp, held to their ranges.
+    e.set_number(Control::LightCone, 400.0);
+    e.set_number(Control::LightSoftness, 0.5);
+    assert_eq!(
+        l(&e).shape,
+        LampShape::Spot {
+            cone: 170.0,
+            softness: 0.5
+        }
+    );
+    // A square light has the same rows.
+    add(&mut e, LampShape::SQUARE);
+    in_order(&build(&e, WIN), &["Turn", "Cone", "Softness", "Gel"]);
+    // An area light: Width and Height in place of Cone and Softness.
+    let area = add(&mut e, LampShape::AREA);
+    let s = build(&e, WIN);
+    in_order(
+        &s,
+        &[
+            "Turn",
+            "Strength",
+            "Range",
+            "Color",
+            "Width",
+            "Height",
+            "Shadow softness",
+            "Gel",
+        ],
+    );
+    assert!(!has(&s, Target::Control(Control::LightCone)));
+    e.set_number(Control::LightWidth, 0.01);
+    e.set_number(Control::LightHeight, 3.0);
+    e.set_number(Control::ShadowSoftness, 0.25);
+    let ObjectKind::Light(a) = &e.scene.as_ref().unwrap().get(area).unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(
+        a.shape,
+        LampShape::Area {
+            width: 0.05,
+            height: 3.0
+        }
+    );
+    assert_eq!(a.shadow_softness, 0.25);
 }
