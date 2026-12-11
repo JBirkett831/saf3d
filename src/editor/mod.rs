@@ -27,7 +27,7 @@ use crate::{
     scene::{
         Align, BevelStyle, Combine, Drive, Gel, Lamp, LampShape, Layer, Layout, MAX_LAYERS,
         Mapping, Material, ObjectKind, Pattern, Quality, Rgb, RockSpec, Scene, Shape, TextSpec,
-        Transform, Volume, presets,
+        Transform, TreeKind, TreeSpec, Volume, presets,
     },
     terrain,
     trace::{Frame, Prepared, blob, bound, csg, first_hit, shapes::stretch},
@@ -505,10 +505,11 @@ pub enum AddItem {
     Model,
     Terrain,
     Rock,
+    Tree,
 }
 
 impl AddItem {
-    pub const MENU: [AddItem; 23] = [
+    pub const MENU: [AddItem; 24] = [
         AddItem::Shape(Shape::Sphere),
         AddItem::Shape(Shape::Cube),
         AddItem::Shape(Shape::Cylinder),
@@ -519,6 +520,7 @@ impl AddItem {
         AddItem::Shape(Shape::Square),
         AddItem::Shape(Shape::Blob { strength: 1.0 }),
         AddItem::Rock,
+        AddItem::Tree,
         AddItem::Shape(Shape::Ground),
         AddItem::Shape(Shape::Water),
         AddItem::Shape(Shape::Slab),
@@ -546,6 +548,7 @@ impl AddItem {
             AddItem::Shape(Shape::Square) => "Square",
             AddItem::Shape(Shape::Blob { .. }) => "Blob",
             AddItem::Rock => "Rock",
+            AddItem::Tree => "Tree",
             AddItem::Shape(Shape::Ground) => "Ground",
             AddItem::Shape(Shape::Water) => "Water",
             AddItem::Shape(Shape::Slab) => "Slab",
@@ -694,6 +697,15 @@ pub enum Control {
     RockRoughness,
     RockSharpness,
     NewRock,
+    /// A tree's kind chips, numbers, and a button for a fresh seed.
+    TreeKind(TreeKind),
+    TreeSeed,
+    TreeHeight,
+    TreeTrunk,
+    TreeBranches,
+    TreeLeafSize,
+    TreeLeafDensity,
+    NewTree,
     /// A text or logo's depth.
     Depth,
     BevelSize(Side),
@@ -739,7 +751,8 @@ pub enum Control {
     ThermalErode,
     TerrainRes(u32),
     ImportHeightmap,
-    /// A Look row: opens the material pill for that band.
+    /// A Look row (or a tree's Bark or Leaves row): opens the material
+    /// pill for that band or part.
     Look(MaterialFor),
     // The Replicate pill: numbers (an axis each for the triples), then
     // its button.
@@ -1505,6 +1518,7 @@ impl Editor {
             ),
             AddItem::Text => (ObjectKind::Text(TextSpec::default()), preset("Gold")),
             AddItem::Rock => (ObjectKind::Rock(RockSpec::default()), preset("Rock")),
+            AddItem::Tree => (ObjectKind::Tree(TreeSpec::default()), preset("Wood")),
         };
         self.add_object(kind, material, None);
     }
@@ -1524,6 +1538,30 @@ impl Editor {
         self.edit(|s| {
             if let Some(ObjectKind::Rock(r)) = s.get_mut(id).map(|o| &mut o.kind) {
                 r.seed = seed;
+            }
+        });
+    }
+
+    /// Give the selected tree a fresh seed (one undo step).
+    fn new_tree(&mut self) {
+        if let Some(ObjectKind::Tree(t)) = self.selected_object().map(|o| &o.kind) {
+            let seed = fresh_seed(t.seed);
+            self.new_tree_with(seed);
+        }
+    }
+
+    /// Give the selected tree `seed` (one undo step).
+    pub(crate) fn new_tree_with(&mut self, seed: u32) {
+        self.edit_tree(|t| t.seed = seed);
+    }
+
+    /// Change the selected tree, as one undo step.
+    fn edit_tree(&mut self, f: impl FnOnce(&mut TreeSpec)) {
+        self.finish_typing();
+        let Some(id) = self.selected else { return };
+        self.edit(|s| {
+            if let Some(ObjectKind::Tree(t)) = s.get_mut(id).map(|o| &mut o.kind) {
+                f(t);
             }
         });
     }
@@ -1757,6 +1795,8 @@ impl Editor {
             ObjectKind::Terrain(_) => {
                 matches!(self.material_for, MaterialFor::Object | MaterialFor::Flats)
             }
+            // A volume fills the whole tree, from its bark's material.
+            ObjectKind::Tree(_) => self.material_for != MaterialFor::Leaves,
             ref k => k.uses_volume(),
         }
     }
@@ -2218,6 +2258,8 @@ impl Editor {
             | Control::ImportHeightmap
             | Control::Look(_) => self.terrain_control(c),
             Control::NewRock => self.new_rock(),
+            Control::NewTree => self.new_tree(),
+            Control::TreeKind(k) => self.edit_tree(|t| t.kind = k),
             Control::MakeCopies | Control::Scatter | Control::AlignTo(..) => {
                 self.scene_tool_control(c)
             }

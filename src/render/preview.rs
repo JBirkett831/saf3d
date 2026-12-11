@@ -13,6 +13,7 @@ use glow::HasContext;
 use crate::editor::gizmo::Handle;
 use crate::geom::blob_mesh::blob_mesh;
 use crate::geom::terrain_mesh::terrain_mesh;
+use crate::geom::tree;
 use crate::geom::{Geom, Picture, geom_key, geom_of, texture_of};
 use crate::mesh::{Mesh, mesh_for};
 use crate::scene::{
@@ -201,8 +202,9 @@ fn sources() -> [(&'static str, String, String, Vec<&'static str>); 3] {
 
 /// Which uploaded mesh an object draws with: one per shape variant, the
 /// torus one per thickness (to 0.001), one flat square for Square, Ground
-/// and Water, texts, logos and pictures by their geometry's key, and
-/// terrains one fixed grid per resolution (their heights are a texture).
+/// and Water, texts, logos and pictures by their geometry's key, a tree's
+/// bark and leaves by its geometry's key and the part's tag, and terrains
+/// one fixed grid per resolution (their heights are a texture).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MeshKey {
     Sphere,
@@ -214,15 +216,16 @@ enum MeshKey {
     Disc,
     Square,
     Geom(u64),
+    /// The triangles of geometry `.0` tagged `.1`.
+    Part(u64, u8),
     TerrainGrid(u32),
 }
 
-/// `None` for lights, groups, terrains (drawn by `grid_key`) and a kind that
-/// can't be keyed.
+/// `None` for lights, groups, terrains (drawn by `grid_key`), trees (drawn
+/// in parts, `Preview::ensure_part`) and a kind that can't be keyed.
 fn mesh_key(kind: &ObjectKind) -> Option<MeshKey> {
     let s = match kind {
         ObjectKind::Shape(s) => s,
-        // Trees aren't drawn yet.
         ObjectKind::Light(_) | ObjectKind::Group | ObjectKind::Terrain(_) | ObjectKind::Tree(_) => {
             return None;
         }
@@ -763,6 +766,33 @@ impl Preview {
                 continue;
             }
             let model = model_of(o, lay.world[i], eye, reach);
+            let dist = (model.w_axis.truncate() - eye).length();
+            // A tree draws its bark in its material and its leaves in
+            // theirs, each part its own mesh.
+            if let ObjectKind::Tree(t) = &o.kind {
+                for (tag, m) in [(tree::BARK, &o.material), (tree::LEAF, &t.leaves)] {
+                    let Some(key) = self.ensure_part(gl, &o.kind, tag) else {
+                        continue;
+                    };
+                    let tex = match &m.texture {
+                        Some(t) => self.ensure_texture(gl, &t.asset),
+                        None => None,
+                    };
+                    items.push(Item {
+                        key,
+                        model,
+                        m,
+                        terrain: None,
+                        tex,
+                        plane: false,
+                        flat: false,
+                        selected: chosen.contains(&o.id),
+                        vol,
+                        dist,
+                    });
+                }
+                continue;
+            }
             // Lights, and logos, pictures and terrains whose asset is
             // missing, have none.
             let (key, terrain) = match &o.kind {
@@ -798,11 +828,7 @@ impl Preview {
                 selected: chosen.contains(&o.id),
                 vol,
                 // See-through planes go under everything else see-through.
-                dist: if plane {
-                    f32::INFINITY
-                } else {
-                    (model.w_axis.truncate() - eye).length()
-                },
+                dist: if plane { f32::INFINITY } else { dist },
             });
         }
         // Each fused set of blobs: its mesh once, as its first blob.
@@ -1039,6 +1065,20 @@ impl Preview {
                     m
                 }),
             })
+        })
+    }
+
+    /// The part of mesh `kind` (a tree) tagged `tag`, uploaded as its own
+    /// mesh if it isn't yet, and marked used this frame; `None` if it has
+    /// no such triangles.
+    fn ensure_part(&mut self, gl: &glow::Context, kind: &ObjectKind, tag: u8) -> Option<MeshKey> {
+        let key = MeshKey::Part(geom_key(kind)?, tag);
+        self.ensure_with(key, || match geom_of(kind)? {
+            Geom::Mesh(g) => {
+                let part = g.mesh.part(tag);
+                (!part.tri.is_empty()).then(|| upload(gl, &part, None))
+            }
+            _ => None,
         })
     }
 

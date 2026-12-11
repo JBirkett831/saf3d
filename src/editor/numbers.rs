@@ -75,6 +75,12 @@ pub fn spec(c: Control) -> Option<Num> {
         BlobStrength => num(0.05, 0.1, 2.0),
         RockSeed => num(1.0, 0.0, 9999.0),
         RockRoughness | RockSharpness => num(0.01, 0.0, 1.0),
+        TreeSeed => num(1.0, 0.0, 9999.0),
+        TreeHeight => num(0.1, 0.5, 100.0),
+        TreeTrunk => num(0.01, 0.02, 3.0),
+        TreeBranches => num(1.0, 1.0, 4.0),
+        TreeLeafSize => num(0.05, 0.2, 3.0),
+        TreeLeafDensity => num(0.01, 0.0, 1.0),
         Depth => num(0.01, 0.01, 5.0),
         BevelSize(_) => num(0.01, 0.0, 0.2),
         LetterSpacing => num(0.01, -0.3, 1.0),
@@ -214,6 +220,19 @@ impl Editor {
                 },
                 _ => return None,
             },
+            TreeSeed | TreeHeight | TreeTrunk | TreeBranches | TreeLeafSize | TreeLeafDensity => {
+                match &o()?.kind {
+                    ObjectKind::Tree(t) => match c {
+                        TreeSeed => t.seed as f32,
+                        TreeHeight => t.height,
+                        TreeTrunk => t.trunk,
+                        TreeBranches => t.branches as f32,
+                        TreeLeafSize => t.leaf_size,
+                        _ => t.leaf_density,
+                    },
+                    _ => return None,
+                }
+            }
             Depth => solid(&o()?.kind)?.0,
             BevelSize(Side::Front) => solid(&o()?.kind)?.1.size,
             BevelSize(Side::Back) => solid(&o()?.kind)?.2.size,
@@ -345,6 +364,19 @@ impl Editor {
                                 RockSeed => r.seed = v.round() as u32,
                                 RockRoughness => r.roughness = v,
                                 _ => r.sharpness = v,
+                            }
+                        }
+                    }
+                    TreeSeed | TreeHeight | TreeTrunk | TreeBranches | TreeLeafSize
+                    | TreeLeafDensity => {
+                        if let ObjectKind::Tree(t) = &mut o.kind {
+                            match c {
+                                TreeSeed => t.seed = v.round() as u32,
+                                TreeHeight => t.height = v,
+                                TreeTrunk => t.trunk = v,
+                                TreeBranches => t.branches = v.round() as u32,
+                                TreeLeafSize => t.leaf_size = v,
+                                _ => t.leaf_density = v,
                             }
                         }
                     }

@@ -11,7 +11,7 @@ use crate::{
     scene::{
         Align, BEVEL_STYLES, BevelStyle, Brush, Combine, Drive, Lamp, LampShape, MAX_LAYERS,
         Mapping, Material, Object, ObjectKind, Pattern, Quality, Shape, Style, TerrainSpec,
-        TextSpec, presets,
+        TextSpec, TreeKind, TreeSpec, presets,
     },
     trace::csg,
     ui::{
@@ -201,6 +201,49 @@ fn look_rows(o: &Object) -> Vec<Row> {
             )
         })
         .collect()
+}
+
+/// A tree's Kind chips, in order.
+const TREE_KINDS: [(TreeKind, &str); 3] = [
+    (TreeKind::Leafy, "Leafy"),
+    (TreeKind::Conifer, "Conifer"),
+    (TreeKind::Palm, "Palm"),
+];
+
+/// A tree's rows after its place: Kind, its numbers, the Bark and Leaves
+/// swatches (each opening its part's material) and New tree.
+fn tree_rows(ed: &Editor, o: &Object, t: &TreeSpec) -> Vec<Row> {
+    let mut rows = vec![Row::ChipLines(
+        "Kind",
+        TREE_KINDS
+            .iter()
+            .map(|(k, name)| {
+                let c = Target::Control(Control::TreeKind(*k));
+                (name.to_string(), c, t.kind == *k)
+            })
+            .collect(),
+        3,
+    )];
+    for (c, label) in [
+        (Control::TreeSeed, "Seed"),
+        (Control::TreeHeight, "Height"),
+        (Control::TreeTrunk, "Trunk"),
+        (Control::TreeBranches, "Branches"),
+        (Control::TreeLeafSize, "Leaf size"),
+        (Control::TreeLeafDensity, "Leaf density"),
+    ] {
+        rows.push(num(ed, c, label, ""));
+    }
+    for (which, name) in MaterialFor::TREE {
+        let rgb = band(o, which).map_or([128; 3], |m| colour::to_srgb8(m.colour));
+        rows.push(Row::Swatch(
+            name.to_string(),
+            rgb,
+            Target::Control(Control::Look(which)),
+        ));
+    }
+    rows.push(button("New tree", Control::NewTree));
+    rows
 }
 
 /// The Picture pill's mapping chips.
@@ -499,6 +542,7 @@ impl B<'_> {
         match &o.kind {
             ObjectKind::Light(l) => rows.extend(light_rows(ed, l)),
             ObjectKind::Terrain(_) => rows.extend(look_rows(o)),
+            ObjectKind::Tree(t) => rows.extend(tree_rows(ed, o, t)),
             // A group has no material of its own.
             ObjectKind::Group => {}
             kind => {
@@ -876,14 +920,19 @@ impl B<'_> {
         let w = PAD * 3.0 + lw + rw;
         let left = grid_rows as f32 * PITCH + ROW + 108.0 + ROW;
         let right = ROW * (1.0 + 5.0 + 9.0);
-        // A terrain's band is named first, as the object pill names its
-        // object (R42).
-        let band = match ed.selected_terrain() {
-            Some(_) => MaterialFor::LOOK
+        // A terrain's band (or a tree's part) is named first, as the
+        // object pill names its object (R42).
+        let chosen = ed.selected.and_then(|id| ed.scene.as_ref()?.get(id));
+        let band = match chosen.map(|o| &o.kind) {
+            Some(ObjectKind::Terrain(_)) => MaterialFor::LOOK
                 .iter()
                 .find(|(f, _)| *f == ed.material_for)
                 .map_or("Flats", |(_, n)| *n),
-            None => "",
+            Some(ObjectKind::Tree(_)) => MaterialFor::TREE
+                .iter()
+                .find(|(f, _)| *f == ed.material_for)
+                .map_or("Bark", |(_, n)| *n),
+            _ => "",
         };
         let head = if band.is_empty() { 0.0 } else { ROW };
         let size = (w, head + left.max(right) + PAD);

@@ -8,6 +8,7 @@ pub mod outline;
 pub mod picture;
 pub mod rock;
 pub mod terrain_mesh;
+pub mod tree;
 
 pub use bvh::Bvh;
 pub use picture::Picture;
@@ -246,11 +247,8 @@ fn build(kind: &ObjectKind, key: u64) -> Option<Geom> {
             mesh(terrain_mesh::terrain_mesh(&heights))
         }
         ObjectKind::Rock(r) => mesh(rock::rock_mesh(r)),
-        ObjectKind::Shape(_)
-        | ObjectKind::Light(_)
-        | ObjectKind::Group
-        | ObjectKind::Model(_)
-        | ObjectKind::Tree(_) => {
+        ObjectKind::Tree(t) => mesh(tree::tree_mesh(t)),
+        ObjectKind::Shape(_) | ObjectKind::Light(_) | ObjectKind::Group | ObjectKind::Model(_) => {
             return None;
         }
     })

@@ -4140,3 +4140,191 @@ fn blob_set_is_one_csg_member() {
     assert!(id == cube && (h.t - 4.0).abs() < 1e-4);
     assert!(image(&s, 32, 18).iter().all(|c| finite(*c)));
 }
+
+/// A tree's leaf triangles (tag 1) take its `leaves` material and its
+/// bark the object's: in colour, and in how much light gets through.
+#[test]
+fn tree_tags_pick_leaves_material() {
+    use crate::scene::TreeSpec;
+    let blue = [0.03, 0.03, 0.8];
+    let scene = |leaves: Material| {
+        let mut s = empty(Camera::look_at(
+            Vec3::new(0.0, 3.0, 20.0),
+            Vec3::new(0.0, 3.0, 0.0),
+            40.0,
+        ));
+        let tree = TreeSpec {
+            leaves,
+            ..TreeSpec::default()
+        };
+        s.add(ObjectKind::Tree(tree), Transform::default(), matte(blue));
+        Tracer::new(&s, (8, 8))
+    };
+    let near = |a: Rgb, b: Rgb| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+    let down = |x: f32, z: f32| Ray {
+        o: Vec3::new(x, 20.0, z),
+        d: Vec3::NEG_Y,
+    };
+    let grid =
+        || (0..21).flat_map(|i| (0..21).map(move |j| (i as f32 * 0.3 - 3.0, j as f32 * 0.3 - 3.0)));
+    let t = scene(matte(RED));
+    let (mut leaf, mut bark) = (0, 0);
+    for (x, z) in grid() {
+        let r = down(x, z);
+        let Some((_, h, _)) = t.nearest_detail(&r) else {
+            continue;
+        };
+        let c = t.hit_colour(&r).unwrap();
+        match h.tag {
+            1 => {
+                leaf += 1;
+                assert!(near(c, RED), "leaf {c:?}");
+            }
+            _ => {
+                bark += 1;
+                assert!(near(c, blue), "bark {c:?}");
+            }
+        }
+    }
+    assert!(leaf > 50 && bark > 0, "{leaf} leaf, {bark} bark hits");
+    // The trunk, low down, is bark.
+    let side = Ray {
+        o: Vec3::new(0.0, 0.5, 10.0),
+        d: Vec3::NEG_Z,
+    };
+    assert_eq!(t.nearest_detail(&side).unwrap().1.tag, 0);
+    assert!(near(t.hit_colour(&side).unwrap(), blue));
+    // See-through white leaves pass the light their first surface meets;
+    // opaque ones and the bark stop it.
+    let clear = Material {
+        clear: 1.0,
+        ..matte([1.0; 3])
+    };
+    let (see, solid) = (scene(clear), scene(matte(RED)));
+    let mut passed = 0;
+    for (x, z) in grid() {
+        let r = down(x, z);
+        let Some((_, h, _)) = see.nearest_detail(&r) else {
+            continue;
+        };
+        let k = see.transmit(&r, h.t + 1e-3)[0];
+        let opaque = solid.transmit(&r, h.t + 1e-3)[0];
+        assert!(opaque < 1e-4, "opaque leaves pass {opaque}");
+        if h.tag == 1 {
+            assert!(k > 0.99, "a clear leaf passes {k}");
+            passed += 1;
+        } else {
+            assert!(k < 1e-4, "bark passes {k}");
+        }
+    }
+    assert!(passed > 50);
+}
+
+/// 50 default leafy trees (one shared mesh) on a 256 Hills terrain,
+/// 1920×1080 Good. `cargo test --release --lib forest_speed -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn forest_speed() {
+    use crate::scene::TreeSpec;
+    let s = forest();
+    // One mesh between them: the same spec is the same geometry.
+    let trees: Vec<_> = s
+        .objects
+        .iter()
+        .filter(|o| matches!(o.kind, ObjectKind::Tree(_)))
+        .collect();
+    assert_eq!(trees.len(), 50);
+    let kind = ObjectKind::Tree(TreeSpec::default());
+    let start = Instant::now();
+    let Some(crate::geom::Geom::Mesh(m)) = crate::geom::geom_of(&kind) else {
+        panic!("a tree is a mesh")
+    };
+    let mesh = start.elapsed();
+    let start = Instant::now();
+    m.bvh();
+    let bvh = start.elapsed();
+    for o in &trees {
+        let Some(crate::geom::Geom::Mesh(g)) = crate::geom::geom_of(&o.kind) else {
+            panic!()
+        };
+        assert!(std::sync::Arc::ptr_eq(&g, &m));
+    }
+    let took = timed(&s);
+    eprintln!(
+        "50 trees on a terrain, 1920x1080 Good: tree mesh {mesh:?} ({} tris), bvh {bvh:?}, render {took:?}",
+        m.mesh.tri.len()
+    );
+    assert!(took <= Duration::from_secs(60), "took {took:?}");
+}
+
+/// A 256 Hills terrain, 20 × 2 × 20, with 50 default leafy trees standing
+/// on it in rough rows, seen from its near edge.
+fn forest() -> Scene {
+    use crate::scene::TreeSpec;
+    let mut s = crate::scene::new_scene();
+    s.objects.clear();
+    let h = crate::terrain::generate::generate(crate::terrain::Style::Hills, 256, 0.5, 1);
+    let size = Vec3::new(20.0, 2.0, 20.0);
+    s.add(
+        terrain_kind(&h, crate::scene::TerrainLook::default()),
+        Transform {
+            size,
+            ..Transform::default()
+        },
+        matte(GREY),
+    );
+    let wood = preset("Wood").unwrap();
+    for k in 0..50u32 {
+        let (i, j) = ((k % 10) as f32, (k / 10) as f32);
+        let wob = |n: u32| (sample::hash(k * 7 + n) % 1000) as f32 / 1000.0 - 0.5;
+        let x = -15.75 + i * 3.5 + wob(1) * 1.5;
+        let z = -14.0 + j * 5.5 + wob(2) * 2.0;
+        let y = h.sample(x / size.x, z / size.z) * size.y;
+        s.add(
+            ObjectKind::Tree(TreeSpec::default()),
+            Transform {
+                pos: Vec3::new(x, y, z),
+                turn: Vec3::new(0.0, (k * 37 % 360) as f32, 0.0),
+                ..Transform::default()
+            },
+            wood.clone(),
+        );
+    }
+    s.camera = Camera::look_at(Vec3::new(0.0, 7.0, 26.0), Vec3::new(0.0, 2.5, 0.0), 50.0);
+    s
+}
+
+/// Writes the forest and each kind of tree as PNGs to `SAF3D_TREE_PNG`
+/// (a folder), to look at. `SAF3D_TREE_PNG=/tmp/x cargo test --release
+/// --lib tree_pictures -- --ignored`.
+#[test]
+#[ignore]
+fn tree_pictures() {
+    use crate::scene::{TreeKind, TreeSpec};
+    let Some(dir) = std::env::var_os("SAF3D_TREE_PNG") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let save = |s: &Scene, name: &str, size: (u32, u32)| {
+        let f = quick(s, size, Quality::Good);
+        let png = crate::io::png::encode_png(f.w, f.h, &f.rgba);
+        std::fs::write(dir.join(name), png).unwrap();
+    };
+    save(&forest(), "forest.png", (960, 540));
+    for kind in [TreeKind::Leafy, TreeKind::Conifer, TreeKind::Palm] {
+        let mut s = crate::scene::new_scene();
+        s.objects
+            .retain(|o| matches!(o.kind, ObjectKind::Shape(Shape::Ground)));
+        s.add(
+            ObjectKind::Tree(TreeSpec {
+                kind,
+                ..TreeSpec::default()
+            }),
+            Transform::default(),
+            preset("Wood").unwrap(),
+        );
+        s.camera = Camera::look_at(Vec3::new(0.0, 3.5, 12.0), Vec3::new(0.0, 3.0, 0.0), 45.0);
+        save(&s, &format!("{kind:?}.png"), (480, 480));
+    }
+}

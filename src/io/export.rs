@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use glam::{Mat3, Mat4, Vec3};
 use serde_json::{Value, json};
 
-use crate::geom::{Geom, blob_mesh_of, geom_of};
+use crate::geom::{Geom, blob_mesh_of, geom_of, tree};
 use crate::io::png::write_atomic;
 use crate::mesh::{Mesh, mesh_for};
 use crate::render::preview::picture_quad;
@@ -53,6 +53,33 @@ struct Item<'a> {
     own: Option<Mat4>,
     mesh: Mesh,
     png: Option<Vec<u8>>,
+    /// A tree's leaves: its leaf triangles (tag 1) go out in these, as
+    /// their own part, after the bark.
+    leaves: Option<&'a Material>,
+}
+
+impl Item<'_> {
+    /// Its parts: (material name suffix, material, triangles), bark first.
+    /// A part with no triangles is left out.
+    fn parts(&self) -> Vec<(&'static str, &Material, Vec<[u32; 3]>)> {
+        let Some(leaves) = self.leaves else {
+            return vec![("", export_material(self.obj), self.mesh.tri.clone())];
+        };
+        let of = |tag: u8| -> Vec<[u32; 3]> {
+            let m = &self.mesh;
+            (m.tri.iter().enumerate())
+                .filter(|(i, _)| m.tag.get(*i).copied().unwrap_or(0) == tag)
+                .map(|(_, t)| *t)
+                .collect()
+        };
+        [
+            ("", export_material(self.obj), of(tree::BARK)),
+            ("_leaves", leaves, of(tree::LEAF)),
+        ]
+        .into_iter()
+        .filter(|p| !p.2.is_empty())
+        .collect()
+    }
 }
 
 /// What goes out: every shown object, or `only` and what's shown in it (a
@@ -116,6 +143,7 @@ fn items<'a>(scene: &'a Scene, lay: &Layout, only: Option<u64>) -> Vec<Item<'a>>
                     own: Some(Mat4::IDENTITY),
                     mesh,
                     png: None,
+                    leaves: None,
                 });
             }
             continue;
@@ -145,6 +173,10 @@ fn items<'a>(scene: &'a Scene, lay: &Layout, only: Option<u64>) -> Vec<Item<'a>>
             own: None,
             mesh,
             png,
+            leaves: match &obj.kind {
+                ObjectKind::Tree(t) => Some(&t.leaves),
+                _ => None,
+            },
         });
     }
     v
@@ -228,7 +260,11 @@ fn write_obj(items: &[Item], path: &Path) -> io::Result<Vec<PathBuf>> {
         let nm = Mat3::from_mat4(m).inverse().transpose();
         let flip = m.determinant() < 0.0;
         let id = it.obj.id;
-        let _ = writeln!(obj, "o {}\nusemtl m{id}", clean(&it.obj.name));
+        let parts = it.parts();
+        // The first part's material opens the object, as for any object;
+        // a tree's leaves switch to theirs before their faces.
+        let first = parts.first().map_or("", |p| p.0);
+        let _ = writeln!(obj, "o {}\nusemtl m{id}{first}", clean(&it.obj.name));
         for p in &it.mesh.pos {
             let w = m.transform_point3(*p);
             let _ = writeln!(obj, "v {} {} {}", w.x, w.y, w.z);
@@ -243,42 +279,48 @@ fn write_obj(items: &[Item], path: &Path) -> io::Result<Vec<PathBuf>> {
             let w = (nm * *n).normalize_or_zero();
             let _ = writeln!(obj, "vn {} {} {}", w.x, w.y, w.z);
         }
-        for t in &it.mesh.tri {
-            let t = if flip { [t[0], t[2], t[1]] } else { *t };
-            let c = |i: u32| {
-                let i = i as usize;
-                if uv {
-                    format!("{}/{}/{}", vo + i, to + i, no + i)
-                } else {
-                    format!("{}//{}", vo + i, no + i)
-                }
-            };
-            let _ = writeln!(obj, "f {} {} {}", c(t[0]), c(t[1]), c(t[2]));
+        for (k, (suffix, _, tris)) in parts.iter().enumerate() {
+            if k > 0 {
+                let _ = writeln!(obj, "usemtl m{id}{suffix}");
+            }
+            for t in tris {
+                let t = if flip { [t[0], t[2], t[1]] } else { *t };
+                let c = |i: u32| {
+                    let i = i as usize;
+                    if uv {
+                        format!("{}/{}/{}", vo + i, to + i, no + i)
+                    } else {
+                        format!("{}//{}", vo + i, no + i)
+                    }
+                };
+                let _ = writeln!(obj, "f {} {} {}", c(t[0]), c(t[1]), c(t[2]));
+            }
         }
         vo += it.mesh.pos.len();
         no += it.mesh.normal.len();
         if uv {
             to += it.mesh.uv.len();
         }
-        let mat = export_material(it.obj);
-        let _ = writeln!(mtl, "newmtl m{id}");
-        let k = if it.png.is_some() {
-            [1.0; 3]
-        } else {
-            mat.colour
-        };
-        let _ = writeln!(mtl, "Kd {} {} {}", k[0], k[1], k[2]);
-        let _ = writeln!(mtl, "Ks {0} {0} {0}", mat.gloss);
-        let _ = writeln!(mtl, "d {}", 1.0 - mat.clear);
-        if let Some(png) = &it.png {
-            pics += 1;
-            let name = format!("{stem}-{pics}.png");
-            let p = path.with_file_name(&name);
-            write_atomic(&p, png)?;
-            files.push(p);
-            let _ = writeln!(mtl, "map_Kd {name}\nmap_d {name}");
+        for (suffix, mat, _) in &parts {
+            let _ = writeln!(mtl, "newmtl m{id}{suffix}");
+            let k = if it.png.is_some() {
+                [1.0; 3]
+            } else {
+                mat.colour
+            };
+            let _ = writeln!(mtl, "Kd {} {} {}", k[0], k[1], k[2]);
+            let _ = writeln!(mtl, "Ks {0} {0} {0}", mat.gloss);
+            let _ = writeln!(mtl, "d {}", 1.0 - mat.clear);
+            if let Some(png) = &it.png {
+                pics += 1;
+                let name = format!("{stem}-{pics}.png");
+                let p = path.with_file_name(&name);
+                write_atomic(&p, png)?;
+                files.push(p);
+                let _ = writeln!(mtl, "map_Kd {name}\nmap_d {name}");
+            }
+            mtl.push('\n');
         }
-        mtl.push('\n');
     }
     write_atomic(path, obj.as_bytes())?;
     write_atomic(&mtl_path, mtl.as_bytes())?;
@@ -329,6 +371,7 @@ fn glb(scene: &Scene, lay: &Layout, only: Option<u64>, items: &[Item]) -> Vec<u8
     let (mut images, mut textures) = (Vec::new(), Vec::new());
     for (i, it) in items.iter().enumerate() {
         let mesh = &it.mesh;
+        let parts = it.parts();
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for p in &mesh.pos {
             lo = lo.min(*p);
@@ -375,42 +418,47 @@ fn glb(scene: &Scene, lay: &Layout, only: Option<u64>, items: &[Item]) -> Vec<u8
             );
             attrs.insert("TEXCOORD_0".into(), json!(a));
         }
-        let idx: Vec<u8> = mesh
-            .tri
-            .iter()
-            .flatten()
-            .flat_map(|i| i.to_le_bytes())
-            .collect();
-        let ia = acc(
-            &mut bin,
-            &mut views,
-            idx,
-            34963,
-            json!({"componentType": 5125, "count": mesh.tri.len() * 3, "type": "SCALAR"}),
-        );
-        let mut m = pbr(export_material(it.obj), it.png.is_some());
-        m["name"] = json!(format!("m{}", it.obj.id));
-        let mut pb = m["pbrMetallicRoughness"].clone();
-        if let Some(png) = &it.png {
-            let bv = view(&mut bin, &mut views, png, None);
-            images.push(json!({"bufferView": bv, "mimeType": "image/png"}));
-            textures.push(json!({"source": images.len() - 1, "sampler": 0}));
-            pb["baseColorTexture"] = json!({"index": textures.len() - 1});
-            m["alphaMode"] = json!("MASK");
-            m["alphaCutoff"] = json!(0.5);
-            m["doubleSided"] = json!(true);
-        } else {
-            if export_material(it.obj).clear > 0.0 {
-                m["alphaMode"] = json!("BLEND");
-            }
-            if matches!(it.obj.kind, ObjectKind::Shape(Shape::Disc | Shape::Square)) {
+        // A primitive per part (a tree's bark, then its leaves), sharing
+        // the vertices.
+        let mut prims = Vec::new();
+        for (suffix, mat, tris) in &parts {
+            let idx: Vec<u8> = tris
+                .iter()
+                .flatten()
+                .flat_map(|i| i.to_le_bytes())
+                .collect();
+            let ia = acc(
+                &mut bin,
+                &mut views,
+                idx,
+                34963,
+                json!({"componentType": 5125, "count": tris.len() * 3, "type": "SCALAR"}),
+            );
+            let mut m = pbr(mat, it.png.is_some());
+            m["name"] = json!(format!("m{}{suffix}", it.obj.id));
+            let mut pb = m["pbrMetallicRoughness"].clone();
+            if let Some(png) = &it.png {
+                let bv = view(&mut bin, &mut views, png, None);
+                images.push(json!({"bufferView": bv, "mimeType": "image/png"}));
+                textures.push(json!({"source": images.len() - 1, "sampler": 0}));
+                pb["baseColorTexture"] = json!({"index": textures.len() - 1});
+                m["alphaMode"] = json!("MASK");
+                m["alphaCutoff"] = json!(0.5);
                 m["doubleSided"] = json!(true);
+            } else {
+                if mat.clear > 0.0 {
+                    m["alphaMode"] = json!("BLEND");
+                }
+                if matches!(it.obj.kind, ObjectKind::Shape(Shape::Disc | Shape::Square)) {
+                    m["doubleSided"] = json!(true);
+                }
             }
+            m["pbrMetallicRoughness"] = pb;
+            mats.push(m);
+            prims.push(json!({"attributes": attrs.clone(), "indices": ia,
+                              "material": mats.len() - 1, "mode": 4}));
         }
-        m["pbrMetallicRoughness"] = pb;
-        mats.push(m);
-        meshes.push(json!({"name": clean(&it.obj.name), "primitives": [
-            {"attributes": attrs, "indices": ia, "material": i, "mode": 4}]}));
+        meshes.push(json!({"name": clean(&it.obj.name), "primitives": prims}));
         nodes.push(json!({"name": clean(&it.obj.name), "mesh": i}));
     }
     // Node per object id: the items', then the groups'.
@@ -855,5 +903,77 @@ mod tests {
         export(&s, None, &p, Format::Obj).unwrap();
         let mtl = std::fs::read_to_string(p.with_extension("mtl")).unwrap();
         assert!(mtl.contains("Kd 0.1 0.6 0.2\n"), "{mtl}");
+    }
+
+    /// A tree goes out as one mesh in two parts: its bark in its own
+    /// material, its leaves in theirs (two glTF primitives; two OBJ
+    /// `usemtl` groups).
+    #[test]
+    fn tree_exports_bark_and_leaves() {
+        assets::test_dir();
+        let mut s = new_scene();
+        s.objects.clear();
+        let mut spec = crate::scene::TreeSpec::default();
+        spec.leaves.colour = [0.1, 0.6, 0.2];
+        let bark = Material {
+            colour: [0.5, 0.3, 0.1],
+            ..Material::default()
+        };
+        let id = s.add(ObjectKind::Tree(spec.clone()), Transform::default(), bark);
+        let m = crate::geom::tree::tree_mesh(&spec);
+        let leaf_tris = m.tag.iter().filter(|t| **t == 1).count();
+        let bark_tris = m.tri.len() - leaf_tris;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("t.glb");
+        export(&s, None, &p, Format::Glb).unwrap();
+        let g = gltf::Gltf::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!((g.meshes().count(), g.nodes().count()), (1, 1));
+        let mesh = g.meshes().next().unwrap();
+        let parts: Vec<_> = mesh
+            .primitives()
+            .map(|pr| {
+                let mat = pr.material();
+                (
+                    mat.name().unwrap().to_string(),
+                    mat.pbr_metallic_roughness().base_color_factor(),
+                    pr.indices().unwrap().count(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                (format!("m{id}"), [0.5, 0.3, 0.1, 1.0], bark_tris * 3),
+                (format!("m{id}_leaves"), [0.1, 0.6, 0.2, 1.0], leaf_tris * 3),
+            ]
+        );
+        let p = d.path().join("t.obj");
+        export(&s, None, &p, Format::Obj).unwrap();
+        let txt = std::fs::read_to_string(&p).unwrap();
+        let mtl = std::fs::read_to_string(p.with_extension("mtl")).unwrap();
+        // Faces under each usemtl.
+        let mut faces: Vec<(String, usize)> = Vec::new();
+        for l in txt.lines() {
+            if let Some(name) = l.strip_prefix("usemtl ") {
+                faces.push((name.to_string(), 0));
+            } else if l.starts_with("f ") {
+                faces.last_mut().unwrap().1 += 1;
+            }
+        }
+        assert_eq!(
+            faces,
+            [
+                (format!("m{id}"), bark_tris),
+                (format!("m{id}_leaves"), leaf_tris)
+            ]
+        );
+        assert!(
+            mtl.contains(&format!("newmtl m{id}\nKd 0.5 0.3 0.1\n")),
+            "{mtl}"
+        );
+        assert!(
+            mtl.contains(&format!("newmtl m{id}_leaves\nKd 0.1 0.6 0.2\n")),
+            "{mtl}"
+        );
     }
 }

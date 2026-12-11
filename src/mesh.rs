@@ -20,6 +20,37 @@ const SEG: u32 = 48;
 const RINGS: u32 = 24;
 
 impl Mesh {
+    /// The triangles tagged `tag` (an untagged mesh's are all 0), as a mesh
+    /// of their own with just the vertices they use.
+    pub fn part(&self, tag: u8) -> Mesh {
+        let normals = self.normal.len() == self.pos.len();
+        let uvs = self.uv.len() == self.pos.len();
+        let mut at = vec![u32::MAX; self.pos.len()];
+        let mut out = Mesh::default();
+        for (i, t) in self.tri.iter().enumerate() {
+            if self.tag.get(i).copied().unwrap_or(0) != tag {
+                continue;
+            }
+            let mut nt = [0; 3];
+            for (k, &v) in t.iter().enumerate() {
+                let v = v as usize;
+                if at[v] == u32::MAX {
+                    at[v] = out.pos.len() as u32;
+                    out.pos.push(self.pos[v]);
+                    if normals {
+                        out.normal.push(self.normal[v]);
+                    }
+                    if uvs {
+                        out.uv.push(self.uv[v]);
+                    }
+                }
+                nt[k] = at[v];
+            }
+            out.tri.push(nt);
+        }
+        out
+    }
+
     fn vert(&mut self, p: Vec3, n: Vec3) -> u32 {
         self.pos.push(p);
         self.normal.push(n);
@@ -274,5 +305,25 @@ mod tests {
                 .zip(&m.normal)
                 .all(|(p, n)| (*p - *n).length() < 1e-5)
         );
+    }
+
+    /// A part keeps just its tag's triangles and the vertices they use;
+    /// an untagged mesh is all tag 0.
+    #[test]
+    fn part_splits_by_tag() {
+        let mut m = mesh_for(&Shape::Cube);
+        let whole = m.part(0);
+        assert_eq!((whole.pos.len(), whole.tri), (m.pos.len(), m.tri.clone()));
+        assert!(m.part(1).tri.is_empty());
+        // The first face (2 triangles, 4 corners) is tagged 1.
+        m.tag = (0..m.tri.len()).map(|i| u8::from(i < 2)).collect();
+        let one = m.part(1);
+        assert_eq!((one.tri.len(), one.pos.len(), one.normal.len()), (2, 4, 4));
+        for (t, o) in one.tri.iter().zip(&m.tri) {
+            for k in 0..3 {
+                assert_eq!(one.pos[t[k] as usize], m.pos[o[k] as usize]);
+            }
+        }
+        assert_eq!(m.part(0).tri.len(), m.tri.len() - 2);
     }
 }

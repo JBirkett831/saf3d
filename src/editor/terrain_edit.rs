@@ -37,8 +37,9 @@ pub const RESOLUTIONS: [u32; 4] = [128, 256, 512, 1024];
 /// Points round the brush circle.
 const CIRCLE_PTS: usize = 48;
 
-/// Which material the material pill edits: the object's own, or one band
-/// of a terrain's Look.
+/// Which material the material pill edits: the object's own, one band
+/// of a terrain's Look, or a part of a tree (its bark is its own
+/// material).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MaterialFor {
     #[default]
@@ -46,6 +47,8 @@ pub enum MaterialFor {
     Flats,
     Cliffs,
     Peaks,
+    Bark,
+    Leaves,
 }
 
 impl MaterialFor {
@@ -55,6 +58,9 @@ impl MaterialFor {
         (MaterialFor::Cliffs, "Cliffs"),
         (MaterialFor::Peaks, "Peaks"),
     ];
+    /// A tree's swatch rows, in order.
+    pub const TREE: [(MaterialFor, &'static str); 2] =
+        [(MaterialFor::Bark, "Bark"), (MaterialFor::Leaves, "Leaves")];
 }
 
 /// The erosions a terrain can run.
@@ -65,7 +71,8 @@ pub enum ErodeKind {
 }
 
 /// The material `which` names on `o`: a terrain's own material isn't used,
-/// so for a terrain `Object` is its Flats; anything else has only its own.
+/// so for a terrain `Object` is its Flats; a tree's `Leaves` are its
+/// leaves (its bark is its own material); anything else has only its own.
 /// `None` for a light.
 pub fn band(o: &Object, which: MaterialFor) -> Option<&Material> {
     if !o.kind.is_body() {
@@ -75,6 +82,7 @@ pub fn band(o: &Object, which: MaterialFor) -> Option<&Material> {
         (ObjectKind::Terrain(t), MaterialFor::Cliffs) => &t.look.cliffs,
         (ObjectKind::Terrain(t), MaterialFor::Peaks) => &t.look.peaks,
         (ObjectKind::Terrain(t), _) => &t.look.flats,
+        (ObjectKind::Tree(t), MaterialFor::Leaves) => &t.leaves,
         _ => &o.material,
     })
 }
@@ -87,6 +95,7 @@ pub fn band_mut(o: &mut Object, which: MaterialFor) -> Option<&mut Material> {
         (ObjectKind::Terrain(t), MaterialFor::Cliffs) => &mut t.look.cliffs,
         (ObjectKind::Terrain(t), MaterialFor::Peaks) => &mut t.look.peaks,
         (ObjectKind::Terrain(t), _) => &mut t.look.flats,
+        (ObjectKind::Tree(t), MaterialFor::Leaves) => &mut t.leaves,
         _ => &mut o.material,
     })
 }
@@ -280,7 +289,13 @@ impl Editor {
     /// The Terrain pill's buttons and chips (and the Look rows).
     pub(super) fn terrain_control(&mut self, c: Control) {
         if let Control::Look(which) = c {
-            if self.selected_terrain().is_some() {
+            // A terrain's bands; a tree's bark and leaves.
+            let part = match self.selected_object().map(|o| &o.kind) {
+                Some(ObjectKind::Terrain(_)) => true,
+                Some(ObjectKind::Tree(_)) => MaterialFor::TREE.iter().any(|(f, _)| *f == which),
+                _ => false,
+            };
+            if part {
                 self.material_for = which;
                 self.material_open = true;
                 self.material_sub = None;

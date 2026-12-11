@@ -41,6 +41,8 @@ struct Obj {
     m: Material,
     /// A terrain's look, which replaces `m`.
     look: Option<TerrainLook>,
+    /// A tree's leaves, which replace `m` on its leaf triangles.
+    leaves: Option<Material>,
     /// The picture textures its material (or terrain bands) name that
     /// could be read, by asset name. Empty without a texture.
     texs: Vec<(String, Arc<Picture>)>,
@@ -59,9 +61,15 @@ impl csg::Leaves for [Obj] {
 
 impl Obj {
     /// The material at `hit` (world normal, object-space point): the
-    /// object's own, or a terrain's band for the hit's height and slope.
-    /// A terrain's sides and bottom are cliffs.
+    /// object's own, a tree's leaves on a leaf triangle, or a terrain's
+    /// band for the hit's height and slope. A terrain's sides and bottom
+    /// are cliffs.
     fn material(&self, hit: &Hit) -> Cow<'_, Material> {
+        if let Some(leaves) = &self.leaves
+            && hit.tag == crate::geom::tree::LEAF
+        {
+            return Cow::Borrowed(leaves);
+        }
         let Some(look) = &self.look else {
             return Cow::Borrowed(&self.m);
         };
@@ -110,11 +118,19 @@ impl Obj {
     }
 }
 
-/// The readable pictures that `m`'s texture and a terrain's bands name.
-fn textures_for(m: &Material, look: Option<&TerrainLook>) -> Vec<(String, Arc<Picture>)> {
+/// The readable pictures that `m`'s texture, a terrain's bands and a
+/// tree's leaves name.
+fn textures_for(
+    m: &Material,
+    look: Option<&TerrainLook>,
+    leaves: Option<&Material>,
+) -> Vec<(String, Arc<Picture>)> {
     let bands = look.map(|l| [&l.flats, &l.cliffs, &l.peaks]);
     let mut out: Vec<(String, Arc<Picture>)> = Vec::new();
-    for m in std::iter::once(m).chain(bands.into_iter().flatten()) {
+    let all = std::iter::once(m)
+        .chain(bands.into_iter().flatten())
+        .chain(leaves);
+    for m in all {
         if let Some(t) = &m.texture
             && !out.iter().any(|(n, _)| *n == t.asset)
             && let Some(pic) = texture_of(&t.asset)
@@ -359,6 +375,10 @@ impl Tracer {
                             ObjectKind::Terrain(t) => Some(t.look.clone()),
                             _ => None,
                         };
+                        let leaves = match kind {
+                            ObjectKind::Tree(t) => Some(t.leaves.clone()),
+                            _ => None,
+                        };
                         // A terrain's own material isn't used: its Flats is.
                         let vol = kind
                             .uses_volume()
@@ -373,9 +393,10 @@ impl Tracer {
                         objs.push(Obj {
                             p: Prepared::new(o.id, &geom, world),
                             geom,
-                            texs: textures_for(&o.material, look.as_ref()),
+                            texs: textures_for(&o.material, look.as_ref(), leaves.as_ref()),
                             m: o.material.clone(),
                             look,
+                            leaves,
                             vol,
                             member: plan.member(i),
                         });
@@ -393,9 +414,10 @@ impl Tracer {
             objs.push(Obj {
                 p: Prepared::new(o.id, &geom, set.world),
                 geom,
-                texs: textures_for(&o.material, None),
+                texs: textures_for(&o.material, None, None),
                 m: o.material.clone(),
                 look: None,
+                leaves: None,
                 vol: o.material.volume.clone(),
                 member: plan.member(first),
             });

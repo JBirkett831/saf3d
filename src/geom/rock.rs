@@ -64,7 +64,7 @@ pub fn rock_mesh(spec: &RockSpec) -> Mesh {
 
 /// A unit icosphere subdivided `n` times, wound counter-clockwise from
 /// outside.
-fn icosphere(n: u32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+pub(crate) fn icosphere(n: u32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     let t = (1.0 + 5f32.sqrt()) / 2.0;
     let mut pos: Vec<Vec3> = [
         (-1.0, t, 0.0),

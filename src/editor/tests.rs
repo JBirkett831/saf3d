@@ -228,6 +228,7 @@ fn copy_in_order() {
             "Square",
             "Blob",
             "Rock",
+            "Tree",
             "Ground",
             "Water",
             "Slab",
@@ -5070,5 +5071,88 @@ fn rock_added_edited_and_new() {
         _ => panic!("a rock is a mesh"),
     }
     // A closed body, so it can take part in a group's solid.
+    assert!(k.can_combine());
+}
+
+/// A tree is added standing on the ground, bark Wood and leaves darkened
+/// Grass; its rows are held to their ranges, each change (and New tree)
+/// is one undo step; Bark and Leaves edit their own materials; the mesh
+/// is cached by spec and can be a CSG member.
+#[test]
+fn tree_added_edited_and_new() {
+    use crate::scene::{TreeKind, TreeSpec};
+    let (mut e, _d) = open();
+    crate::io::assets::test_dir();
+    click(&mut e, Target::Add(AddItem::Tree));
+    let o = scene(&e).objects.last().unwrap();
+    let id = o.id;
+    assert_eq!(o.kind, ObjectKind::Tree(TreeSpec::default()));
+    assert_eq!(o.material.name, "Wood");
+    assert!(
+        o.at.pos.y.abs() < 1e-3,
+        "stands on the ground: {}",
+        o.at.pos
+    );
+    assert_eq!(e.number(Control::TreeSeed), Some(1.0));
+    assert_eq!(e.number(Control::TreeHeight), Some(6.0));
+    assert_eq!(e.number(Control::TreeBranches), Some(3.0));
+    e.set_number(Control::TreeBranches, 9.0);
+    assert_eq!(e.number(Control::TreeBranches), Some(4.0));
+    e.set_number(Control::TreeLeafDensity, 2.0);
+    assert_eq!(e.number(Control::TreeLeafDensity), Some(1.0));
+    e.set_number(Control::TreeHeight, 8.0);
+    assert_eq!(e.number(Control::TreeHeight), Some(8.0));
+    e.set_number(Control::TreeTrunk, 0.5);
+    e.set_number(Control::TreeLeafSize, 1.5);
+    assert_eq!(e.number(Control::TreeLeafSize), Some(1.5));
+    press(&mut e, Control::TreeKind(TreeKind::Palm));
+    let tree = |e: &Editor| match &scene(e).get(id).unwrap().kind {
+        ObjectKind::Tree(t) => t.clone(),
+        _ => panic!("a tree"),
+    };
+    assert_eq!(tree(&e).kind, TreeKind::Palm);
+    assert_eq!(tree(&e).trunk, 0.5);
+    for _ in 0..6 {
+        e.undo();
+    }
+    assert_eq!(tree(&e), TreeSpec::default());
+    // New tree: a fresh seed, one undo step; an injected one.
+    press(&mut e, Control::NewTree);
+    let s1 = e.number(Control::TreeSeed).unwrap();
+    assert!(s1 != 1.0 && (0.0..=9999.0).contains(&s1));
+    e.undo();
+    assert_eq!(e.number(Control::TreeSeed), Some(1.0));
+    e.new_tree_with(77);
+    assert_eq!(e.number(Control::TreeSeed), Some(77.0));
+    e.undo();
+    // Bark edits the object's material, Leaves the tree's leaves.
+    press(&mut e, Control::Look(MaterialFor::Leaves));
+    assert!(e.material_open && e.material_for == MaterialFor::Leaves);
+    assert_eq!(e.edited_material(), Some(&TreeSpec::default().leaves));
+    e.set_number(Control::Gloss, 80.0);
+    assert_eq!(tree(&e).leaves.gloss, 0.8);
+    assert_ne!(scene(&e).get(id).unwrap().material.gloss, 0.8);
+    press(&mut e, Control::Look(MaterialFor::Bark));
+    e.set_number(Control::Gloss, 10.0);
+    assert_eq!(scene(&e).get(id).unwrap().material.gloss, 0.1);
+    assert_eq!(tree(&e).leaves.gloss, 0.8);
+    // A swatch for a part the selection lacks does nothing.
+    e.material_open = false;
+    let ball = scene(&e).objects[0].id;
+    e.selected = Some(ball);
+    press(&mut e, Control::Look(MaterialFor::Leaves));
+    assert!(!e.material_open);
+    // Cached by spec, a closed body for booleans.
+    let k = scene(&e).get(id).unwrap().kind.clone();
+    match (
+        crate::geom::geom_of(&k).unwrap(),
+        crate::geom::geom_of(&k).unwrap(),
+    ) {
+        (crate::geom::Geom::Mesh(a), crate::geom::Geom::Mesh(b)) => {
+            assert!(std::sync::Arc::ptr_eq(&a, &b));
+            assert_eq!(a.mesh.tag.len(), a.mesh.tri.len());
+        }
+        _ => panic!("a tree is a mesh"),
+    }
     assert!(k.can_combine());
 }

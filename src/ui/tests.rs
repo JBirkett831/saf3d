@@ -137,6 +137,7 @@ fn add_menu_order() {
             "Square",
             "Blob",
             "Rock",
+            "Tree",
             "Ground",
             "Water",
             "Slab",
@@ -2814,4 +2815,105 @@ fn rock_pill_copy() {
     // A sphere has none of it.
     e.selected = Some(sphere(&e));
     assert!(!has(&build(&e, WIN), Target::Control(Control::RockSeed)));
+}
+
+/// A tree's pill: Kind chips, its numbers, Bark and Leaves swatches (each
+/// opening the material pill for that part, named) and New tree; inside
+/// the oval at every window size, with either part's material pill open.
+#[test]
+fn tree_pill_copy_and_inside_oval() {
+    use crate::scene::{TreeKind, TreeSpec};
+    for win in [(800.0f32, 600.0f32), (960.0, 680.0), (1200.0, 800.0), WIN] {
+        let (mut e, _d) = open();
+        e.on(Input::Resize(win), None);
+        e.set_tool(Some(Tool::Select));
+        let t = e.scene.as_mut().unwrap().add(
+            ObjectKind::Tree(TreeSpec::default()),
+            Default::default(),
+            crate::scene::presets::preset("Wood").unwrap(),
+        );
+        e.selected = Some(t);
+        let g = e.scene.as_mut().unwrap().add(
+            ObjectKind::Group,
+            Default::default(),
+            crate::scene::presets::preset("Plastic").unwrap(),
+        );
+        let s = build(&e, win);
+        in_order(
+            &s,
+            &[
+                "Position",
+                "Turn",
+                "Size",
+                "Kind",
+                "Leafy",
+                "Conifer",
+                "Palm",
+                "Seed",
+                "Height",
+                "Trunk",
+                "Branches",
+                "Leaf size",
+                "Leaf density",
+                "Bark",
+                "Leaves",
+                "New tree",
+            ],
+        );
+        assert!(!texts(&s).iter().any(|t| t == "Edit material"));
+        for c in [
+            Control::TreeKind(TreeKind::Leafy),
+            Control::TreeKind(TreeKind::Conifer),
+            Control::TreeKind(TreeKind::Palm),
+            Control::TreeSeed,
+            Control::TreeHeight,
+            Control::TreeTrunk,
+            Control::TreeBranches,
+            Control::TreeLeafSize,
+            Control::TreeLeafDensity,
+            Control::Look(MaterialFor::Bark),
+            Control::Look(MaterialFor::Leaves),
+            Control::NewTree,
+        ] {
+            assert!(has(&s, Target::Control(c)), "{c:?}");
+        }
+        let inside = |e: &Editor, what: &str| {
+            for i in &build(e, win).items {
+                if let Item::Pill { x, y, w, h, .. } = *i {
+                    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                        let p = (x + sx * w / 2.0, y + sy * h / 2.0);
+                        assert!(inside_oval(p, win), "{what}: pill {x},{y} {w}x{h} {win:?}");
+                    }
+                }
+            }
+        };
+        inside(&e, "tree pill");
+        // In a group: Combine too, and the pill still fits.
+        e.scene.as_mut().unwrap().get_mut(t).unwrap().parent = Some(g);
+        let s = build(&e, win);
+        in_order(
+            &s,
+            &["Combine", "Kind", "Leaf density", "Leaves", "New tree"],
+        );
+        inside(&e, "tree pill in a group");
+        // Each swatch opens the material pill for its part, named.
+        for (part, name) in [(MaterialFor::Bark, "Bark"), (MaterialFor::Leaves, "Leaves")] {
+            press(&mut e, Control::Look(part));
+            assert!(e.material_open && e.material_for == part);
+            let s = build(&e, win);
+            assert!(texts(&s).iter().any(|t| t == name), "{name} named");
+            inside(&e, name);
+            e.material_open = false;
+        }
+        // Leaves have no Volume… (a volume fills the whole tree, from its bark).
+        press(&mut e, Control::Look(MaterialFor::Leaves));
+        assert!(!e.volume_editable() && e.layers_editable() && e.picture_editable());
+        press(&mut e, Control::Look(MaterialFor::Bark));
+        assert!(e.volume_editable());
+    }
+    // A sphere has none of it.
+    let (mut e, _d) = open();
+    e.set_tool(Some(Tool::Select));
+    e.selected = Some(sphere(&e));
+    assert!(!has(&build(&e, WIN), Target::Control(Control::TreeSeed)));
 }
