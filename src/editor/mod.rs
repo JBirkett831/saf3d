@@ -60,6 +60,8 @@ const ZOOM_NOTCH: f32 = 0.87;
 const NUMBER_PX: f32 = 4.0;
 /// Hue turned per step when scrolling a colour chip.
 const HUE_STEP: f32 = 6.0 / 360.0;
+/// Scrolls further apart than this start a new undo step.
+const RUN_GAP: Duration = Duration::from_secs(1);
 
 fn is_plane(s: Shape) -> bool {
     matches!(s, Shape::Ground | Shape::Water)
@@ -484,8 +486,9 @@ pub struct Editor {
     gesture: Gesture,
     undo: Vec<Scene>,
     redo: Vec<Scene>,
-    /// The last undo step came from a run of scrolls on this.
-    run: Option<Run>,
+    /// The last undo step came from a run of scrolls on this, last
+    /// scrolled then. Any press or key ends the run.
+    run: Option<(Run, Instant)>,
     changed_at: Option<Instant>,
     /// The last finished frame, not yet kept as the thumbnail.
     thumb: Option<Frame>,
@@ -714,7 +717,8 @@ impl Editor {
     }
 
     /// Change the scene with `f` as part of a run of scrolls on the same
-    /// thing: the whole run is one undo step.
+    /// thing: the whole run is one undo step. A run ends at any press or
+    /// key, or after a pause of [`RUN_GAP`].
     fn edit_run(&mut self, run: Run, f: impl FnOnce(&mut Editor)) {
         let Some(before) = self.scene.clone() else {
             return;
@@ -723,12 +727,15 @@ impl Editor {
         if self.scene.as_ref() == Some(&before) {
             return;
         }
-        if self.run == Some(run) {
+        let same = self
+            .run
+            .is_some_and(|(r, at)| r == run && at.elapsed() < RUN_GAP);
+        if same {
             self.dirty();
         } else {
             self.commit(before);
-            self.run = Some(run);
         }
+        self.run = Some((run, Instant::now()));
     }
 
     pub fn undo(&mut self) {
@@ -1326,6 +1333,7 @@ impl Editor {
         if !down {
             return;
         }
+        self.run = None;
         // Writing takes the keys first.
         let writing = if let Some((_, t)) = &mut self.entering {
             Some(t)
@@ -1443,6 +1451,7 @@ impl Editor {
 
     fn press(&mut self, at: (f32, f32), button: Button, on: Option<Target>) {
         self.pointer = at;
+        self.run = None;
         if on != Some(Target::Backing) {
             self.finish_rename();
             self.finish_naming();

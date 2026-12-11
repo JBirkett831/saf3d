@@ -535,6 +535,51 @@ fn number_drag_and_scroll_nudge() {
     assert_eq!(e.number(Control::Fov), Some(f0));
 }
 
+#[test]
+fn a_scroll_run_ends_at_a_press_or_a_pause() {
+    let (mut e, _d) = open();
+    let (ball, other) = (sphere(&e), ground(&e));
+    let scroll = |e: &mut Editor| {
+        e.on(
+            Input::Scroll {
+                at: (0.0, 0.0),
+                delta: (0.0, 1.0),
+                pixels: false,
+                mods: Mods::default(),
+            },
+            Some(Target::Control(Control::PosX)),
+        );
+    };
+    let x = |e: &Editor, id| obj(e, id).at.pos.x;
+    // Scroll PosX on one object, click another's bead, scroll PosX again.
+    e.selected = Some(ball);
+    scroll(&mut e);
+    scroll(&mut e);
+    click(&mut e, Target::Object(other));
+    scroll(&mut e);
+    assert!((x(&e, ball) - 0.2).abs() < 1e-5 && (x(&e, other) - 0.1).abs() < 1e-5);
+    // One Undo takes back only the second object's run.
+    e.undo();
+    assert_eq!(x(&e, other), 0.0);
+    assert!((x(&e, ball) - 0.2).abs() < 1e-5, "the first run stays");
+    e.undo();
+    assert_eq!(x(&e, ball), 0.0);
+    // A key between bursts ends the run too.
+    e.selected = Some(ball);
+    scroll(&mut e);
+    e.on(key('v', false, false), None);
+    scroll(&mut e);
+    e.undo();
+    assert!((x(&e, ball) - 0.1).abs() < 1e-5);
+    // So does a pause.
+    scroll(&mut e);
+    let (r, at) = e.run.unwrap();
+    e.run = Some((r, at - RUN_GAP));
+    scroll(&mut e);
+    e.undo();
+    assert!((x(&e, ball) - 0.2).abs() < 1e-5);
+}
+
 // ---- New in Saf3D -------------------------------------------------------------
 
 #[test]
