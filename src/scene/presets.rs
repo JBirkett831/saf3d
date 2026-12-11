@@ -1,3 +1,5 @@
+use std::{io, path::Path};
+
 use super::material::{Material, Pattern, Rgb, srgb_hex};
 
 #[allow(clippy::too_many_arguments)]
@@ -89,4 +91,66 @@ pub fn builtin_presets() -> Vec<Material> {
 
 pub fn preset(name: &str) -> Option<Material> {
     builtin_presets().into_iter().find(|p| p.name == name)
+}
+
+const USER_FILE: &str = "presets.json";
+
+/// Materials the owner kept, from `<root>/presets.json`. Missing or damaged: none.
+pub fn user_presets(root: &Path) -> Vec<Material> {
+    read_user(root).unwrap_or_default()
+}
+
+fn read_user(root: &Path) -> io::Result<Vec<Material>> {
+    match std::fs::read_to_string(root.join(USER_FILE)) {
+        Ok(t) => serde_json::from_str(&t).map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Keep `m` as a user preset; one with the same name is replaced. A damaged
+/// file is an error and is left as it is.
+pub fn save_user_preset(root: &Path, m: &Material) -> io::Result<()> {
+    use std::io::Write;
+    let mut all = read_user(root)?;
+    match all.iter_mut().find(|p| p.name == m.name) {
+        Some(p) => *p = m.clone(),
+        None => all.push(m.clone()),
+    }
+    std::fs::create_dir_all(root)?;
+    let tmp = root.join(format!("{USER_FILE}.tmp.{}", std::process::id()));
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(serde_json::to_string_pretty(&all)?.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, root.join(USER_FILE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_preset_replace_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(user_presets(dir.path()).is_empty());
+        let mut a = preset("Gold").unwrap();
+        a.name = "Mine".into();
+        save_user_preset(dir.path(), &a).unwrap();
+        let mut other = preset("Rock").unwrap();
+        other.name = "Other".into();
+        save_user_preset(dir.path(), &other).unwrap();
+        a.gloss = 0.123;
+        save_user_preset(dir.path(), &a).unwrap();
+        let got = user_presets(dir.path());
+        assert_eq!(got.len(), 2);
+        assert_eq!(got.iter().find(|m| m.name == "Mine"), Some(&a));
+        // Damaged file: read as none, and never overwritten.
+        std::fs::write(dir.path().join("presets.json"), "{ nope").unwrap();
+        assert!(user_presets(dir.path()).is_empty());
+        assert!(save_user_preset(dir.path(), &a).is_err());
+        assert_eq!(
+            std::fs::read(dir.path().join("presets.json")).unwrap(),
+            b"{ nope"
+        );
+    }
 }

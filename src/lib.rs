@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod editor;
+pub mod io;
 pub mod mesh;
 pub mod render;
 pub mod scene;
