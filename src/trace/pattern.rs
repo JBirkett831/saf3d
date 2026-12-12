@@ -15,7 +15,11 @@ pub fn pattern_mix(pattern: Pattern, p: Vec3) -> f32 {
     let v = match pattern {
         Pattern::None => 0.0,
         Pattern::Checker => {
-            let s = p.x.floor() as i64 + p.y.floor() as i64 + p.z.floor() as i64;
+            // Nudged so a surface lying on a cell face (the ground at y = 0)
+            // stays in one cell; unnudged, its hits land either side by a
+            // rounding error and the colour flips pixel by pixel.
+            let cell = |v: f32| (v + 1e-3).floor() as i64;
+            let s = cell(p.x) + cell(p.y) + cell(p.z);
             if s.rem_euclid(2) == 0 { 0.0 } else { 1.0 }
         }
         Pattern::Stripes => 0.5 + 0.5 * (std::f32::consts::PI * p.x).sin(),
@@ -139,6 +143,17 @@ mod tests {
         let c = pattern_mix(Pattern::Checker, Vec3::new(1.5, 1.5, 0.5));
         assert_ne!(a, b);
         assert_eq!(a, c);
+    }
+
+    /// A flat ground lies on y = 0, a checker cell edge; hit points land a
+    /// hair either side of it, and must not flip colour (white dots).
+    #[test]
+    fn checker_is_steady_on_a_cell_face() {
+        for (x, z) in [(0.3, 0.7), (1.6, 0.2), (-2.4, 5.5)] {
+            let above = pattern_mix(Pattern::Checker, Vec3::new(x, 1e-6, z));
+            let below = pattern_mix(Pattern::Checker, Vec3::new(x, -1e-6, z));
+            assert_eq!(above, below, "at ({x}, {z})");
+        }
     }
 
     #[test]
