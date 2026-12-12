@@ -542,6 +542,18 @@ impl Editor {
         }
     }
 
+    /// A frame while a stroke is held: the brush keeps working where the
+    /// pointer is, moving or not (its strength is a rate, per second held),
+    /// so a press held still keeps raising. True while a stroke is under
+    /// way: the app then keeps drawing frames.
+    pub fn hold_stroke(&mut self) -> bool {
+        if !matches!(self.gesture, Gesture::Stroke(_)) {
+            return false;
+        }
+        self.drag_stroke(self.pointer);
+        true
+    }
+
     /// The brush circle under the pointer, while the Terrain tool is over
     /// the selected terrain.
     pub(super) fn brush_circle(&self) -> Vec<(gizmo::Handle, Vec<(f32, f32)>)> {

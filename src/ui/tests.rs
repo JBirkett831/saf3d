@@ -3004,3 +3004,91 @@ fn bead_drag_ghost_and_drop_ring() {
     );
     assert_eq!(beads(&build(&e, WIN)).len(), n - 1, "grouped: one bead");
 }
+
+/// The owner's "terrain editor doesn't work": a press with the Terrain
+/// tool only dabbed once (a centimetre) and the brush then stepped only
+/// when the pointer moved, so a press held still did nothing. Held, it now
+/// keeps sculpting each frame (`hold_stroke`, which the app calls per
+/// frame), through the real flow: add a terrain, T, press on it, hold.
+#[test]
+fn terrain_brush_held_still_keeps_sculpting() {
+    crate::io::assets::test_dir();
+    let (mut e, _d) = open();
+    let win = (960.0, 680.0);
+    e.on(Input::Resize(win), None);
+    let add = Some(Target::Add(AddItem::Terrain));
+    e.on(
+        Input::Down {
+            at: (0.0, 0.0),
+            button: Button::Primary,
+            mods: Mods::default(),
+        },
+        add,
+    );
+    e.on(
+        Input::Up {
+            at: (0.0, 0.0),
+            button: Button::Primary,
+        },
+        add,
+    );
+    let (id, _) = e.selected_terrain().expect("the new terrain is selected");
+    e.on(
+        Input::Key {
+            key: Key::Char('t'),
+            mods: Mods::default(),
+            down: true,
+        },
+        None,
+    );
+    assert_eq!(e.tool, Some(Tool::Terrain));
+    assert!(!e.hold_stroke(), "no stroke yet");
+    let heights = |e: &Editor| match &e.scene.as_ref().unwrap().get(id).unwrap().kind {
+        ObjectKind::Terrain(t) => crate::terrain::load(&t.heights).unwrap(),
+        _ => unreachable!(),
+    };
+    let before = heights(&e);
+    // The terrain's middle, on screen and clear of every pill.
+    let m = e.scene.as_ref().unwrap().world_matrix(id);
+    let top = before.sample(0.0, 0.0);
+    let at = e
+        .view
+        .to_screen(m.transform_point3(glam::Vec3::new(0.0, top, 0.0)), win)
+        .expect("the terrain is in view");
+    let on = hit(&build(&e, win), at.0, at.1);
+    assert_eq!(on, None, "a pill covers the terrain");
+    e.on(Input::Move { at }, on);
+    e.on(
+        Input::Down {
+            at,
+            button: Button::Primary,
+            mods: Mods::default(),
+        },
+        on,
+    );
+    assert_eq!(e.live_terrain().map(|l| l.0), Some(id), "no stroke");
+    // Held still for a few frames: no pointer motion at all.
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(e.hold_stroke());
+    }
+    e.on(
+        Input::Up {
+            at,
+            button: Button::Primary,
+        },
+        on,
+    );
+    assert!(e.live_terrain().is_none());
+    assert!(!e.hold_stroke());
+    let after = heights(&e);
+    let rise = before
+        .h
+        .iter()
+        .zip(&after.h)
+        .map(|(a, b)| b - a)
+        .fold(0.0f32, f32::max);
+    // The press's own dab alone is about 0.004; 120 ms held at strength
+    // 0.5 is about 0.03 more.
+    assert!(rise > 0.02, "held still, the brush did nothing: {rise}");
+}

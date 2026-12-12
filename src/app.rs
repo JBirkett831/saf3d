@@ -726,6 +726,10 @@ impl App {
             let a = b.times.len() as f32 * 0.1;
             self.ed
                 .stroke_at(Vec2::new(a.cos(), a.sin()) * 0.5, 1.0 / 60.0);
+        } else if self.ed.hold_stroke() {
+            // A held brush works every frame, not only when the pointer
+            // moves: keep the frames coming until it's let go.
+            gpu.window.request_redraw();
         }
         let scale = gpu.window.scale_factor() as f32;
         let size = gpu.window.inner_size();
