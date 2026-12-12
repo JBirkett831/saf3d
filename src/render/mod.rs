@@ -185,13 +185,18 @@ impl Renderer {
         });
     }
 
-    /// Start a frame: the page colour everywhere.
+    /// Start a frame: the page colour everywhere, opaque. Alpha writes
+    /// then stay off for the frame: the window's alpha is 1 everywhere,
+    /// or the compositor would show other windows through see-through
+    /// materials (blending lowers the alpha it writes).
     pub fn clear(&self, phys: (u32, u32)) {
         // SAFETY: context current.
         unsafe {
             self.gl.viewport(0, 0, phys.0 as i32, phys.1 as i32);
+            self.gl.color_mask(true, true, true, true);
             self.gl.clear_color(PAGE, PAGE, PAGE * 0.995, 1.0);
             self.gl.clear(glow::COLOR_BUFFER_BIT);
+            self.gl.color_mask(true, true, true, false);
         }
     }
 

@@ -1004,7 +1004,9 @@ impl Preview {
                 }
                 self.body(gl, it, reach);
                 // SAFETY: context current.
-                unsafe { gl.color_mask(true, true, true, true) };
+                // (Alpha stays off: the window stays opaque; see
+                // `Renderer::clear`.)
+                unsafe { gl.color_mask(true, true, true, false) };
                 self.outline(gl, it, per_px);
                 // SAFETY: context current.
                 unsafe {
@@ -2337,6 +2339,37 @@ mod tests {
         assert!(VERT_UNIFORMS.contains(&"lattice"));
         assert!(PREVIEW_VERT.contains("uniform highp int lattice;"));
         assert!(PREVIEW_VERT.contains("on.y = -on.y;"));
+    }
+
+    /// The window stays opaque (alpha 1): the frame's one alpha write is
+    /// the clear, and every colour mask after it leaves alpha off, so see-
+    /// through materials blend over the scene, not over the desktop.
+    #[test]
+    fn alpha_is_written_only_by_the_clear() {
+        let ui = include_str!("mod.rs");
+        // (Built from parts, so this test's own text doesn't count.)
+        let alpha_on = format!("color_mask({}true)", "true, ".repeat(3));
+        let mask = ui.find(&alpha_on).unwrap();
+        let clear = ui.find(".clear(glow::COLOR_BUFFER_BIT)").unwrap();
+        let off = ui[clear..]
+            .find("color_mask(true, true, true, false)")
+            .unwrap();
+        assert!(
+            mask < clear && off < 80,
+            "the clear doesn't turn alpha off after"
+        );
+        assert_eq!(ui.matches(&alpha_on).count(), 1);
+        for (name, src) in [
+            ("preview.rs", include_str!("preview.rs")),
+            ("text.rs", include_str!("text.rs")),
+            ("icons.rs", include_str!("icons.rs")),
+            ("gpu.rs", include_str!("gpu.rs")),
+        ] {
+            assert!(
+                !src.contains(&alpha_on),
+                "{name} turns alpha writes back on"
+            );
+        }
     }
 
     #[test]
